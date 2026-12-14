@@ -1140,6 +1140,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "build_test": (ws.build_test_report_path, "构建与单测报告 (build-test-report.md)"),
             "implement": (ws.implement_report_path, "编码实现报告 (implement-report.md)"),
             "mr_draft": (ws.mr_draft_md_path, "MR 交付草稿 (mr-draft.md)"),
+            "mr_triage": (ws.mr_triage_path, "MR 评审核实报告 (mr-triage.md)"),
             "zentao": (ws.zentao_md_path, "禅道原文 (zentao.md)"),
         }
         entry = doc_map.get(kind)
@@ -1518,6 +1519,34 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             return ctx.mr_poller.poll_task(task_id)
         except MrWatchError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/mr-watch/triage")
+    def triage_mr_watch(task_id: int, req: MrWatchFixRequest) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        merged_extra, valid_imgs = _merge_text_and_images(
+            task,
+            req.extra_note,
+            req.images,
+            default_text="请结合下方附带截图重点核实选中的 MR 评审意见：",
+        )
+        try:
+            res = ctx.mr_poller.trigger_triage(
+                task_id,
+                note_ids=req.note_ids,
+                extra_note=merged_extra,
+            )
+            if valid_imgs:
+                ctx.db.add_event(
+                    task_id,
+                    "USER_IMAGE_ATTACHED",
+                    f"MR 评审只读核实附带了 {len(valid_imgs)} 张图片",
+                    {"images": valid_imgs},
+                )
+            return res
+        except MrWatchError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/tasks/{task_id}/mr-watch/fix")
     def fix_mr_watch(task_id: int, req: MrWatchFixRequest) -> Dict[str, Any]:

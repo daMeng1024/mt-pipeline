@@ -609,7 +609,7 @@ class MrReviewPoller:
         self.db.update_task(task_id, extra_context=extra)
 
         if new_comments:
-            busy_hint = "（当前任务运行中，已排队未打断）" if is_busy else "（回复 `2` 或 `合并修复` 即可一次性打包修复）"
+            busy_hint = "（当前任务运行中，已排队未打断）" if is_busy else "（回复 `2` AI只读核实 / `3` 合并修复，或直接引用说要改哪几条）"
             preview_lines = format_mr_comments_brief(pending)
             self._notify(
                 task_id,
@@ -620,6 +620,47 @@ class MrReviewPoller:
             )
 
         return {"new_count": len(new_comments), "mr_watch": watch, "auto_triggered": False}
+
+    def trigger_triage(
+        self,
+        task_id: int,
+        *,
+        note_ids: Optional[List[int]] = None,
+        extra_note: str = "",
+        sync: bool = False,
+    ) -> Dict[str, Any]:
+        """对选中的（或全部）待处理 MR 评论启动只读 AI 核实：不改代码、不消耗待处理队列、不计入返工轮次。"""
+        task = self.db.get_task(task_id)
+        if not task:
+            raise MrWatchError(f"任务 #{task_id} 不存在")
+        if self.runner.is_running(task_id):
+            raise MrWatchError("任务当前正在运行中，请稍后再发起只读核实")
+        extra = dict(task.get("extra_context") or {})
+        watch = dict(extra.get("mr_watch") or {})
+        pending = list(watch.get("pending_comments") or [])
+        if not pending:
+            raise MrWatchError("当前没有待处理的 MR 评审评论（可先拉取评审评论）")
+
+        wanted = {int(x) for x in note_ids} if note_ids else None
+        chosen = [
+            c for c in pending if wanted is None or int(c["note_id"]) in wanted
+        ]
+        if not chosen:
+            raise MrWatchError("未匹配到指定的评审评论")
+
+        comments_text = format_mr_comments_for_fix(chosen)
+        self.runner.triage_mr_comments(
+            task_id,
+            comments_text=comments_text,
+            note_ids=[int(c["note_id"]) for c in chosen],
+            extra_note=extra_note,
+            sync=sync,
+        )
+        return {
+            "ok": True,
+            "triage_count": len(chosen),
+            "pending_count": len(pending),
+        }
 
     def trigger_batch_fix(
         self,

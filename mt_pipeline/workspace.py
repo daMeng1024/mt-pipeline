@@ -108,6 +108,10 @@ class TaskWorkspace:
         return self.docs_dir / "code-review.md"
 
     @property
+    def mr_triage_path(self) -> Path:
+        return self.docs_dir / "mr-triage.md"
+
+    @property
     def mr_draft_json_path(self) -> Path:
         return self.docs_dir / "mr-draft.json"
 
@@ -284,6 +288,7 @@ class TaskWorkspace:
             "build_test_report_md": self.read_text(self.build_test_report_path),
             "selftest_report_md": self.read_text(self.selftest_report_path),
             "review_report_md": self.read_text(self.review_report_path),
+            "mr_triage_md": self.read_text(self.mr_triage_path),
             "mr_draft": self.read_mr_draft(),
             "deliver_result": self.read_text(self.deliver_result_path),
             "evidence_files": sorted(

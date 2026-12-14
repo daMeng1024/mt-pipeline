@@ -1457,8 +1457,20 @@ function renderDetail() {
             <label class="check-row"><input type="checkbox" id="chkMrWatchFresh" checked /> 开新会话修复（Fresh Context）</label>
             ${mw?.escalated ? `<label class="check-row" style="color:var(--danger);"><input type="checkbox" id="chkMrWatchOverride" /> 人工确认解除熔断再修一轮</label>` : ''}
           </div>
-          <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchFix(${t.id})">🔧 合并修复选中评论（修完停在闸门 B，绝不自动 push）</button>
+          <div class="row" style="flex-wrap:wrap;gap:8px;">
+            <button class="secondary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchTriage(${t.id})">🔍 AI 只读核实选中评论（不改代码）</button>
+            <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchFix(${t.id})">🔧 合并修复选中评论（修完停在闸门 B，绝不自动 push）</button>
+          </div>
         ` : '<div class="hint">当前暂无待处理的新评审意见。</div>'}
+        ${art.mr_triage_md ? `
+          <div style="margin-top:12px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">
+            <div class="row-between" style="margin-bottom:6px;">
+              <strong>🔍 AI 只读核实结论（mr-triage.md）</strong>
+              <a href="/api/tasks/${t.id}/docs/mr_triage" target="_blank" class="muted-sm">独立阅读页 ↗</a>
+            </div>
+            <div class="md-body" style="max-height:360px;overflow:auto;">${renderMarkdown(art.mr_triage_md)}</div>
+          </div>
+        ` : ''}
       </div>
     ` : '';
 
@@ -3164,6 +3176,22 @@ async function toggleMrWatch(taskId, enabled) {
     toast(enabled ? '已开启 MR 评审意见监听' : '已暂停 MR 评审意见监听');
     await reloadSelectedDetail(true);
   } catch (e) { alert('切换监听失败：' + e.message); }
+}
+
+async function triggerMrWatchTriage(taskId) {
+  const note_ids = Array.from(document.querySelectorAll('.mr-comment-cb:checked')).map(c => Number(c.value));
+  if (!note_ids.length) { alert('请至少勾选 1 条评审评论'); return; }
+  const extra_note = (document.getElementById('mrWatchExtraNote')?.value || getComposerDraft('mrWatchFix')).trim();
+  const images = getSlotImageFilenames('mrWatchFix');
+  try {
+    const res = await api(`/api/tasks/${taskId}/mr-watch/triage`, {
+      method: 'POST',
+      body: JSON.stringify({ note_ids, extra_note, images }),
+    });
+    toast(`已启动 AI 只读核实（共 ${res.triage_count} 条评论，绝不改代码），完成后自动展示逐条结论`);
+    await reloadSelectedDetail(true);
+    await loadTasks();
+  } catch (e) { alert('触发只读核实失败：' + e.message); }
 }
 
 async function triggerMrWatchFix(taskId) {

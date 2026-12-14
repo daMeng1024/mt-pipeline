@@ -57,6 +57,7 @@ from mt_pipeline.prompts import (
     build_fix_fresh_prompt,
     build_fix_review_resume_prompt,
     build_implement_prompt,
+    build_mr_triage_prompt,
     build_plan_chat_resume_prompt,
     build_review_prompt,
     build_selftest_prompt,
@@ -317,6 +318,32 @@ class PipelineRunner:
                 decision=decision,
                 note=note,
                 fresh_session=fresh_session,
+            )
+
+    def triage_mr_comments(
+        self,
+        task_id: int,
+        *,
+        comments_text: str,
+        note_ids: List[int],
+        extra_note: str = "",
+        sync: bool = False,
+    ) -> None:
+        """只读核实 GitLab MR 评审意见（不改业务代码、不消耗待处理队列、不改任务状态）。"""
+        if sync:
+            self._run_mr_triage(
+                task_id,
+                comments_text=comments_text,
+                note_ids=note_ids,
+                extra_note=extra_note,
+            )
+        else:
+            self._spawn(
+                task_id,
+                self._run_mr_triage,
+                comments_text=comments_text,
+                note_ids=note_ids,
+                extra_note=extra_note,
             )
 
     def fix_mr_comments(
@@ -594,6 +621,126 @@ class PipelineRunner:
             task = self.db.get_task(task_id)
             stage = task["current_stage"] if task else "review"
             self._fail_task(task_id, stage, str(exc))
+
+    def _run_mr_triage(
+        self,
+        task_id: int,
+        *,
+        comments_text: str,
+        note_ids: List[int],
+        extra_note: str = "",
+    ) -> None:
+        try:
+            task = self.db.get_task(task_id)
+            assert task is not None
+            if not task.get("repo_path") or not Path(task["repo_path"]).exists():
+                raise RepoPoolError("仓库路径不存在或已释放，无法核实 MR 评审意见")
+            ws = self._load_workspace(task)
+            repo_path = Path(task["repo_path"])
+            _, diff_bundle = collect_review_diff_bundle(
+                repo_path, self.config.git.ignored_untracked, max_chars=12000
+            )
+            base_eng = self.resolve_stage_engine(task, "review")
+            eng_cfg = base_eng.model_copy(update={"readonly": True})
+            prompt = build_mr_triage_prompt(
+                config=self.config,
+                task=task,
+                workspace=ws,
+                repo_path=repo_path,
+                comments_text=comments_text,
+                diff_bundle=diff_bundle,
+                user_note=extra_note,
+            )
+            self.db.add_event(
+                task_id,
+                "MR_TRIAGE_STARTED",
+                f"开始只读核实 {len(note_ids)} 条 GitLab MR 评审意见（引擎：{eng_cfg.engine}，绝不改代码）",
+                {"note_ids": note_ids},
+            )
+            before_dirty = snapshot_dirty_fingerprint(
+                repo_path, self.config.git.ignored_untracked
+            )
+            before_mtime = (
+                ws.mr_triage_path.stat().st_mtime
+                if ws.mr_triage_path.exists()
+                else 0.0
+            )
+            run_id, result = self._execute_ai_step(
+                task_id=task_id,
+                stage="mr_triage",
+                eng_cfg=eng_cfg,
+                prompt=prompt,
+                repo_path=repo_path,
+                task=task,
+                workspace=ws,
+            )
+            after_mtime = (
+                ws.mr_triage_path.stat().st_mtime
+                if ws.mr_triage_path.exists()
+                else 0.0
+            )
+            if after_mtime <= before_mtime and result.output_text.strip():
+                ws.write_text(ws.mr_triage_path, result.output_text.strip() + "\n")
+
+            triage_md = ws.read_text(ws.mr_triage_path).strip()
+            self._assert_ai_stage_ok(
+                stage="mr_triage",
+                run_id=run_id,
+                result=result,
+                report_text=triage_md,
+                require_non_empty=True,
+            )
+            after_dirty = snapshot_dirty_fingerprint(
+                repo_path, self.config.git.ignored_untracked
+            )
+            if after_dirty != before_dirty:
+                self.db.add_event(
+                    task_id,
+                    "READONLY_WARN",
+                    "检测到 MR 只读核实期间工作区文件列表发生变化，请核实",
+                )
+            self.db.finish_step_run(
+                run_id,
+                status="SUCCESS",
+                exit_code=0,
+                summary=f"已完成 {len(note_ids)} 条 MR 评审意见只读核实",
+                command=result.command_display,
+                session_id=result.session_id,
+                cost_usd=result.cost_usd,
+                duration_ms=result.duration_ms,
+            )
+            self.db.add_event(
+                task_id,
+                "MR_TRIAGE_DONE",
+                f"已完成 {len(note_ids)} 条 MR 评审意见只读核实（未修改任何代码），等待你确认改哪几条",
+                {"note_ids": note_ids},
+            )
+            self._publish_state(task_id)
+
+            preview = triage_md[:2200]
+            if len(triage_md) > 2200:
+                preview += "\n\n...(完整依据请回复「看核实」分段阅读或点下方阅读页)"
+            self._notify(
+                task_id,
+                f"【MR 评审核实结论（只读）】#{task['zentao_id']} {task['title']}\n"
+                f"已核实 {len(note_ids)} 条评审意见（未修改代码）：\n\n"
+                f"{preview}\n\n"
+                f"👉 直接引用本条回复要改的序号或意见（如：`只改 2、3、4、6，1 和 8 不改`），或回复 `3` 全部合并修复\n"
+                f"📄 完整核实报告阅读页：{self._doc_url(task_id, 'mr_triage')}\n"
+                f"控制台：{self._task_url(task_id)}",
+            )
+        except Exception as exc:
+            err = str(exc)[:400]
+            self.db.add_event(task_id, "MR_TRIAGE_FAILED", f"MR 评审意见只读核实失败：{err}")
+            self._publish_state(task_id)
+            task = self.db.get_task(task_id)
+            if task:
+                self._notify(
+                    task_id,
+                    f"【MR 评审核实失败】#{task['zentao_id']} {task['title']}\n"
+                    f"原因：{err}\n"
+                    f"（任务仍保持已交付状态，未动业务代码；可回复 `#{task['zentao_id']} 2` 重试核实）",
+                )
 
     def _run_mr_comments_fix(
         self,

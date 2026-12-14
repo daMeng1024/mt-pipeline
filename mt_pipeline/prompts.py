@@ -278,7 +278,13 @@ def build_fix_review_resume_prompt(
     user_note: str = "",
 ) -> str:
     """独立代码审查发现阻断问题，经用户批准后喂回原编码会话修复。"""
-    note_block = f"\n## 用户补充说明\n{user_note.strip()}\n" if user_note.strip() else ""
+    note_block = (
+        "\n## 用户补充与筛选指令（最高优先级）\n"
+        f"{user_note.strip()}\n"
+        "（注意：若用户明确指定只改其中某几条、或排除某几条，请严格按用户要求执行，跳过被排除条目并在报告中注明。）\n"
+        if user_note.strip()
+        else ""
+    )
     return f"""独立代码审查发现需要修复的问题，用户已指示按审查意见修复（最小改动，只修确凿问题，不借机重构，不提交不 push）：
 
 ## 独立审查报告
@@ -303,7 +309,13 @@ def build_fix_fresh_prompt(
     """跨阶段打回 / MR 评审意见 / 多轮构建失败的全新上下文（Fresh Context）精炼修复提示词。"""
     plan_md = workspace.read_text(workspace.plan_path)
     harness_block = render_project_harness_block(config, task.get("project", ""))
-    note_block = f"\n## 用户补充说明\n{user_note.strip()}\n" if user_note.strip() else ""
+    note_block = (
+        "\n## 用户补充与筛选指令（最高优先级）\n"
+        f"{user_note.strip()}\n"
+        "（注意：若用户明确指定只改其中某几条、或排除某几条，请严格按用户要求执行，跳过被排除条目并在报告中注明。）\n"
+        if user_note.strip()
+        else ""
+    )
 
     return f"""你是用户的 WSL2 研发自动化代理，当前处于【全新上下文定点修复（{reason_label}）】。
 为避免旧长会话上下文腐化，本次已为你开启全新会话，并附上批准方案、当前分支真实 diff 与待修问题清单。
@@ -329,6 +341,61 @@ def build_fix_fresh_prompt(
 
 ## 输出要求
 修复完毕后，更新 `{workspace.implement_report_path}`，逐条记录本次修复点（或核实不需改动的证据）与涉及文件。
+"""
+
+
+def build_mr_triage_prompt(
+    *,
+    config: AppConfig,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    repo_path: Path,
+    comments_text: str,
+    diff_bundle: str,
+    user_note: str = "",
+) -> str:
+    """MR 评审意见只读核实提示词：逐条对照真实代码、禅道需求与批准方案，给出改/不改建议，绝不改业务代码。"""
+    zentao_md = workspace.read_text(workspace.zentao_md_path)
+    plan_md = workspace.read_text(workspace.plan_path)
+    harness_block = render_project_harness_block(config, task.get("project", ""))
+    note_block = f"\n## 用户重点关注说明\n{user_note.strip()}\n" if user_note.strip() else ""
+
+    return f"""你是用户的 WSL2 研发独立技术顾问，当前处于【MR 评审意见只读核实（MR_TRIAGE）】。
+审核人在 GitLab MR 上提出了多条评论，其中可能包含真实缺陷、重复意见、误报或与原需求口径冲突的建议。请你**严格只读核实每一条**，帮助用户决定哪些要改、哪些不用改。
+
+## 强约束（必须遵守）
+1. **严格只读**：绝不修改仓库 `{repo_path}` 中任何业务代码、配置或测试文件；禁止 `git commit`、`git push`、禁止执行写操作。
+2. **以代码和需求事实为准**：必须回读评论提到的实际文件与行号，对照禅道原需求与已批准方案，不能仅凭评论字面盲从。
+3. **指出重复与误报**：若多条评论说的是同一件事（如不同审核人提了同一个点），请在汇总表中明确标注「与第 X 条重复」。
+4. 仅把最终中文核实报告写入 `{workspace.mr_triage_path}`（并在最终答复中输出完整正文）。
+
+{harness_block}## 任务信息
+- 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
+- 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
+
+## 禅道原始需求摘要（{workspace.zentao_md_path}）
+{zentao_md[:3500]}
+
+## 已批准实施方案摘要（{workspace.plan_path}）
+{plan_md[:3500]}
+
+## 当前分支改动差异
+{diff_bundle[:12000]}
+
+## 待核实的 MR 评审意见清单（编号与群内列表一致）
+{comments_text[:8000]}
+{note_block}
+
+## 输出格式要求（写入 `{workspace.mr_triage_path}`）
+请使用简洁中文 Markdown，严格包含以下两节：
+
+### 1. 核实结论总览（必须放在最前面，方便钉钉直接阅读）
+用编号列表逐条对应上面 1..N（不要改变原序号）：
+- `1. [建议必改 / 建议改 / 建议不改 / 需确认] <一句话结论与核心原因>`
+（每条控制在 1~2 句话内，直说真假、有没有风险、和原需求是否一致，并给出最终「推荐修改序号清单」，如 `推荐修改：2、3、4、6；建议跳过：1、8`）
+
+### 2. 逐条代码与需求核实依据
+按原序号 `1..N` 逐条列出：核对的文件/行号、代码实际表现、为何建议改或不改（若建议不改，顺带给一句可直接回复给 MR 审核人的礼貌解释）。
 """
 
 

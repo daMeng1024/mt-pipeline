@@ -488,7 +488,7 @@ def test_dingtalk_next_action_hints_review_reply_and_space_tolerance(
         t_mr["id"],
         status="WAIT_MR_APPROVAL",
         current_stage="draft_mr",
-        workspace_dir="tasks/18813-test",
+        workspace_dir=str(tmp_path / "ws" / "tasks" / "18813-test"),
         repo_path=str(repo_dir),
     )
 
@@ -743,6 +743,57 @@ def test_dingtalk_next_action_hints_review_reply_and_space_tolerance(
     assert "共 8 条待处理评审评论" in rep_poll
     assert "8. `File8.java:108`" in rep_poll
     assert "###" not in rep_poll and "代码位置" not in rep_poll
-    assert "2. 合并修复待处理评审评论" in rep_poll
+    assert "2. AI 只读核实评论" in rep_poll and "3. 合并修复待处理评审评论" in rep_poll
+
+    # 11. MR 只读核实（钉钉编号 2 + Web API + 阅读页）不消耗 pending_comments、不改 DELIVERED 状态；引用核实报告说人话直接按筛选意见定向修复
+    ctx.db.update_task(
+        t_mr["id"],
+        status="DELIVERED",
+        current_stage="deliver",
+        repo_slot="slot-1",
+        repo_path=str(repo_dir),
+        workspace_dir=str(tmp_path / "ws" / "tasks" / "18813-test"),
+        extra_context={
+            "max_task_cost_usd_override": 0.0,
+            "mr_watch": {"enabled": True, "pending_comments": fake_comments},
+        },
+    )
+    rep_tri_2 = bot.handle_command(text="#18813 2")
+    assert "AI 只读核实" in rep_tri_2 and "8 条" in rep_tri_2
+    ctx.runner.wait_for_idle(t_mr["id"], timeout=15)
+    t_after_tri = ctx.db.get_task(t_mr["id"])
+    assert t_after_tri is not None and t_after_tri["status"] == "DELIVERED"
+    assert len(t_after_tri["extra_context"]["mr_watch"]["pending_comments"]) == 8
+
+    rep_view_tri = bot.handle_command(text="#18813 看核实")
+    assert "MR 评审意见只读核实报告" in rep_view_tri
+
+    client = TestClient(app)
+    r_tri_doc = client.get(f"/api/tasks/{t_mr['id']}/docs/mr_triage?raw=1")
+    assert r_tri_doc.status_code == 200 and "核实结论总览" in r_tri_doc.text
+    r_tri_api = client.post(
+        f"/api/tasks/{t_mr['id']}/mr-watch/triage",
+        json={"note_ids": [1, 2], "extra_note": "重点看前两条"},
+    )
+    assert r_tri_api.status_code == 200 and r_tri_api.json()["triage_count"] == 2
+    ctx.runner.wait_for_idle(t_mr["id"], timeout=15)
+
+    # 引用核实报告回复筛选意见 -> 透传 extra_note 触发合并修复
+    mr_fix_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        ctx.mr_poller,
+        "trigger_batch_fix",
+        lambda tid_arg, **kw: (
+            mr_fix_calls.append({"tid": tid_arg, **kw})
+            or {"ok": True, "consumed_count": 8, "remaining_count": 0, "fix_rounds": 1}
+        ),
+    )
+    rep_select_fix = bot.handle_command(
+        text="@pipeline助手 只改 2、3、4、6，1 和 8 不用改",
+        quoted_text="【MR 评审核实结论（只读）】#18813 自拍图视频功能",
+        is_reply=True,
+    )
+    assert "已打包 8 条 MR 评审评论启动合并修复" in rep_select_fix
+    assert len(mr_fix_calls) == 1 and "只改 2、3、4、6" in mr_fix_calls[0]["extra_note"]
 
     bot.stop()

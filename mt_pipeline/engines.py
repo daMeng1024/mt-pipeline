@@ -696,6 +696,18 @@ def _run_mock_stage(
         workspace.write_text(workspace.review_report_path, report)
         out = "[mock] 独立审查通过"
 
+    elif stage == "mr_triage":
+        report = (
+            f"# MR 评审意见只读核实报告（#{zentao_id}）\n\n"
+            "### 1. 核实结论总览\n"
+            "- 1. [建议必改] 经核实代码确实存在边界缺陷，建议修复。\n"
+            "- 推荐修改：1；建议跳过：无\n\n"
+            "### 2. 逐条代码与需求核实依据\n"
+            "- 第 1 条：[mock] 已只读核对相关文件，确认需要定点修复。\n"
+        )
+        workspace.write_text(workspace.mr_triage_path, report)
+        out = "[mock] MR 评审意见只读核实完成"
+
     elif stage == "draft_mr":
         prefix = "fix" if task.get("item_type") == "bug" else "feat"
         title_line = f"{prefix}(#{zentao_id}): {title}"

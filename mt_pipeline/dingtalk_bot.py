@@ -150,12 +150,13 @@ def format_next_actions_menu(
         )
     if status == TaskStatus.DELIVERED.value:
         if compact:
-            return "1=拉评审 | 2=合并修复 | 3=释放仓库"
+            return "1=拉评审 | 2=AI只读核实 | 3=合并修复 | 4=释放仓库（有评论时可直接引用说改哪几条）"
         return (
-            f"👉 {ref_tip}：\n"
+            f"👉 {ref_tip}（已有评论时也可直接引用回复要改的序号/意见）：\n"
             "1. 拉取 MR 评审评论\n"
-            "2. 合并修复待处理评审评论\n"
-            "3. 释放仓库锁"
+            "2. AI 只读核实评论（不改代码，逐条给改/不改建议）\n"
+            "3. 合并修复待处理评审评论\n"
+            "4. 释放仓库锁"
         )
     if status == TaskStatus.FAILED.value:
         if compact:
@@ -373,7 +374,7 @@ def _help_text() -> str:
     return (
         "【mt-pipeline 钉钉群控指令速查（不用背命令）】\n\n"
         "1️⃣ **跟着编号回数字**：每次任务停下、发 `列表` / `状态` 或没识别到指令时，机器人都会直接列出 `1 / 2 / 3 / 4` 选项，引用那条消息回个数字（或发 `#单号 1`）就能推进。\n"
-        "2️⃣ **提意见直接引用说人话**：审方案、人工自测、审查阻断这 3 个阶段，直接引用通知/报告回复文字或发截图，不用加指令前缀。\n\n"
+        "2️⃣ **提意见直接引用说人话**：审方案、人工自测、审查阻断、以及 MR 评审核实后这 4 个场景，直接引用通知/报告回复文字或发截图，不用加指令前缀。\n\n"
         "**平时记住这 4 个词就够了：**\n"
         "- `列表` / `待办`：看当前任务和下一步编号 / 看禅道待办\n"
         "- `录单 <禅道号> [项目]`：新建任务并自动出方案\n"
@@ -645,6 +646,8 @@ class DingTalkControlPoller:
             return self._cmd_view_doc(task, "build_test", "构建单测报告 (build-test-report.md)")
         if low in ("看草稿", "草稿", "draft"):
             return self._cmd_view_draft(task)
+        if low in ("看核实", "核实报告", "mr核实", "triage-report"):
+            return self._cmd_view_doc(task, "mr_triage", "MR 评审核实报告 (mr-triage.md)")
 
         # 运维控制类
         if low in ("中止", "停止", "stop"):
@@ -703,6 +706,24 @@ class DingTalkControlPoller:
         # MR 评审闭环指令
         if low in ("拉评审", "拉评论", "查评论", "poll"):
             return self._cmd_poll_mr(task)
+
+        m_mr_triage = re.match(
+            r"^(?:(?:核实评审|核实评论|评审核实|只读核实)\s*([\s\S]*)|(?:核实|triage)(?:\s+([\s\S]+))?)$",
+            cmd_body,
+            re.IGNORECASE,
+        )
+        if m_mr_triage and st == TaskStatus.DELIVERED.value:
+            tri_note = (
+                m_mr_triage.group(1)
+                if m_mr_triage.group(1) is not None
+                else (m_mr_triage.group(2) or "")
+            ).strip()
+            return self._cmd_triage_mr(
+                task,
+                extra_note=tri_note,
+                message_id=message_id,
+                media_ids=mids,
+            )
 
         m_mr_fix = re.match(r"^(强行)?(?:合并修复|修评审|修评论)(?:\s*([\s\S]+))?$", cmd_body)
         if m_mr_fix:
@@ -868,6 +889,18 @@ class DingTalkControlPoller:
                 media_ids=mids,
             )
 
+        # 智能兜底 4：已交付且存在待处理 MR 评论时，引用核实报告或评论清单回复人话/截图（如「只改 2、3、4、6」），按筛选意见定向修复
+        if st == TaskStatus.DELIVERED.value and is_reply and (cmd_body or mids):
+            pending_mr = ((task.get("extra_context") or {}).get("mr_watch") or {}).get("pending_comments") or []
+            if pending_mr:
+                return self._cmd_fix_mr(
+                    task,
+                    extra_note=cmd_body,
+                    override_escalation=False,
+                    message_id=message_id,
+                    media_ids=mids,
+                )
+
         return (
             f"未匹配到任务 #{zid}（当前状态：{STATUS_ZH.get(st, st)}）的操作。\n"
             f"{format_next_actions_menu(st, zid)}"
@@ -929,6 +962,13 @@ class DingTalkControlPoller:
             if choice == 1:
                 return self._cmd_poll_mr(task)
             if choice == 2:
+                return self._cmd_triage_mr(
+                    task,
+                    extra_note="",
+                    message_id=message_id,
+                    media_ids=mids,
+                )
+            if choice == 3:
                 return self._cmd_fix_mr(
                     task,
                     extra_note="",
@@ -936,7 +976,7 @@ class DingTalkControlPoller:
                     message_id=message_id,
                     media_ids=mids,
                 )
-            if choice == 3:
+            if choice == 4:
                 return self._cmd_release_slot(task)
 
         elif st == TaskStatus.FAILED.value:
@@ -1122,6 +1162,7 @@ class DingTalkControlPoller:
             "selftest": (ws.selftest_report_path, "selftest-report.md"),
             "build_test": (ws.build_test_report_path, "build-test-report.md"),
             "mr_draft": (ws.mr_draft_md_path, "mr-draft.md"),
+            "mr_triage": (ws.mr_triage_path, "mr-triage.md"),
         }
         doc_path, suffix = path_map[kind]
         content = ws.read_text(doc_path).strip()
@@ -1848,6 +1889,35 @@ class DingTalkControlPoller:
             f"🔔 #{task['zentao_id']} 新增 {new_cnt} 条、共 {len(pending)} 条待处理评审评论：\n"
             f"{preview}\n\n"
             f"{format_next_actions_menu(TaskStatus.DELIVERED.value, task['zentao_id'])}"
+        )
+
+    def _cmd_triage_mr(
+        self,
+        task: Dict[str, Any],
+        *,
+        extra_note: str,
+        message_id: str = "",
+        media_ids: Optional[List[str]] = None,
+    ) -> str:
+        merged_extra, img_cnt = self._append_dingtalk_media(
+            task,
+            extra_note,
+            message_id=message_id,
+            media_ids=media_ids,
+            default_text="请结合下方附带截图重点核实 MR 评审意见：",
+        )
+        try:
+            res = self.mr_poller.trigger_triage(
+                int(task["id"]),
+                note_ids=None,
+                extra_note=merged_extra,
+            )
+        except Exception as exc:
+            return f"触发 #{task['zentao_id']} MR 评审只读核实失败：{exc}"
+        img_tip = f"（附 {img_cnt} 张图）" if img_cnt else ""
+        return (
+            f"🔍 已启动 #{task['zentao_id']} 的 **AI 只读核实**（共 {res['triage_count']} 条 MR 评审评论{img_tip}，绝不改业务代码），"
+            "核实完成后会把逐条改/不改建议发到本群。"
         )
 
     def _cmd_fix_mr(
