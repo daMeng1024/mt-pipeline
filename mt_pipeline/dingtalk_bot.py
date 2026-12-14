@@ -26,6 +26,7 @@ from mt_pipeline.config import AppConfig
 from mt_pipeline.db import Database
 from mt_pipeline.gates import evaluate_proof_of_work
 from mt_pipeline.models import TaskStatus
+from mt_pipeline.mr_watch import format_mr_comments_brief
 from mt_pipeline.notifier import BOT_MSG_PREFIX, ShaniuNotifier
 from mt_pipeline.product_qa import (
     ProductQAError,
@@ -1842,13 +1843,11 @@ class DingTalkControlPoller:
         pending = (res.get("mr_watch") or {}).get("pending_comments") or []
         if not pending:
             return f"✅ #{task['zentao_id']} 拉取完成，暂无待处理 MR 评审评论。"
-        preview = "\n".join(
-            f"- {c.get('author', '审核人')}: {str(c.get('body', ''))[:80]}"
-            for c in pending[:5]
-        )
+        preview = format_mr_comments_brief(pending)
         return (
             f"🔔 #{task['zentao_id']} 新增 {new_cnt} 条、共 {len(pending)} 条待处理评审评论：\n"
-            f"{preview}\n\n回复 `合并修复` 即可一次性打包修复（修完停闸门B，不自动 push）。"
+            f"{preview}\n\n"
+            f"{format_next_actions_menu(TaskStatus.DELIVERED.value, task['zentao_id'])}"
         )
 
     def _cmd_fix_mr(

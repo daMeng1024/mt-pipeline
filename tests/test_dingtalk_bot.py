@@ -723,4 +723,26 @@ def test_dingtalk_next_action_hints_review_reply_and_space_tolerance(
     rep_st_unlim = bot.handle_command(text="#18813 状态")
     assert "/ 不限" in rep_st_unlim
 
+    # 10. 拉取 MR 评审评论：展示全部 8 条一句话摘要（去 ### / 不断反引号）并附编号菜单
+    fake_comments = [
+        {
+            "note_id": i,
+            "author": f"审核人{i}",
+            "file_path": f"a/b/File{i}.java",
+            "line": 100 + i,
+            "body": f"### 🟠 [P1] 第{i}条问题：`code_{i}` 超长描述" + ("补充细节" * 25) + "\n\n代码位置：`a/b/File.java`",
+        }
+        for i in range(1, 9)
+    ]
+    monkeypatch.setattr(
+        ctx.mr_poller,
+        "poll_task",
+        lambda _tid: {"new_count": 0, "mr_watch": {"pending_comments": fake_comments}},
+    )
+    rep_poll = bot.handle_command(text="#18813 1")
+    assert "共 8 条待处理评审评论" in rep_poll
+    assert "8. `File8.java:108`" in rep_poll
+    assert "###" not in rep_poll and "代码位置" not in rep_poll
+    assert "2. 合并修复待处理评审评论" in rep_poll
+
     bot.stop()

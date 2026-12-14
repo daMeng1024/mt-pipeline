@@ -331,6 +331,43 @@ def evaluate_mr_watch_escalation(
     return False, ""
 
 
+def format_mr_comments_brief(
+    comments: List[Dict[str, Any]],
+    *,
+    max_items: int = 20,
+    max_line_chars: int = 80,
+) -> str:
+    """将待处理 MR 评审评论整理成「每条一句话」的简洁编号清单（不丢条、不断反引号、不带 ###）。"""
+    lines: List[str] = []
+    for idx, c in enumerate(comments[:max_items], 1):
+        raw_body = str(c.get("body") or "")
+        summary = ""
+        for raw_ln in raw_body.splitlines():
+            cand = re.sub(r"^[#>*\-\s]+", "", raw_ln).strip()
+            cand = re.sub(r"\*\*(.+?)\*\*", r"\1", cand)
+            cand = cand.replace("`", "").strip()
+            cand = re.sub(r"\s+", " ", cand)
+            if cand:
+                summary = cand
+                break
+        if not summary:
+            summary = "（空评论）"
+        if len(summary) > max_line_chars:
+            summary = summary[: max(20, max_line_chars - 1)].rstrip() + "…"
+
+        fp = str(c.get("file_path") or "").strip()
+        loc = ""
+        if fp:
+            base = fp.rsplit("/", 1)[-1]
+            loc = f"`{base}:{c['line']}` " if c.get("line") else f"`{base}` "
+        author = str(c.get("author") or "审核人").strip()
+        lines.append(f"{idx}. {loc}（{author}）：{summary}")
+
+    if len(comments) > max_items:
+        lines.append(f"... 另有 {len(comments) - max_items} 条，请前往控制台查看完整清单")
+    return "\n".join(lines)
+
+
 def format_mr_comments_for_fix(comments: List[Dict[str, Any]]) -> str:
     """把同一批多条 MR 评审评论按 MR/文件整理成结构化修复清单，一次合并修完。"""
     lines: List[str] = [
@@ -572,19 +609,14 @@ class MrReviewPoller:
         self.db.update_task(task_id, extra_context=extra)
 
         if new_comments:
-            busy_hint = "（当前任务运行中，已排队未打断）" if is_busy else "（半自动模式：请前往控制台一键合并修复）"
-            preview_lines = "\n".join(
-                f"- {c['author']}"
-                + (f" [{c['file_path']}:{c['line']}]" if c.get("file_path") else "")
-                + f"：{c['body'][:80]}"
-                for c in pending[:4]
-            )
+            busy_hint = "（当前任务运行中，已排队未打断）" if is_busy else "（回复 `2` 或 `合并修复` 即可一次性打包修复）"
+            preview_lines = format_mr_comments_brief(pending)
             self._notify(
                 task_id,
                 f"【MR 收到 {len(new_comments)} 条新评审意见】#{task['zentao_id']} {task['title']}\n"
                 f"待处理合计 {len(pending)} 条 {busy_hint}\n"
-                f"{preview_lines}\n"
-                f"一键合并修复入口：{self._task_url(task_id)}",
+                f"{preview_lines}\n\n"
+                f"控制台：{self._task_url(task_id)}",
             )
 
         return {"new_count": len(new_comments), "mr_watch": watch, "auto_triggered": False}
