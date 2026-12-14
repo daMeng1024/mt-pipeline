@@ -55,11 +55,18 @@ def _parse_iso_dt(raw: str) -> Optional[datetime]:
 
 
 def _run_glab_api(
-    endpoint: str, timeout: int = 25, config: Optional[AppConfig] = None
+    endpoint: str,
+    timeout: int = 25,
+    config: Optional[AppConfig] = None,
+    hostname: str = "",
 ) -> Any:
+    cmd = ["glab", "api"]
+    if hostname:
+        cmd.extend(["--hostname", hostname])
+    cmd.append(endpoint)
     try:
         proc = subprocess.run(
-            ["glab", "api", endpoint],
+            cmd,
             capture_output=True,
             text=True,
             env=_build_deliver_env(config),
@@ -82,15 +89,16 @@ def _run_glab_api(
         raise MrWatchError(f"glab api 返回非 JSON: {raw[:200]}") from exc
 
 
-def get_self_gitlab_username(config: Optional[AppConfig] = None) -> str:
-    data = _run_glab_api("user", config=config)
+def get_self_gitlab_username(
+    config: Optional[AppConfig] = None, hostname: str = ""
+) -> str:
+    data = _run_glab_api("user", config=config, hostname=hostname)
     if isinstance(data, dict):
         return str(data.get("username") or "").strip()
     return ""
 
 
-def detect_gitlab_project_path(repo_path: str | Path) -> str:
-    """从仓库 origin URL 提取 GitLab 项目路径（如 root/trade_cloud）。"""
+def _get_git_origin_url(repo_path: str | Path) -> str:
     p = Path(repo_path)
     if not p.exists():
         return ""
@@ -102,8 +110,29 @@ def detect_gitlab_project_path(repo_path: str | Path) -> str:
     )
     if proc.returncode != 0:
         return ""
-    origin = (proc.stdout or "").strip()
-    proj = re.sub(r"^(?:https?://[^/]+/|git@[^:]+:)", "", origin)
+    return (proc.stdout or "").strip()
+
+
+def detect_gitlab_hostname(repo_path: str | Path) -> str:
+    """从仓库 origin URL 提取 GitLab 域名（如 gitlab.epean.cn），避免 glab 默认打到 gitlab.com。"""
+    origin = _get_git_origin_url(repo_path)
+    if not origin:
+        return ""
+    m_http = re.match(r"^(?:https?|ssh)://(?:[^@/]+@)?([^/:]+)", origin, re.IGNORECASE)
+    if m_http:
+        return m_http.group(1).strip()
+    m_scp = re.match(r"^(?:[^@]+@)?([^:]+):", origin)
+    if m_scp:
+        return m_scp.group(1).strip()
+    return ""
+
+
+def detect_gitlab_project_path(repo_path: str | Path) -> str:
+    """从仓库 origin URL 提取 GitLab 项目路径（如 root/trade_cloud）。"""
+    origin = _get_git_origin_url(repo_path)
+    if not origin:
+        return ""
+    proj = re.sub(r"^(?:(?:https?|ssh)://[^/]+/|[^@]+@[^:]+:)", "", origin)
     proj = re.sub(r"\.git$", "", proj)
     return proj.strip("/")
 
@@ -115,6 +144,7 @@ def discover_open_mrs(
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """查询该仓库当前分支对应的所有 open 状态 MR。"""
     project_path = detect_gitlab_project_path(repo_path)
+    hostname = detect_gitlab_hostname(repo_path)
     if not project_path or not branch_name:
         return project_path, []
     enc_proj = urllib.parse.quote(project_path, safe="")
@@ -122,6 +152,7 @@ def discover_open_mrs(
     data = _run_glab_api(
         f"projects/{enc_proj}/merge_requests?state=opened&source_branch={enc_branch}&per_page=20",
         config=config,
+        hostname=hostname,
     )
     mrs: List[Dict[str, Any]] = []
     if isinstance(data, list):
@@ -146,6 +177,7 @@ def fetch_mr_review_comments(
     self_username: str,
     seen_note_ids: List[int],
     config: Optional[AppConfig] = None,
+    hostname: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """只读拉取所有追踪 MR 的最新状态与新增非本人人工评审评论。
     返回 (updated_mrs, new_comments)。
@@ -158,7 +190,9 @@ def fetch_mr_review_comments(
     for mr in mrs:
         iid = int(mr["iid"])
         mr_info = _run_glab_api(
-            f"projects/{enc_proj}/merge_requests/{iid}", config=config
+            f"projects/{enc_proj}/merge_requests/{iid}",
+            config=config,
+            hostname=hostname,
         )
         state = str(mr_info.get("state") or mr.get("state") or "opened") if isinstance(mr_info, dict) else "opened"
         web_url = str((mr_info or {}).get("web_url") or mr.get("web_url") or "")
@@ -172,6 +206,7 @@ def fetch_mr_review_comments(
         discussions = _run_glab_api(
             f"projects/{enc_proj}/merge_requests/{iid}/discussions?per_page=100",
             config=config,
+            hostname=hostname,
         )
         if not isinstance(discussions, list):
             continue
@@ -314,11 +349,16 @@ def format_mr_comments_for_fix(comments: List[Dict[str, Any]]) -> str:
 
 
 def init_mr_watch_state(
-    project_path: str, mrs: List[Dict[str, Any]], *, existing: Optional[Dict[str, Any]] = None
+    project_path: str,
+    mrs: List[Dict[str, Any]],
+    *,
+    existing: Optional[Dict[str, Any]] = None,
+    hostname: str = "",
 ) -> Dict[str, Any]:
     prev = dict(existing or {})
     return {
         "enabled": bool(mrs),
+        "hostname": hostname or str(prev.get("hostname") or ""),
         "project_path": project_path or prev.get("project_path", ""),
         "mrs": mrs or prev.get("mrs", []),
         "seen_note_ids": list(prev.get("seen_note_ids") or []),
@@ -344,7 +384,7 @@ class MrReviewPoller:
         self.notifier = notifier
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._self_username_cache: Optional[str] = None
+        self._self_username_cache: Dict[str, str] = {}
 
     def start(self) -> None:
         if not self.config.mr_watch.enabled:
@@ -359,13 +399,16 @@ class MrReviewPoller:
     def stop(self) -> None:
         self._stop_ev.set()
 
-    def _get_self_username(self) -> str:
-        if self._self_username_cache is None:
+    def _get_self_username(self, hostname: str = "") -> str:
+        key = hostname or ""
+        if key not in self._self_username_cache:
             try:
-                self._self_username_cache = get_self_gitlab_username(self.config)
+                self._self_username_cache[key] = get_self_gitlab_username(
+                    self.config, hostname=hostname
+                )
             except Exception:
-                self._self_username_cache = ""
-        return self._self_username_cache
+                self._self_username_cache[key] = ""
+        return self._self_username_cache[key]
 
     def _task_url(self, task_id: int) -> str:
         return f"{self.config.server.base_url.rstrip('/')}/#task-{task_id}"
@@ -386,6 +429,9 @@ class MrReviewPoller:
             raise MrWatchError(f"任务 #{task_id} 不存在")
         extra = dict(task.get("extra_context") or {})
         watch = dict(extra.get("mr_watch") or {})
+        hostname = str(watch.get("hostname") or "") or (
+            detect_gitlab_hostname(task["repo_path"]) if task.get("repo_path") else ""
+        )
 
         # 若尚未登记 MR，尝试按分支自动发现
         if not watch.get("mrs"):
@@ -394,21 +440,26 @@ class MrReviewPoller:
             proj, discovered = discover_open_mrs(
                 task["repo_path"], task["branch_name"], config=self.config
             )
-            watch = init_mr_watch_state(proj, discovered, existing=watch)
+            watch = init_mr_watch_state(
+                proj, discovered, existing=watch, hostname=hostname
+            )
             if not watch.get("mrs"):
                 watch["last_polled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 extra["mr_watch"] = watch
                 self.db.update_task(task_id, extra_context=extra)
                 return {"new_count": 0, "mr_watch": watch, "auto_triggered": False}
+        elif hostname and not watch.get("hostname"):
+            watch["hostname"] = hostname
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self_user = self._get_self_username()
+        self_user = self._get_self_username(hostname=hostname)
         updated_mrs, new_comments = fetch_mr_review_comments(
             watch["project_path"],
             watch["mrs"],
             self_username=self_user,
             seen_note_ids=watch.get("seen_note_ids") or [],
             config=self.config,
+            hostname=hostname,
         )
         watch["mrs"] = updated_mrs
         watch["last_polled_at"] = now_str
@@ -620,7 +671,8 @@ class MrReviewPoller:
                     if not t.get("repo_slot"):
                         continue
                     watch = (t.get("extra_context") or {}).get("mr_watch") or {}
-                    if not watch.get("enabled"):
+                    # 若已明确关闭（MR 全部合并/关闭），跳过；若尚未登记（watch 为空），允许后台补挂发现
+                    if watch and not watch.get("enabled"):
                         continue
                     try:
                         self.poll_task(t["id"])

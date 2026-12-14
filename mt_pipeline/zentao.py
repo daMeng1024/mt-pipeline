@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import html
 import importlib.util
+import io
 import json
 import os
 import re
 import subprocess
+import sys
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -274,13 +277,32 @@ def infer_project_from_title(
     return default_project
 
 
+_ZENTAO_MOD_LOCK = threading.Lock()
+_ZENTAO_MOD_CACHE: Dict[str, Any] = {}
+
+
 def _load_zentao_api_module(script_path: Path):
-    spec = importlib.util.spec_from_file_location("_mt_zentao_api", str(script_path))
-    if spec is None or spec.loader is None:
-        raise ZentaoError(f"无法加载禅道脚本模块: {script_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    key = str(script_path.resolve())
+    with _ZENTAO_MOD_LOCK:
+        mod = _ZENTAO_MOD_CACHE.get(key)
+        if mod is None:
+            spec = importlib.util.spec_from_file_location("_mt_zentao_api", str(script_path))
+            if spec is None or spec.loader is None:
+                raise ZentaoError(f"无法加载禅道脚本模块: {script_path}")
+            mod = importlib.util.module_from_spec(spec)
+            # 隔离外部 CLI 脚本顶层的 `sys.stdout = io.TextIOWrapper(sys.stdout.buffer, ...)`，
+            # 防止其替换进程 stdout 并导致原 stdout 被 GC 关闭（ValueError: I/O operation on closed file）
+            orig_stdout = sys.stdout
+            sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                sys.stdout = orig_stdout
+            _ZENTAO_MOD_CACHE[key] = mod
+        for attr in ("ZENTAO_URL", "ZENTAO_ACCOUNT", "ZENTAO_PASSWORD"):
+            if os.environ.get(attr):
+                setattr(mod, attr, os.environ[attr])
+        return mod
 
 
 def _extract_account(val: Any) -> str:

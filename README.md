@@ -4,7 +4,7 @@
 
 ## 系统架构总览
 
-> 完整架构图、状态机流转、进程/线程运行模型（含重启行为说明）与模块代码地图见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
+> 完整架构图、状态机流转、进程/线程运行模型（含重启行为说明）与模块代码地图见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**；钉钉专属控制群完整指令手册见 **[docs/DINGTALK_COMMANDS.md](docs/DINGTALK_COMMANDS.md)**。
 
 ```mermaid
 flowchart LR

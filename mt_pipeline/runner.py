@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
+from mt_pipeline.dingtalk_bot import format_next_actions_menu
 from mt_pipeline.engines import (
     EngineResult,
     detect_quota_or_rate_limit_error,
@@ -38,7 +39,11 @@ from mt_pipeline.mr_deliver import (
     execute_mr_deliver,
     run_mr_dry_run,
 )
-from mt_pipeline.mr_watch import discover_open_mrs, init_mr_watch_state
+from mt_pipeline.mr_watch import (
+    detect_gitlab_hostname,
+    discover_open_mrs,
+    init_mr_watch_state,
+)
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.product_qa import (
     build_product_draft,
@@ -415,7 +420,8 @@ class PipelineRunner:
                 task_id,
                 f"【流水台中断阻塞】#{task['zentao_id']} {task['title']}\n"
                 f"中断阶段：{stage}\n"
-                f"原因：{err[:320]}\n"
+                f"原因：{err[:320]}\n\n"
+                f"{format_next_actions_menu(TaskStatus.FAILED.value, task['zentao_id'])}\n"
                 f"处理入口：{self._task_url(task_id)}",
             )
 
@@ -1269,7 +1275,7 @@ class PipelineRunner:
             f"{card_title}\n"
             f"仓库：{task['repo_slot']} | 引擎：{eng_cfg.engine} | {qa_summary}{conflict_line}\n\n"
             f"{body_text}\n\n"
-            f"👉 直接引用本条回复：「批准」/「批准 unit_only」/「问产品」/「看方案」/ 或直接发文字或截图继续修订\n"
+            f"{format_next_actions_menu(TaskStatus.WAIT_PLAN_APPROVAL.value, task['zentao_id'])}\n"
             f"📄 完整方案阅读页：{self._doc_url(task_id, 'plan')}\n"
             f"控制台：{self._task_url(task_id)}",
         )
@@ -1621,7 +1627,7 @@ class PipelineRunner:
                 task_id,
                 f"【待人工本地自测】#{task['zentao_id']} {task['title']}\n"
                 f"编译与单测硬门禁已通过，请在本地验证后操作：\n"
-                f"👉 引用本条回复：「通过 <自测证据>」或「打回 <问题描述>」\n"
+                f"{format_next_actions_menu(TaskStatus.WAIT_MANUAL_SELFTEST.value, task['zentao_id'])}\n"
                 f"控制台：{self._task_url(task_id)}",
             )
             return True
@@ -1816,7 +1822,7 @@ class PipelineRunner:
                 f"【独立审查发现阻断问题】#{task['zentao_id']} {task['title']}\n"
                 f"{verdict.summary}\n\n"
                 f"{body_preview}\n\n"
-                f"👉 引用本条回复：「修复」/「修复 <补充重点>」/「忽略」/「看审查」\n"
+                f"{format_next_actions_menu(TaskStatus.WAIT_REVIEW_DECISION.value, task['zentao_id'])}\n"
                 f"📄 完整审查阅读页：{self._doc_url(task_id, 'review')}\n"
                 f"控制台：{self._task_url(task_id)}",
             )
@@ -1957,11 +1963,11 @@ class PipelineRunner:
             if zt_note_raw
             else "（空）"
         )
-        deliver_hint = (
-            "「强行交付 <理由>」/「看草稿」/「预览」"
-            if pow_res.get("has_blocking_issues")
-            else "「确认交付」/「确认交付 不写禅道」/「看草稿」/「预览」"
+        deliver_menu = format_next_actions_menu(
+            TaskStatus.WAIT_MR_APPROVAL.value, task["zentao_id"]
         )
+        if pow_res.get("has_blocking_issues"):
+            deliver_menu += "\n（当前存在交付红灯项，确认人工复核无误请回复：`强行交付 <放行理由>`）"
         self._notify(
             task_id,
             f"【待审批交付 · 闸门B（MR 草稿预览）】#{task['zentao_id']} {task['title']}\n"
@@ -1971,7 +1977,7 @@ class PipelineRunner:
             f"**3. MR 描述预览**\n{mr_desc_preview}\n\n"
             f"**4. 禅道备注预览**\n{zt_note_preview}\n\n"
             f"**交付证明（{pow_res['passed_count']}/{pow_res['total_count']} 通过）：**\n{pow_lines}\n\n"
-            f"👉 引用本条回复：{deliver_hint}\n"
+            f"{deliver_menu}\n"
             f"📄 MR 完整草稿阅读页（含全部变更文件清单）：{self._doc_url(task_id, 'mr_draft')}\n"
             f"控制台：{self._task_url(task_id)}",
         )
@@ -2070,7 +2076,7 @@ class PipelineRunner:
             if self.config.mr_watch.enabled and task.get("repo_path") and task.get("branch_name"):
                 try:
                     proj_path, open_mrs = discover_open_mrs(
-                        task["repo_path"], task["branch_name"]
+                        task["repo_path"], task["branch_name"], config=self.config
                     )
                     if open_mrs:
                         refreshed = self.db.get_task(task_id) or task
@@ -2079,6 +2085,7 @@ class PipelineRunner:
                             proj_path,
                             open_mrs,
                             existing=extra_now.get("mr_watch"),
+                            hostname=detect_gitlab_hostname(task["repo_path"]),
                         )
                         self.db.update_task(task_id, extra_context=extra_now)
                         mr_desc = ", ".join(
@@ -2103,8 +2110,10 @@ class PipelineRunner:
             self._publish_state(task_id)
             self._notify(
                 task_id,
-                f"【已交付】#{task['zentao_id']} {task['title']}\n"
-                f"mr-create.sh 已完成执行，详情：{self._task_url(task_id)}",
+                f"【已交付 · 待 MR 评审】#{task['zentao_id']} {task['title']}\n"
+                f"mr-create.sh 已完成执行（仓库锁默认保留，后台将自动监听 MR 评审评论）。\n\n"
+                f"{format_next_actions_menu(TaskStatus.DELIVERED.value, task['zentao_id'])}\n"
+                f"详情：{self._task_url(task_id)}",
             )
         except Exception as exc:
             if dry_run_only:

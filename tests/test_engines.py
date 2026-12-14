@@ -277,3 +277,41 @@ def test_infer_project_from_title() -> None:
     assert infer_project_from_title("海外仓配货包装录像优化") == "print-agent"
     assert infer_project_from_title("web 入库异常处理页") == "web-app"
     assert infer_project_from_title("【物流面单】把面单保存时长配置到枚举") == "backend-service"
+
+
+def test_load_zentao_api_module_preserves_stdout_across_reloads(tmp_path: Path) -> None:
+    """外部 zentao_api.py 顶层重包 sys.stdout 时，多次加载绝不能破坏或关闭进程真实 stdout。"""
+    import io
+    import sys
+    from mt_pipeline.zentao import _ZENTAO_MOD_CACHE, _load_zentao_api_module
+
+    fake_script = tmp_path / "fake_zentao_api.py"
+    fake_script.write_text(
+        "import io, os, sys\n"
+        "sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')\n"
+        "ZENTAO_URL = os.environ.get('ZENTAO_URL', '')\n"
+        "LOADED_COUNT = 1\n",
+        encoding="utf-8",
+    )
+    orig = sys.stdout
+    probe_buf = io.BytesIO()
+    probe_stdout = io.TextIOWrapper(probe_buf, encoding="utf-8")
+    sys.stdout = probe_stdout
+    try:
+        m1 = _load_zentao_api_module(fake_script)
+        assert sys.stdout is probe_stdout
+        assert not probe_stdout.closed
+        probe_stdout.write("ok1\n")
+        probe_stdout.flush()
+
+        # 再次调用命中缓存且仍不关闭 stdout
+        m2 = _load_zentao_api_module(fake_script)
+        assert m2 is m1
+        assert sys.stdout is probe_stdout
+        assert not probe_stdout.closed
+        probe_stdout.write("ok2\n")
+        probe_stdout.flush()
+        assert probe_buf.getvalue().decode("utf-8") == "ok1\nok2\n"
+    finally:
+        sys.stdout = orig
+        _ZENTAO_MOD_CACHE.pop(str(fake_script.resolve()), None)

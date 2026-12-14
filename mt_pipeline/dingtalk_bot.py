@@ -78,6 +78,104 @@ class DingTalkControlError(RuntimeError):
     pass
 
 
+def _is_active_task(task: Dict[str, Any]) -> bool:
+    """判断任务是否仍需关注：未终结任务，以及已建 MR 但仍占着仓库锁或开启 MR 评审监听的交付单。"""
+    st = task.get("status")
+    if st == TaskStatus.CANCELLED.value:
+        return False
+    if st == TaskStatus.DELIVERED.value:
+        watch = (task.get("extra_context") or {}).get("mr_watch") or {}
+        return bool(
+            task.get("repo_slot")
+            or watch.get("enabled")
+            or watch.get("pending_comments")
+        )
+    return True
+
+
+def _task_status_label(task: Dict[str, Any]) -> str:
+    """面向群内列表/状态展示的中文状态标签（区分已交付待 MR 评审与已释放完结）。"""
+    st = str(task.get("status") or "")
+    if st == TaskStatus.DELIVERED.value and _is_active_task(task):
+        watch = (task.get("extra_context") or {}).get("mr_watch") or {}
+        pending_cnt = len(watch.get("pending_comments") or [])
+        if pending_cnt > 0:
+            return f"已交付·待修{pending_cnt}条MR评论"
+        return "已交付·待MR评审"
+    return STATUS_ZH.get(st, st)
+
+
+def format_next_actions_menu(
+    status: str, zentao_id: str = "", *, compact: bool = False
+) -> str:
+    """按任务当前状态生成统一的编号操作菜单（0 AI 额度，单一事实源）。"""
+    ref_tip = f"直接引用回复编号或发 `#{zentao_id} 编号`" if zentao_id else "直接引用回复编号"
+    if status == TaskStatus.WAIT_PLAN_APPROVAL.value:
+        if compact:
+            return "1=批准开工 | 2=看方案 | 3=问产品 | 4=批准(仅单测)（或直接引用说修改意见/发图）"
+        return (
+            f"👉 {ref_tip}（也可直接引用说修改意见/发图续聊）：\n"
+            "1. 批准开工\n"
+            "2. 看完整方案\n"
+            "3. 问产品\n"
+            "4. 批准开工（仅单测 unit_only）"
+        )
+    if status == TaskStatus.WAIT_MANUAL_SELFTEST.value:
+        if compact:
+            return "1=自测通过 | 2=看自测（有问题直接引用回复文字/截图打回）"
+        return (
+            f"👉 {ref_tip}（测出问题可直接引用说现象/发图打回）：\n"
+            "1. 自测通过，进入独立审查\n"
+            "2. 看自测报告"
+        )
+    if status == TaskStatus.WAIT_REVIEW_DECISION.value:
+        if compact:
+            return "1=回炉修复 | 2=忽略阻断 | 3=看审查（或直接引用说修改意见/发图）"
+        return (
+            f"👉 {ref_tip}（也可直接引用说修改意见/发图回炉修复）：\n"
+            "1. 按审查意见回炉修复\n"
+            "2. 忽略阻断，直接起草 MR\n"
+            "3. 看完整审查报告"
+        )
+    if status == TaskStatus.WAIT_MR_APPROVAL.value:
+        if compact:
+            return "1=确认交付 | 2=看草稿 | 3=交付不写禅道 | 4=预检"
+        return (
+            f"👉 {ref_tip}：\n"
+            "1. 确认交付（提交 + 建 MR + 写禅道）\n"
+            "2. 看完整草稿\n"
+            "3. 确认交付（只建 MR，不写禅道）\n"
+            "4. 预检（dry-run，不提交）"
+        )
+    if status == TaskStatus.DELIVERED.value:
+        if compact:
+            return "1=拉评审 | 2=合并修复 | 3=释放仓库"
+        return (
+            f"👉 {ref_tip}：\n"
+            "1. 拉取 MR 评审评论\n"
+            "2. 合并修复待处理评审评论\n"
+            "3. 释放仓库锁"
+        )
+    if status == TaskStatus.FAILED.value:
+        if compact:
+            return "1=继续重跑 | 2=放开预算不限 | 3=看状态报错"
+        return (
+            f"👉 {ref_tip}：\n"
+            "1. 继续重跑当前中断阶段\n"
+            "2. 放开预算不限\n"
+            "3. 查看状态与报错详情"
+        )
+    if status == TaskStatus.CANCELLED.value:
+        return "发 `录单 <单号>` 重新入台" if compact else f"👉 已取消，如需重做请发 `录单 {zentao_id or '<单号>'}`"
+    if compact:
+        return "1=看状态 | 2=中止"
+    return (
+        f"👉 {ref_tip}：\n"
+        "1. 查看最新状态\n"
+        "2. 中止当前步骤"
+    )
+
+
 def _strip_leading_at_mentions(text: str) -> str:
     """剥离钉钉引用机器人消息时自动带上的行首 @机器人名 / <@openId> 前缀。"""
     s = (text or "").strip()
@@ -91,19 +189,19 @@ def _strip_leading_at_mentions(text: str) -> str:
 
 
 def _extract_zentao_id_from_text(text: str) -> str:
-    """从消息或引用原文提取禅道编号（如 #10001 / task-10001 / bug-20096 / task-view-10001.html）。"""
+    """从消息或引用原文提取禅道编号（如 #10001 / #10001状态 / task-10001 / bug-20096 / task-view-10001.html）。"""
     s = (text or "").strip()
     if not s:
         return ""
     for pat in (
         r"(?:task|bug)-view-(\d{3,})\.html",
-        r"(?:task|bug)[-:_# ]+(\d{3,})\b",
-        r"#(\d{3,})\b",
+        r"(?:task|bug)[-:_# ]+(\d{3,})(?!\d)",
+        r"#(\d{3,})(?!\d)",
     ):
         m = re.search(pat, s, re.IGNORECASE)
         if m:
             return m.group(1)
-    # 行首纯数字（如 "10001 状态"）
+    # 行首纯数字（保留空白或行尾边界，避免把 "2026年..." 误识别为 #2026）
     m_head = re.match(r"^(\d{4,7})(?:\s+|$)", s)
     if m_head:
         return m_head.group(1)
@@ -114,7 +212,7 @@ def _strip_leading_task_ref(text: str) -> str:
     """剥离指令开头的 #10001 / task-10001 / 10001 前缀，保留实际命令正文。"""
     s = (text or "").strip()
     s = re.sub(
-        r"^(?:https?://\S+(?:task|bug)-view-\d+\.html|(?:task|bug)[-:_# ]*\d+|#\d{3,}|\d{4,7})\s*",
+        r"^(?:https?://\S+(?:task|bug)-view-\d+\.html|(?:task|bug)[-:_# ]*\d+|#\d{3,}|\d{4,7}(?=\s|$))\s*",
         "",
         s,
         count=1,
@@ -272,27 +370,14 @@ def _split_markdown_chunks(
 
 def _help_text() -> str:
     return (
-        "【mt-pipeline 钉钉群控指令速查】\n\n"
-        "一、全局查看与录单\n"
-        "- `列表`：查看进行中/待审批/最近任务\n"
-        "- `待办`：查看指派给我的禅道待办\n"
-        "- `录单 10002 [项目] [补充说明]`：建单并自动出方案\n"
-        "- `额度`：查看 Claude / AGY 剩余套餐额度\n"
-        "- `仓库`：查看独立仓库池占用与空闲状态\n\n"
-        "二、直接「引用回复」机器人通知（免输单号）\n"
-        "- 闸门A通知 → 回 `批准` / `批准 unit_only` / `问产品` / `选产品 <姓名>` / `吸收产品回复` / `看方案`（左侧分段全文+阅读页）/ 直接发文字或截图续聊\n"
-        "- 人工自测通知 → 回 `通过 <证据>` / `打回 <问题>`（均支持附截图）\n"
-        "- 审查阻断通知 → 回 `修复 [说明]` / `忽略 [理由]` / `看审查`（左侧分段全文+阅读页）\n"
-        "- 闸门B通知 → 回 `预览` / `确认交付` / `确认交付 不写禅道` / `强行交付 <理由>` / `看草稿`\n"
-        "- MR评审通知 → 回 `合并修复 [说明]`\n\n"
-        "三、指定单号控制（不引用时加 #编号）\n"
-        "- `#10001 状态 / 看方案 / 看构建 / 看自测 / 看审查 / 看草稿`\n"
-        "- `#10001 续聊 <内容>` / `#10001 新会话 <内容>`\n"
-        "- `#10001 选产品 <姓名>` / `#10001 选测试 <姓名>` / `#10001 吸收产品回复 [说明]`\n"
-        "- `#10001 重跑 <implement|build_test|selftest|review|draft_mr> [说明]`\n"
-        "- `#10001 调预算 <总金额|不限>` / `#10001 调预算 <analyze|implement|selftest|review|draft_mr> <金额|不限> [工具次数]`\n"
-        "- `#10001 切引擎 <方案|编码|自测|审查|草稿|全部> <claude|agy|codex> [模型名]` / `#10001 切引擎 默认`\n"
-        "- `#10001 中止` / `#10001 拉评审` / `#10001 释放仓库` / `#10001 取消`"
+        "【mt-pipeline 钉钉群控指令速查（不用背命令）】\n\n"
+        "1️⃣ **跟着编号回数字**：每次任务停下、发 `列表` / `状态` 或没识别到指令时，机器人都会直接列出 `1 / 2 / 3 / 4` 选项，引用那条消息回个数字（或发 `#单号 1`）就能推进。\n"
+        "2️⃣ **提意见直接引用说人话**：审方案、人工自测、审查阻断这 3 个阶段，直接引用通知/报告回复文字或发截图，不用加指令前缀。\n\n"
+        "**平时记住这 4 个词就够了：**\n"
+        "- `列表` / `待办`：看当前任务和下一步编号 / 看禅道待办\n"
+        "- `录单 <禅道号> [项目]`：新建任务并自动出方案\n"
+        "- `额度` / `仓库`：看 AI 剩余额度 / 仓库占用\n"
+        "- 进阶维护（按需用）：`#单号 重跑 <阶段>`、`#单号 调预算 不限`、`#单号 切引擎 编码 codex`、`#单号 取消`"
     )
 
 
@@ -445,22 +530,19 @@ class DingTalkControlPoller:
                 "⚠️ 未能从引用消息中识别到禅道单号（已拦截防串单），请显式带上 `#禅道号` 重试（例如 `#10001 调预算 不限`）。",
             )
 
-        # 仅当整个流水台只有 1 条未终结任务（排除已交付/已取消）时才允许省略单号，绝不跨 FAILED/运行中 任务误匹配别单
-        active_tasks = [
-            t
-            for t in tasks
-            if t.get("status") not in (TaskStatus.DELIVERED.value, TaskStatus.CANCELLED.value)
-        ]
+        # 仅当整个流水台只有 1 条仍需关注的任务（含已建 MR 但未释放仓库/仍在评审中的交付单）时才允许省略单号
+        active_tasks = [t for t in tasks if _is_active_task(t)]
         if len(active_tasks) == 1:
             return active_tasks[0], ""
         if len(active_tasks) > 1:
             lines = "\n".join(
-                f"- #{t['zentao_id']} [{STATUS_ZH.get(t['status'], t['status'])}] {t['title'][:30]}"
+                f"- #{t['zentao_id']} [{_task_status_label(t)}] {t['title'][:30]}\n"
+                f"  ↳ {format_next_actions_menu(t['status'], compact=True)}"
                 for t in active_tasks[:6]
             )
             return (
                 None,
-                f"当前有 {len(active_tasks)} 个进行中/待处理任务，为防串单请引用带 `#单号` 的通知或显式写明 `#禅道号`：\n{lines}",
+                f"当前有 {len(active_tasks)} 个进行中/待处理任务（防串单：发 `#单号 编号` 或引用对应通知回编号）：\n{lines}",
             )
         return None, "未识别到目标任务编号，请引用机器人通知回复或写明 `#禅道号`（发 `列表` 查看全部任务）。"
 
@@ -517,7 +599,11 @@ class DingTalkControlPoller:
         if low in ("仓库", "仓库池", "repos"):
             return self._cmd_repos()
 
-        m_create = re.match(r"^(?:录单|接单|新建|create)\s+(.+)$", raw, re.IGNORECASE | re.DOTALL)
+        m_create = re.match(
+            r"^(?:(?:录单|接单)\s*(?=\d|(?:task|bug)|https?://)|(?:录单|接单|新建|create)\s+)(.+)$",
+            raw,
+            re.IGNORECASE | re.DOTALL,
+        )
         if m_create:
             return self._cmd_create_task(m_create.group(1).strip())
 
@@ -532,6 +618,18 @@ class DingTalkControlPoller:
         tid = int(task["id"])
         zid = task["zentao_id"]
         st = task["status"]
+
+        # 编号快捷操作（仅匹配独立单个数字 1~4 或「选1~选4」，绝不与「1、xxx 2、xxx」多条反馈冲突）
+        m_choice = re.match(r"^(?:选\s*)?([1-4])$", cmd_body)
+        if m_choice and not mids:
+            chosen_reply = self._dispatch_numbered_choice(
+                task,
+                int(m_choice.group(1)),
+                message_id=message_id,
+                media_ids=mids,
+            )
+            if chosen_reply:
+                return chosen_reply
 
         # 只读查看类
         if low in ("状态", "详情", "status"):
@@ -551,11 +649,19 @@ class DingTalkControlPoller:
         if low in ("中止", "停止", "stop"):
             return self._cmd_stop(task)
 
-        m_budget = re.match(r"^(?:调预算|预算|加预算|budget)\s+(.+)$", cmd_body, re.IGNORECASE)
+        m_budget = re.match(
+            r"^(?:(?:调预算|加预算)\s*|(?:预算|budget)\s+)(.+)$",
+            cmd_body,
+            re.IGNORECASE,
+        )
         if m_budget:
             return self._cmd_budget(task, m_budget.group(1).strip())
 
-        m_engine = re.match(r"^(?:切引擎|换引擎|切模型|换模型|引擎|engine)\s+(.+)$", cmd_body, re.IGNORECASE)
+        m_engine = re.match(
+            r"^(?:(?:切引擎|换引擎|切模型|换模型)\s*|(?:引擎|engine)\s+)(.+)$",
+            cmd_body,
+            re.IGNORECASE,
+        )
         if m_engine:
             return self._cmd_switch_engine(task, m_engine.group(1).strip())
 
@@ -566,7 +672,7 @@ class DingTalkControlPoller:
             return self._cmd_cancel(task)
 
         m_retry = re.match(
-            r"^(?:重跑|retry)\s+(intake|analyze|implement|build_test|selftest|review|draft_mr)(?:\s+([\s\S]+))?$",
+            r"^(?:重跑\s*|retry\s+)(intake|analyze|implement|build_test|selftest|review|draft_mr)(?:\s+([\s\S]+))?$",
             cmd_body,
             re.IGNORECASE,
         )
@@ -597,7 +703,7 @@ class DingTalkControlPoller:
         if low in ("拉评审", "拉评论", "查评论", "poll"):
             return self._cmd_poll_mr(task)
 
-        m_mr_fix = re.match(r"^(强行)?(?:合并修复|修评审|修评论)(?:\s+([\s\S]+))?$", cmd_body)
+        m_mr_fix = re.match(r"^(强行)?(?:合并修复|修评审|修评论)(?:\s*([\s\S]+))?$", cmd_body)
         if m_mr_fix:
             return self._cmd_fix_mr(
                 task,
@@ -607,24 +713,29 @@ class DingTalkControlPoller:
                 media_ids=mids,
             )
 
-        # 闸门 A：批准方案
-        m_approve = re.match(r"^(?:批准|批准方案|同意|开工|approve)(?:\s+([\s\S]+))?$", cmd_body, re.IGNORECASE)
+        # 闸门 A：批准方案（保留短词后空白边界，避免「同意的话...」误触发开工）
+        m_approve = re.match(
+            r"^(?:批准方案\s*([\s\S]*)|(?:批准|同意|开工|approve)(?:\s+([\s\S]+))?)$",
+            cmd_body,
+            re.IGNORECASE,
+        )
         if m_approve:
+            approve_arg = (m_approve.group(1) if m_approve.group(1) is not None else (m_approve.group(2) or "")).strip()
             return self._cmd_approve_plan(
                 task,
-                (m_approve.group(1) or "").strip(),
+                approve_arg,
                 message_id=message_id,
                 media_ids=mids,
             )
 
         # 闸门 A：选产品/选测试/发送产品确认/吸收产品私聊回复
-        m_pick_contact = re.match(r"^(选产品|改选产品|选测试|改选测试)\s+(.+)$", cmd_body)
+        m_pick_contact = re.match(r"^(选产品|改选产品|选测试|改选测试)\s*(.+)$", cmd_body)
         if m_pick_contact:
             role = "tester" if "测试" in m_pick_contact.group(1) else "product"
             return self._cmd_pick_contact(task, role=role, arg_str=m_pick_contact.group(2).strip())
 
         m_absorb = re.match(
-            r"^(?:吸收产品回复|吸收回复|确认产品回复)(?:\s+([\s\S]+))?$",
+            r"^(?:吸收产品回复|吸收回复|确认产品回复)(?:\s*([\s\S]+))?$",
             cmd_body,
         )
         if m_absorb:
@@ -635,14 +746,14 @@ class DingTalkControlPoller:
                 media_ids=mids,
             )
 
-        m_ask_prod = re.match(r"^(?:问产品|发产品|询问产品)(?:\s+(群|群聊|私聊|dm|group))?$", cmd_body, re.IGNORECASE)
+        m_ask_prod = re.match(r"^(?:问产品|发产品|询问产品)(?:\s*(群|群聊|私聊|dm|group))?$", cmd_body, re.IGNORECASE)
         if m_ask_prod:
             ch_arg = (m_ask_prod.group(1) or "").lower()
             ch = "dm" if ch_arg in ("私聊", "dm") else ("group" if ch_arg in ("群", "群聊", "group") else "")
             return self._cmd_ask_product(task, channel_override=ch)
 
         # 人工自测确认（manual_local）
-        m_self_pass = re.match(r"^(?:通过|自测通过)\s*([\s\S]*)$", cmd_body)
+        m_self_pass = re.match(r"^(?:自测通过|通过)\s*([\s\S]*)$", cmd_body)
         if m_self_pass and st == TaskStatus.WAIT_MANUAL_SELFTEST.value:
             note = m_self_pass.group(1).strip() or "钉钉群内确认本地自测通过"
             return self._cmd_manual_selftest(
@@ -653,7 +764,7 @@ class DingTalkControlPoller:
                 media_ids=mids,
             )
 
-        m_self_rej = re.match(r"^(?:打回|自测打回|自测失败)(?:\s+([\s\S]+))?$", cmd_body)
+        m_self_rej = re.match(r"^(?:自测打回|自测失败|打回)(?:\s*([\s\S]+))?$", cmd_body)
         if m_self_rej and st == TaskStatus.WAIT_MANUAL_SELFTEST.value and ((m_self_rej.group(1) or "").strip() or mids):
             return self._cmd_manual_selftest(
                 task,
@@ -663,23 +774,33 @@ class DingTalkControlPoller:
                 media_ids=mids,
             )
 
-        # 独立审查阻断决策
-        m_rev_fix = re.match(r"^(?:修复|回炉修复|审查修复|fix)(?:\s+([\s\S]+))?$", cmd_body, re.IGNORECASE)
+        # 独立审查阻断决策（「忽略」短词保留空白边界，避免「忽略大小写有bug」误跳过阻断）
+        m_rev_fix = re.match(
+            r"^(?:(?:回炉修复|审查修复|修复)\s*([\s\S]*)|fix(?:\s+([\s\S]+))?)$",
+            cmd_body,
+            re.IGNORECASE,
+        )
         if m_rev_fix and st in (TaskStatus.WAIT_REVIEW_DECISION.value, TaskStatus.FAILED.value):
+            fix_note = (m_rev_fix.group(1) if m_rev_fix.group(1) is not None else (m_rev_fix.group(2) or "")).strip()
             return self._cmd_review_decision(
                 task,
                 "fix",
-                (m_rev_fix.group(1) or "").strip(),
+                fix_note,
                 message_id=message_id,
                 media_ids=mids,
             )
 
-        m_rev_ign = re.match(r"^(?:忽略|忽略阻断|ignore)(?:\s+([\s\S]+))?$", cmd_body, re.IGNORECASE)
+        m_rev_ign = re.match(
+            r"^(?:忽略阻断\s*([\s\S]*)|(?:忽略|ignore)(?:\s+([\s\S]+))?)$",
+            cmd_body,
+            re.IGNORECASE,
+        )
         if m_rev_ign and st in (TaskStatus.WAIT_REVIEW_DECISION.value, TaskStatus.FAILED.value):
+            ign_note = (m_rev_ign.group(1) if m_rev_ign.group(1) is not None else (m_rev_ign.group(2) or "")).strip()
             return self._cmd_review_decision(
                 task,
                 "ignore",
-                (m_rev_ign.group(1) or "").strip(),
+                ign_note,
                 message_id=message_id,
                 media_ids=mids,
             )
@@ -688,7 +809,7 @@ class DingTalkControlPoller:
         if low in ("预览", "预检", "dry-run", "dryrun"):
             return self._cmd_deliver_mr(task, dry_run_only=True)
 
-        m_deliver = re.match(r"^(确认交付|强行交付)(?:\s+([\s\S]+))?$", cmd_body)
+        m_deliver = re.match(r"^(确认交付|强行交付)(?:\s*([\s\S]+))?$", cmd_body)
         if m_deliver:
             is_force = m_deliver.group(1) == "强行交付"
             rest = (m_deliver.group(2) or "").strip()
@@ -716,7 +837,7 @@ class DingTalkControlPoller:
                 media_ids=mids,
             )
 
-        # 智能兜底：引用了闸门 A 方案卡片，或该任务正处于闸门 A，直接把文字/截图当作方案续聊！
+        # 智能兜底 1：闸门 A 方案审批阶段，直接把文字/截图当作方案续聊
         if st == TaskStatus.WAIT_PLAN_APPROVAL.value and (cmd_body or mids):
             return self._cmd_chat_plan(
                 task,
@@ -726,10 +847,115 @@ class DingTalkControlPoller:
                 media_ids=mids,
             )
 
+        # 智能兜底 2：人工自测阶段，引用通知回复问题文字/截图，直接打回修复
+        if st == TaskStatus.WAIT_MANUAL_SELFTEST.value and is_reply and (cmd_body or mids):
+            return self._cmd_manual_selftest(
+                task,
+                passed=False,
+                evidence=cmd_body,
+                message_id=message_id,
+                media_ids=mids,
+            )
+
+        # 智能兜底 3：审查阻断待决策阶段，引用通知或审查报告回复文字/截图，直接触发回炉修复
+        if st == TaskStatus.WAIT_REVIEW_DECISION.value and is_reply and (cmd_body or mids):
+            return self._cmd_review_decision(
+                task,
+                "fix",
+                cmd_body,
+                message_id=message_id,
+                media_ids=mids,
+            )
+
         return (
-            f"未匹配到任务 #{zid}（当前状态：{STATUS_ZH.get(st, st)}）的对应操作。\n"
-            "发送 `帮助` 查看指令列表，或发 `#{} 状态` 确认当前阶段。".format(zid)
+            f"未匹配到任务 #{zid}（当前状态：{STATUS_ZH.get(st, st)}）的操作。\n"
+            f"{format_next_actions_menu(st, zid)}"
         )
+
+    def _dispatch_numbered_choice(
+        self,
+        task: Dict[str, Any],
+        choice: int,
+        *,
+        message_id: str = "",
+        media_ids: Optional[List[str]] = None,
+    ) -> str:
+        """把各状态下的编号回复（1/2/3/4）直接映射到对应动作，免记命令名。"""
+        st = task["status"]
+        mids = list(media_ids or [])
+
+        if st == TaskStatus.WAIT_PLAN_APPROVAL.value:
+            if choice == 1:
+                return self._cmd_approve_plan(task, "", message_id=message_id, media_ids=mids)
+            if choice == 2:
+                return self._cmd_view_doc(task, "plan", "实施方案 (plan.md)")
+            if choice == 3:
+                return self._cmd_ask_product(task, channel_override="")
+            if choice == 4:
+                return self._cmd_approve_plan(task, "unit_only", message_id=message_id, media_ids=mids)
+
+        elif st == TaskStatus.WAIT_MANUAL_SELFTEST.value:
+            if choice == 1:
+                return self._cmd_manual_selftest(
+                    task,
+                    passed=True,
+                    evidence="钉钉群内确认本地自测通过",
+                    message_id=message_id,
+                    media_ids=mids,
+                )
+            if choice == 2:
+                return self._cmd_view_doc(task, "selftest", "自测报告 (selftest-report.md)")
+
+        elif st == TaskStatus.WAIT_REVIEW_DECISION.value:
+            if choice == 1:
+                return self._cmd_review_decision(task, "fix", "", message_id=message_id, media_ids=mids)
+            if choice == 2:
+                return self._cmd_review_decision(task, "ignore", "", message_id=message_id, media_ids=mids)
+            if choice == 3:
+                return self._cmd_view_doc(task, "review", "独立审查报告 (code-review.md)")
+
+        elif st == TaskStatus.WAIT_MR_APPROVAL.value:
+            if choice == 1:
+                return self._cmd_deliver_mr(task, dry_run_only=False, write_zentao_note=True)
+            if choice == 2:
+                return self._cmd_view_draft(task)
+            if choice == 3:
+                return self._cmd_deliver_mr(task, dry_run_only=False, write_zentao_note=False)
+            if choice == 4:
+                return self._cmd_deliver_mr(task, dry_run_only=True)
+
+        elif st == TaskStatus.DELIVERED.value:
+            if choice == 1:
+                return self._cmd_poll_mr(task)
+            if choice == 2:
+                return self._cmd_fix_mr(
+                    task,
+                    extra_note="",
+                    override_escalation=False,
+                    message_id=message_id,
+                    media_ids=mids,
+                )
+            if choice == 3:
+                return self._cmd_release_slot(task)
+
+        elif st == TaskStatus.FAILED.value:
+            if choice == 1:
+                cur_stage = str(task.get("current_stage") or "implement")
+                if cur_stage not in ("intake", "analyze", "implement", "build_test", "selftest", "review", "draft_mr"):
+                    cur_stage = "implement"
+                return self._cmd_retry(task, cur_stage, "", message_id=message_id, media_ids=mids)
+            if choice == 2:
+                return self._cmd_budget(task, "不限")
+            if choice == 3:
+                return self._cmd_task_status(task)
+
+        elif st != TaskStatus.CANCELLED.value:
+            if choice == 1:
+                return self._cmd_task_status(task)
+            if choice == 2:
+                return self._cmd_stop(task)
+
+        return ""
 
     # ==================== 各类指令实现 ====================
 
@@ -739,13 +965,16 @@ class DingTalkControlPoller:
             return "当前流水台暂无任务。发送 `待办` 查看禅道待办，或 `录单 <编号>` 建单。"
         lines = ["【流水台任务列表（最近 12 条）】"]
         for t in tasks[:12]:
-            st_zh = STATUS_ZH.get(t["status"], t["status"])
+            st_zh = _task_status_label(t)
             run_tag = "⏳ " if self.runner.is_running(t["id"]) else ""
             cost = float(t.get("total_cost_usd") or 0)
-            lines.append(
+            line = (
                 f"- {run_tag}#{t['zentao_id']} [{st_zh}] {t['title'][:28]} "
                 f"({t.get('repo_slot') or t['project']}, ${cost:.2f})"
             )
+            if _is_active_task(t):
+                line += f"\n  ↳ {format_next_actions_menu(t['status'], compact=True)}"
+            lines.append(line)
         return "\n".join(lines)
 
     def _cmd_zentao_inbox(self) -> str:
@@ -849,7 +1078,7 @@ class DingTalkControlPoller:
 
     def _cmd_task_status(self, task: Dict[str, Any]) -> str:
         tid = int(task["id"])
-        st_zh = STATUS_ZH.get(task["status"], task["status"])
+        st_zh = _task_status_label(task)
         running = "是" if self.runner.is_running(tid) else "否"
         extra = task.get("extra_context") or {}
         lim = float(extra.get("max_task_cost_usd_override") or self.config.pipeline.max_task_cost_usd or 0)
@@ -872,7 +1101,8 @@ class DingTalkControlPoller:
             f"- 分支：`{task.get('branch_name') or '-'}`\n"
             f"- 引擎：{eng_summary}\n"
             f"- 费用：${spent:.3f} / ${lim:.2f}{err_part}\n\n"
-            f"最近事件：\n{ev_lines or '- 暂无'}"
+            f"最近事件：\n{ev_lines or '- 暂无'}\n\n"
+            f"{format_next_actions_menu(task['status'], task['zentao_id'])}"
         )
 
     def _cmd_view_doc(self, task: Dict[str, Any], kind: str, title: str) -> str:
@@ -895,6 +1125,8 @@ class DingTalkControlPoller:
         zid = task["zentao_id"]
         doc_url = f"{self.config.server.base_url.rstrip('/')}/api/tasks/{tid}/docs/{kind}"
 
+        next_tip = f"\n\n{format_next_actions_menu(task['status'], zid)}"
+
         # 若显式开启 send_md_files=true，则附加发送 .md 文件；默认 false（全部由左侧机器人分段发全文 + 阅读页链接）
         dc = self.config.dingtalk_control
         if dc.send_md_files and dc.group_id and doc_path.is_file():
@@ -907,13 +1139,13 @@ class DingTalkControlPoller:
                 return (
                     f"📄 已发送完整文档 **`{display_name}`**（共 {len(content)} 字）\n"
                     f"🌐 排版阅读页：{doc_url}\n\n"
-                    f"**内容预览：**\n{preview}"
+                    f"**内容预览：**\n{preview}{next_tip}"
                 )
 
         chunks = _split_markdown_chunks(content, max_chars=2400)
         total = len(chunks)
         if total == 1:
-            return f"【#{zid} {title}】\n📄 排版阅读页：{doc_url}\n\n{chunks[0]}"
+            return f"【#{zid} {title}】\n📄 排版阅读页：{doc_url}\n\n{chunks[0]}{next_tip}"
 
         # 多段时依次由左侧机器人发出前 N-1 段，最后返回第 N 段由主路由统一发送
         for idx in range(total - 1):
@@ -930,7 +1162,7 @@ class DingTalkControlPoller:
         return (
             f"【#{zid} {title}（第 {total}/{total} 段 · 完）】\n\n"
             f"{chunks[-1]}\n\n"
-            f"📄 排版阅读页（含完整表格与复制原文）：{doc_url}"
+            f"📄 排版阅读页（含完整表格与复制原文）：{doc_url}{next_tip}"
         )
 
     def _cmd_budget(self, task: Dict[str, Any], arg_str: str) -> str:

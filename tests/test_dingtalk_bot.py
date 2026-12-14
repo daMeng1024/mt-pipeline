@@ -441,3 +441,271 @@ def test_dingtalk_webhook_md_file_budget_and_product_qa_commands(
     assert "已启动 #18999 从 `implement` 阶段重跑" in rep_cont
     assert len(retried_calls) == 1 and retried_calls[0]["tid"] == tid and retried_calls[0]["stage"] == "implement"
     bot.stop()
+
+
+def test_dingtalk_next_action_hints_review_reply_and_space_tolerance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证各状态下一步提示文案、审查阻断引用回复自动触发修复、以及无歧义中文指令免空格容错与高危短词防误触。"""
+    repo_dir = tmp_path / "repo_dt3"
+    _init_git_repo(repo_dir)
+    mock_engines = {
+        st: StageEngineConfig(engine="mock", readonly=(st in ("analyze", "review", "draft_mr")))
+        for st in ("analyze", "implement", "selftest", "review", "draft_mr")
+    }
+    cfg = AppConfig(
+        paths=PathsConfig(
+            agent_workspace_root=str(tmp_path / "ws"),
+            db_path=str(tmp_path / "data" / "mt.db"),
+            log_dir=str(tmp_path / "data" / "logs"),
+        ),
+        notifications=NotificationsConfig(enabled=False),
+        dingtalk_control=DingTalkControlConfig(
+            enabled=True,
+            group_id="cid_demo_ctrl_group_3",
+            poll_interval_sec=3600,
+            allow_group_deliver=True,
+            state_file=str(tmp_path / "data" / "dt_ctrl3.json"),
+        ),
+        product_qa=ProductQAConfig(enabled=False),
+        mr_watch=MrWatchConfig(enabled=False),
+        quotas=QuotaConfig(enabled=False),
+        repo_pool=[RepoPoolEntry(name="slot-1", project="backend-service", path=str(repo_dir))],
+        engines=mock_engines,
+    )
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    bot = ctx.dingtalk_poller
+
+    t_mr = ctx.db.create_task(
+        zentao_id="18813",
+        item_type="task",
+        zentao_url="https://zentao.example.com/zentao/task-view-18813.html",
+        title="自拍图视频功能",
+        project="backend-service",
+    )
+    ctx.db.update_task(
+        t_mr["id"],
+        status="WAIT_MR_APPROVAL",
+        current_stage="draft_mr",
+        workspace_dir="tasks/18813-test",
+        repo_path=str(repo_dir),
+    )
+
+    t_rev = ctx.db.create_task(
+        zentao_id="18906",
+        item_type="task",
+        zentao_url="https://zentao.example.com/zentao/task-view-18906.html",
+        title="PDA 多语种外语化",
+        project="backend-service",
+    )
+    ctx.db.update_task(t_rev["id"], status="WAIT_REVIEW_DECISION", current_stage="review")
+
+    # 1. 多任务发「状态」/「列表」/单任务「状态」/未匹配回执均附带编号选项菜单
+    rep_ambig = bot.handle_command(text="状态")
+    assert "1=确认交付" in rep_ambig and "2=看草稿" in rep_ambig
+    assert "1=回炉修复" in rep_ambig and "2=忽略阻断" in rep_ambig
+
+    rep_list = bot.handle_command(text="列表")
+    assert "1=确认交付" in rep_list
+
+    rep_st = bot.handle_command(text="#18813状态")  # 同时验证 #单号 与指令间免空格
+    assert "待审交付(闸门B)" in rep_st and "1. 确认交付" in rep_st and "4. 预检" in rep_st
+
+    rep_unmatched = bot.handle_command(text="#18906 继续", is_reply=False)
+    assert "未匹配到任务 #18906" in rep_unmatched and "1. 按审查意见回炉修复" in rep_unmatched
+
+    # 2. 审查阻断状态：编号「1」/「2」以及引用回复自由文本均可直接推进
+    rev_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        ctx.runner,
+        "handle_review_decision",
+        lambda task_id, **kw: rev_calls.append({"tid": task_id, **kw}),
+    )
+    rep_rev_num1 = bot.handle_command(
+        text="@pipeline助手 1",
+        quoted_text="#18906 独立审查报告 (code-review.md) (1/3)",
+        is_reply=True,
+    )
+    assert "回炉修复" in rep_rev_num1
+    assert len(rev_calls) == 1 and rev_calls[0]["decision"] == "fix" and rev_calls[0]["note"] == ""
+
+    rev_calls.clear()
+    rep_rev_num2 = bot.handle_command(text="#18906 2")
+    assert "已忽略审查阻断" in rep_rev_num2
+    assert len(rev_calls) == 1 and rev_calls[0]["decision"] == "ignore"
+
+    rev_calls.clear()
+    rep_rev_free = bot.handle_command(
+        text="@pipeline助手 1、2个测试文件提交 2、没有用的常量可以删除",
+        quoted_text="#18906 独立审查报告 (code-review.md) (1/3)",
+        is_reply=True,
+    )
+    assert "回炉修复" in rep_rev_free
+    assert len(rev_calls) == 1 and rev_calls[0]["decision"] == "fix"
+    assert "2个测试文件提交" in rev_calls[0]["note"]
+
+    # 高危短词防误触：引用回复「忽略大小写有问题」不能误触发 ignore，应按 fix 处理
+    rev_calls.clear()
+    rep_rev_safe = bot.handle_command(
+        text="@pipeline助手 忽略大小写有问题，请一并修掉",
+        quoted_text="#18906 独立审查报告 (code-review.md) (1/3)",
+        is_reply=True,
+    )
+    assert "回炉修复" in rep_rev_safe
+    assert len(rev_calls) == 1 and rev_calls[0]["decision"] == "fix"
+
+    # 显式「忽略 <理由>」正常触发 ignore
+    rev_calls.clear()
+    rep_rev_ign = bot.handle_command(
+        text="@pipeline助手 忽略 人工已复核放行",
+        quoted_text="#18906 独立审查报告 (code-review.md) (1/3)",
+        is_reply=True,
+    )
+    assert "已忽略审查阻断" in rep_rev_ign
+    assert len(rev_calls) == 1 and rev_calls[0]["decision"] == "ignore"
+
+    # 3. 闸门 B 编号快捷操作：#18813 4（预检 dry-run）
+    deliver_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        ctx.runner,
+        "deliver_mr",
+        lambda task_id, **kw: deliver_calls.append({"tid": task_id, **kw}),
+    )
+    rep_mr_4 = bot.handle_command(text="#18813 4")
+    assert "dry-run" in rep_mr_4
+    assert len(deliver_calls) == 1 and deliver_calls[0]["dry_run_only"] is True
+
+    # 4. 无歧义中文指令免空格：重跑draft_mr / 调预算不限 / 切引擎默认 + FAILED 状态编号 1/2
+    retry_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        ctx.runner,
+        "retry_from_stage",
+        lambda task_id, **kw: retry_calls.append({"tid": task_id, **kw}),
+    )
+    rep_retry = bot.handle_command(text="#18813 重跑draft_mr")
+    assert "draft_mr" in rep_retry
+    assert len(retry_calls) == 1 and retry_calls[0]["stage"] == "draft_mr"
+
+    rep_bg = bot.handle_command(text="#18813调预算不限")
+    assert "不限" in rep_bg
+
+    rep_eng = bot.handle_command(text="#18813切引擎默认")
+    assert "恢复全部阶段为默认" in rep_eng
+
+    ctx.db.update_task(t_mr["id"], status="FAILED", current_stage="draft_mr")
+    retry_calls.clear()
+    rep_fail_1 = bot.handle_command(text="#18813 1")
+    assert "draft_mr" in rep_fail_1 and len(retry_calls) == 1
+    rep_fail_2 = bot.handle_command(text="#18813 2")
+    assert "不限" in rep_fail_2
+
+    # 5. 闸门 A 编号与防误触：「1」批准开工，「1、第一点要改」和「同意的话再加一个校验」走方案续聊
+    t_plan = ctx.db.create_task(
+        zentao_id="18990",
+        item_type="task",
+        zentao_url="https://zentao.example.com/zentao/task-view-18990.html",
+        title="高危短词防误触验证",
+        project="backend-service",
+    )
+    ctx.db.update_task(t_plan["id"], status="WAIT_PLAN_APPROVAL", current_stage="analyze")
+    chat_calls: List[Dict[str, Any]] = []
+    approve_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(ctx.runner, "chat_plan", lambda task_id, **kw: chat_calls.append({"tid": task_id, **kw}))
+    monkeypatch.setattr(
+        ctx.runner,
+        "approve_plan_and_continue",
+        lambda task_id, **kw: approve_calls.append({"tid": task_id, **kw}),
+    )
+    rep_plan_chat = bot.handle_command(
+        text="@pipeline助手 同意的话再加一个校验",
+        quoted_text="【待审批方案 · 闸门A】#18990 高危短词防误触验证",
+        is_reply=True,
+    )
+    assert "续聊" in rep_plan_chat
+    assert len(chat_calls) == 1 and len(approve_calls) == 0
+
+    # 多条编号反馈（1、...）绝不能被误判为选项「1 批准开工」
+    chat_calls.clear()
+    rep_plan_list_fb = bot.handle_command(
+        text="@pipeline助手 1、接口字段不对 2、补下权限",
+        quoted_text="【待审批方案 · 闸门A】#18990 高危短词防误触验证",
+        is_reply=True,
+    )
+    assert "续聊" in rep_plan_list_fb
+    assert len(chat_calls) == 1 and len(approve_calls) == 0
+
+    # 纯数字「1」正常批准开工
+    rep_plan_num1 = bot.handle_command(
+        text="@pipeline助手 1",
+        quoted_text="【待审批方案 · 闸门A】#18990 高危短词防误触验证",
+        is_reply=True,
+    )
+    assert "方案已批准" in rep_plan_num1
+    assert len(approve_calls) == 1
+
+    # 6. 人工自测状态：回复「1」通过，引用说问题自动打回
+    ctx.db.update_task(t_plan["id"], status="WAIT_MANUAL_SELFTEST", current_stage="selftest")
+    self_calls: List[Dict[str, Any]] = []
+    monkeypatch.setattr(
+        ctx.runner,
+        "confirm_manual_selftest",
+        lambda task_id, **kw: self_calls.append({"tid": task_id, **kw}),
+    )
+    rep_ms_1 = bot.handle_command(text="#18990 1")
+    assert "自测通过" in rep_ms_1 and len(self_calls) == 1 and self_calls[0]["passed"] is True
+
+    self_calls.clear()
+    rep_ms_fb = bot.handle_command(
+        text="@pipeline助手 页面按钮点不了",
+        quoted_text="【待人工本地自测】#18990 高危短词防误触验证",
+        is_reply=True,
+    )
+    assert "打回" in rep_ms_fb and len(self_calls) == 1 and self_calls[0]["passed"] is False
+
+    # 7. DELIVERED 但仍锁着仓库/监听 MR 评审的任务，必须保留在「状态」与「列表」中并展示编号提示；释放仓库且关闭监听后才隐藏
+    ctx.db.update_task(
+        t_mr["id"],
+        status="DELIVERED",
+        current_stage="deliver",
+        repo_slot="slot-1",
+        extra_context={"mr_watch": {"enabled": True, "pending_comments": []}},
+    )
+    rep_st_with_mr = bot.handle_command(text="状态")
+    assert "#18813" in rep_st_with_mr and "已交付·待MR评审" in rep_st_with_mr and "1=拉评审" in rep_st_with_mr
+    rep_list_with_mr = bot.handle_command(text="列表")
+    assert "#18813" in rep_list_with_mr and "1=拉评审" in rep_list_with_mr
+
+    ctx.db.update_task(
+        t_mr["id"],
+        repo_slot=None,
+        extra_context={"mr_watch": {"enabled": False, "pending_comments": []}},
+    )
+    rep_st_released = bot.handle_command(text="状态")
+    assert "#18813" not in rep_st_released
+
+    # 8. detect_gitlab_hostname & _run_glab_api 显式传 --hostname 避免默认打到 gitlab.com
+    from mt_pipeline.mr_watch import _run_glab_api, detect_gitlab_hostname
+
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "remote", "add", "origin", "https://gitlab.epean.cn/root/trade_cloud.git"],
+        check=True,
+    )
+    assert detect_gitlab_hostname(repo_dir) == "gitlab.epean.cn"
+    captured_cmds: List[List[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = '{"username": "mengtian"}'
+        stderr = ""
+
+    def _fake_subproc_run(cmd, **kw):
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr("mt_pipeline.mr_watch.subprocess.run", _fake_subproc_run)
+    res_user = _run_glab_api("user", hostname="gitlab.epean.cn")
+    assert res_user == {"username": "mengtian"}
+    assert captured_cmds == [["glab", "api", "--hostname", "gitlab.epean.cn", "user"]]
+
+    bot.stop()
