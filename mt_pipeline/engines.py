@@ -1,0 +1,879 @@
+"""多引擎无头执行器：支持 Session 续聊、结构化 events.jsonl 轨迹、成本提取、权限拦截检测与可中止执行。"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from mt_pipeline.config import (
+    DEFAULT_CLAUDE_READONLY_TOOLS,
+    DEFAULT_CLAUDE_WRITE_TOOLS,
+    StageEngineConfig,
+)
+from mt_pipeline.trace import TraceWriter
+from mt_pipeline.workspace import TaskWorkspace
+
+
+@dataclass
+class EngineResult:
+    exit_code: int
+    output_text: str
+    command_display: str
+    log_path: str
+    trace_path: str = ""
+    session_id: str = ""
+    cost_usd: float = 0.0
+    raw_session_cost_usd: float = 0.0
+    duration_ms: int = 0
+    error_summary: str = ""
+    cancelled: bool = False
+    permission_denials: List[str] = field(default_factory=list)
+    tool_calls: int = 0
+    budget_exceeded: bool = False
+    fuse_reason: str = ""
+
+
+@dataclass
+class TupleCommand:
+    cmd: List[str]
+    display: str
+    engine: str
+
+
+def _ts() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def format_takeover_command(engine: str, repo_path: str | Path, session_id: str) -> str:
+    """生成可供用户一键复制到终端接管原会话的命令。"""
+    if not session_id:
+        return ""
+    eng = (engine or "").lower()
+    cwd_q = shlex.quote(str(repo_path))
+    sid_q = shlex.quote(session_id)
+    if eng == "claude":
+        return f"cd {cwd_q} && claude --resume {sid_q}"
+    if eng == "agy":
+        return f"cd {cwd_q} && agy --conversation {sid_q}"
+    if eng == "codex":
+        return f"cd {cwd_q} && codex exec resume {sid_q}"
+    return ""
+
+
+def build_engine_command(
+    engine_cfg: StageEngineConfig,
+    *,
+    prompt: str,
+    cwd: Path,
+    add_dirs: Optional[List[Path]] = None,
+    resume_session_id: Optional[str] = None,
+    prior_session_cost_usd: float = 0.0,
+) -> TupleCommand:
+    """根据引擎类型拼装实测可用的无头命令（含工具授权、跨目录授权与会话续聊）。"""
+    eng = (engine_cfg.engine or "claude").strip().lower()
+    extra = list(engine_cfg.extra_args or [])
+    extra_dirs = [str(d) for d in (add_dirs or []) if d]
+
+    if eng == "claude":
+        cmd = ["claude", "-p", prompt]
+        if resume_session_id:
+            cmd.extend(["--resume", resume_session_id])
+        cmd.extend(["--output-format", "stream-json", "--verbose"])
+        if engine_cfg.model:
+            cmd.extend(["--model", engine_cfg.model])
+        if engine_cfg.max_budget_usd and engine_cfg.max_budget_usd > 0:
+            # Claude --resume 时 --max-budget-usd 按整个会话累计费用计算，必须加上此前水位，否则第 2 轮启动即秒熔断
+            cli_budget = (
+                float(prior_session_cost_usd) + float(engine_cfg.max_budget_usd)
+                if resume_session_id and prior_session_cost_usd > 0
+                else float(engine_cfg.max_budget_usd)
+            )
+            cmd.extend(["--max-budget-usd", f"{cli_budget:.4g}"])
+        if engine_cfg.readonly:
+            tools = engine_cfg.allowed_tools or DEFAULT_CLAUDE_READONLY_TOOLS
+            cmd.extend(["--permission-mode", "plan", "--allowedTools", tools])
+        else:
+            tools = engine_cfg.allowed_tools or DEFAULT_CLAUDE_WRITE_TOOLS
+            cmd.extend(["--permission-mode", "acceptEdits", "--allowedTools", tools])
+        for d in extra_dirs:
+            cmd.extend(["--add-dir", d])
+        cmd.extend(extra)
+        display = _redact_prompt_in_cmd(cmd, prompt_idx=2)
+        return TupleCommand(cmd=cmd, display=display, engine=eng)
+
+    if eng == "agy":
+        cmd = ["agy"]
+        if resume_session_id:
+            cmd.extend(["--conversation", resume_session_id])
+        if engine_cfg.model:
+            cmd.extend(["--model", engine_cfg.model])
+        cmd.extend(["--mode", "plan" if engine_cfg.readonly else "auto"])
+        cmd.append("--dangerously-skip-permissions")
+        for d in extra_dirs:
+            cmd.extend(["--add-dir", d])
+        cmd.extend(["--output-format", "json"])
+        cmd.extend(extra)
+        cmd.extend(["--print", prompt])
+        display = _redact_prompt_in_cmd(cmd, prompt_idx=len(cmd) - 1)
+        return TupleCommand(cmd=cmd, display=display, engine=eng)
+
+    if eng == "codex":
+        if resume_session_id:
+            cmd = ["codex", "exec", "resume"]
+            if engine_cfg.model:
+                cmd.extend(["-m", engine_cfg.model])
+            cmd.extend(extra)
+            cmd.extend([resume_session_id, prompt])
+        else:
+            cmd = ["codex", "exec"]
+            if engine_cfg.model:
+                cmd.extend(["-m", engine_cfg.model])
+            cmd.extend(
+                ["--sandbox", "read-only" if engine_cfg.readonly else "workspace-write"]
+            )
+            cmd.extend(["-C", str(cwd)])
+            cmd.extend(extra)
+            cmd.append(prompt)
+        display = _redact_prompt_in_cmd(cmd, prompt_idx=len(cmd) - 1)
+        return TupleCommand(cmd=cmd, display=display, engine=eng)
+
+    if eng == "mock":
+        return TupleCommand(cmd=["mock"], display="mock-engine", engine="mock")
+
+    raise ValueError(
+        f"不支持的引擎类型: {engine_cfg.engine}（可选: claude / agy / codex / mock）"
+    )
+
+
+def _redact_prompt_in_cmd(cmd: List[str], prompt_idx: int) -> str:
+    shown = list(cmd)
+    if 0 <= prompt_idx < len(shown):
+        shown[prompt_idx] = f"<prompt:{len(shown[prompt_idx])}chars>"
+    return " ".join(shlex.quote(x) for x in shown)
+
+
+def _summarize_tool_input(inp: Any) -> str:
+    if not isinstance(inp, dict):
+        return str(inp)[:90]
+    for k in ("file_path", "path", "command", "pattern", "query", "symbol", "url"):
+        if inp.get(k):
+            return f"{k}={str(inp[k])[:90]}"
+    raw = json.dumps(inp, ensure_ascii=False)
+    return raw[:90]
+
+
+def _format_denials(obj: Dict[str, Any]) -> List[str]:
+    denials: List[str] = []
+    p_list = obj.get("permission_denials")
+    if isinstance(p_list, list):
+        for item in p_list:
+            if not isinstance(item, dict):
+                continue
+            tname = item.get("tool_name") or item.get("tool") or "Tool"
+            detail = _summarize_tool_input(item.get("tool_input"))
+            denials.append(f"{tname}({detail})")
+    a_list = obj.get("denied_actions")
+    if isinstance(a_list, list):
+        for item in a_list:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("display_name") or item.get("action") or "Action"
+            denials.append(f"agy:{name}")
+    return denials
+
+
+def parse_stream_line(engine: str, line: str) -> Dict[str, Any]:
+    """解析单行流式/JSON输出，返回结构化轨迹事件与元数据。"""
+    s = line.strip()
+    if not s:
+        return {}
+
+    if engine in ("claude", "agy"):
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            return {"log_line": s[:400], "progress": s[:120], "trace_kind": "stderr"}
+
+        if not isinstance(obj, dict):
+            return {"log_line": s[:400]}
+
+        ev_type = str(obj.get("type") or obj.get("event") or "").lower()
+        denials = _format_denials(obj)
+        session_id = str(obj.get("session_id") or obj.get("conversation_id") or "")
+        cost_usd = float(obj.get("total_cost_usd") or 0.0)
+        base_meta: Dict[str, Any] = {}
+        if session_id:
+            base_meta["session_id"] = session_id
+        if cost_usd > 0:
+            base_meta["cost_usd"] = cost_usd
+        if denials:
+            base_meta["denials"] = denials
+
+        # Claude result
+        if ev_type == "result" and "result" in obj:
+            text = str(obj.get("result") or "")
+            note = f"收到最终回复（{len(text)} 字符"
+            if cost_usd > 0:
+                note += f"，本次费用 ${cost_usd:.3f}"
+            note += "）"
+            if denials:
+                note += f" ⚠️ 存在 {len(denials)} 项权限被拒"
+            return {
+                **base_meta,
+                "final_text": text,
+                "progress": (
+                    f"⚠️ 有 {len(denials)} 项权限被拦截"
+                    if denials
+                    else f"输出已完成（${cost_usd:.3f}）" if cost_usd > 0 else "输出已完成"
+                ),
+                "log_line": f"[完成] {note}",
+                "trace_kind": "denial" if denials else "result",
+            }
+
+        # AGY result
+        if obj.get("status") == "SUCCESS" and "response" in obj:
+            text = str(obj.get("response") or "")
+            dur = obj.get("duration_seconds")
+            note = f"收到 agy 回复（{len(text)} 字符"
+            if dur:
+                note += f"，{float(dur):.1f}s"
+            note += "）"
+            if denials:
+                note += f" ⚠️ 存在 {len(denials)} 项权限被拒"
+            return {
+                **base_meta,
+                "final_text": text,
+                "progress": (
+                    f"⚠️ 有 {len(denials)} 项权限被拦截" if denials else "agy 输出已完成"
+                ),
+                "log_line": f"[完成] {note}",
+                "trace_kind": "denial" if denials else "result",
+            }
+
+        if obj.get("error"):
+            err = str(obj["error"])
+            return {
+                **base_meta,
+                "log_line": f"[错误] {err[:300]}",
+                "progress": f"错误: {err[:100]}",
+                "is_eof_err": "loadCodeAssist" in err,
+                "trace_kind": "error",
+            }
+
+        msg = obj.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            tool_notes = []
+            text_chunks = []
+            for blk in msg["content"]:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "tool_use":
+                    tname = blk.get("name") or "tool"
+                    arg = _summarize_tool_input(blk.get("input"))
+                    tool_notes.append(f"{tname}({arg})")
+                elif btype == "text" and blk.get("text"):
+                    text_chunks.append(str(blk["text"]))
+            if tool_notes:
+                joined = "；".join(tool_notes)
+                return {
+                    **base_meta,
+                    "progress": f"调用工具: {joined[:120]}",
+                    "log_line": f"[工具] {joined[:300]}",
+                    "trace_kind": "tool_use",
+                }
+            if text_chunks:
+                joined = "\n".join(text_chunks).strip()
+                first_line = joined.splitlines()[0][:110] if joined else ""
+                return {
+                    **base_meta,
+                    "assistant_text": joined,
+                    "progress": f"输出: {first_line}",
+                    "log_line": f"[AI] {first_line}",
+                    "trace_kind": "ai_text",
+                }
+
+        if ev_type == "system":
+            sub = obj.get("subtype") or "init"
+            if sub == "thinking_tokens":
+                return base_meta
+            model = obj.get("model") or ""
+            note = f"会话已就绪 ({sub}{', ' + model if model else ''})"
+            return {
+                **base_meta,
+                "progress": note,
+                "log_line": f"[系统] {note}",
+                "trace_kind": "system",
+            }
+
+        if ev_type == "user":
+            return {
+                **base_meta,
+                "log_line": "[工具返回] 已收到工具执行结果",
+                "trace_kind": "tool_result",
+            }
+
+        if obj.get("text"):
+            t = str(obj["text"]).strip()
+            first_line = t.splitlines()[0][:110] if t else ""
+            return {
+                **base_meta,
+                "assistant_text": t,
+                "progress": f"输出: {first_line}",
+                "log_line": f"[AI] {first_line}",
+                "trace_kind": "ai_text",
+            }
+        return base_meta
+
+    return {
+        "assistant_text": s,
+        "progress": s[:120],
+        "log_line": s[:400],
+        "trace_kind": "ai_text",
+    }
+
+
+def _extract_engine_text(engine: str, stdout: str) -> str:
+    raw = (stdout or "").strip()
+    if not raw:
+        return ""
+    if engine in ("claude", "agy"):
+        for candidate in (raw, raw.splitlines()[-1]):
+            try:
+                obj = json.loads(candidate)
+                if isinstance(obj, dict):
+                    if engine == "agy":
+                        if obj.get("status") == "SUCCESS" and "response" in obj:
+                            return str(obj["response"])
+                        if "error" in obj:
+                            return str(obj["error"])
+                    if "result" in obj:
+                        return str(obj["result"])
+                    if "response" in obj:
+                        return str(obj["response"])
+                    if "text" in obj:
+                        return str(obj["text"])
+            except json.JSONDecodeError:
+                continue
+    return raw
+
+
+def _run_mock_stage(
+    *,
+    stage: str,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    repo_path: Path,
+    log_file: Path,
+    trace_writer: Optional[TraceWriter],
+    prompt: str,
+    resume_session_id: Optional[str] = None,
+) -> EngineResult:
+    """内置模拟引擎：零 AI 额度演练/测试整条端到端流水线（含续聊）。"""
+    zentao_id = task["zentao_id"]
+    title = task["title"] or f"禅道 {zentao_id}"
+    branch = task.get("branch_name") or f"feature/dev/task-{zentao_id}"
+    mock_sid = resume_session_id or f"mock-sid-{stage}-{task['id']}"
+
+    if trace_writer:
+        trace_writer.emit(
+            "system",
+            f"mock 引擎启动 ({stage})" + (f" [续聊 {mock_sid}]" if resume_session_id else ""),
+        )
+
+    if stage == "analyze":
+        extra_note = ""
+        if resume_session_id:
+            extra_note = "\n\n> 已基于原会话续聊吸收用户最新回复并更新方案。\n"
+        plan = (
+            f"# 实施方案：{title}（#{zentao_id}）\n\n"
+            "> **大白话摘要**\n"
+            f"> - **问题是什么**：处理禅道 #{zentao_id}（{title}）。\n"
+            "> - **改哪里**：按最小改动原则修改目标模块对应实现与单测。\n"
+            "> - **业务影响**：仅影响本需求涉及入口，无历史数据破坏。\n\n"
+            "## 1. 影响面分析\n"
+            f"- 仓库：`{repo_path}`\n"
+            "- 调用链：已通过只读分析定位目标入口。\n\n"
+            "## 2. 最小改动方案\n"
+            "1. 复用现有 Service / DTO / 工具类，不新增冗余抽象。\n"
+            "2. 补齐对应聚焦单元测试。\n\n"
+            "## 3. 自测验证清单\n"
+            "1. `BUILD_TEST` 硬门禁运行构建锁下的编译与聚焦单测。\n"
+            "2. 按选定自测模式完成验证。\n\n"
+            "## 4. 待确认项\n"
+            "1. 无额外高风险取舍，批准后直接进入编码。\n"
+            + extra_note
+        )
+        workspace.write_text(workspace.plan_path, plan)
+        out = f"[mock] 已生成方案 {workspace.plan_path}"
+
+    elif stage == "implement":
+        marker = repo_path / f".mt-mock-{zentao_id}.txt"
+        content = f"mock change for zentao #{zentao_id}: {title}\n"
+        if resume_session_id:
+            content += "resumed fix applied\n"
+        marker.write_text(content, encoding="utf-8")
+        report = (
+            f"# 编码实现报告（#{zentao_id}）\n\n"
+            f"- 分支：`{branch}`\n"
+            f"- 修改文件：`{marker.name}`\n"
+            f"- 会话：`{mock_sid}`\n"
+        )
+        workspace.write_text(workspace.implement_report_path, report)
+        out = f"[mock] 已完成编码并写入 {marker.name}"
+
+    elif stage == "selftest":
+        report = (
+            f"# 自测报告（#{zentao_id}）\n\n"
+            f"- 环境：本地受管服务（`http://localhost:18051/lms/login.html`）\n"
+            f"- 分支：`{branch}`\n"
+            "- 场景 1（主流程）：通过（[mock] 证据 traceUUID=MOCK-TRACE-001）\n"
+            "- 本地服务状态：保留运行，自测数据保留痕迹。\n"
+        )
+        workspace.write_text(workspace.selftest_report_path, report)
+        out = "[mock] 自测通过并生成自测报告"
+
+    elif stage == "review":
+        report = (
+            f"# 独立代码审查报告（#{zentao_id}）\n\n"
+            "- 审查引擎：`mock`\n"
+            "- 结论：`PASS`（未发现阻断性缺陷 P0/P1）\n"
+            "- 检查项：事务边界、并发锁、SQL 规范、空指针与最小改动均符合要求。\n"
+        )
+        workspace.write_text(workspace.review_report_path, report)
+        out = "[mock] 独立审查通过"
+
+    elif stage == "draft_mr":
+        prefix = "fix" if task.get("item_type") == "bug" else "feat"
+        title_line = f"{prefix}(#{zentao_id}): {title}"
+        commit_msg = f"{title_line}\n\n完成禅道 #{zentao_id} 的最小改动实现与自测。\n"
+        mr_desc = (
+            "## 业务目标\n\n"
+            f"{title}\n\n"
+            "## 变更内容\n\n"
+            f"- 详见提交记录（禅道 #{zentao_id}）\n\n"
+            "## 验证情况\n\n"
+            "- 本地编译与自测通过，完整证据见禅道备注。\n"
+        )
+        zentao_note = (
+            "【影响点】\n"
+            f"1. {title}\n\n"
+            "【实现内容】\n"
+            f"1. 按确认方案完成 #{zentao_id} 实现。\n\n"
+            "【需人工处理】\n"
+            "无\n\n"
+            "【测试】\n"
+            "环境：本地测试环境\n"
+            "代码：{{COMMIT}}（{{BRANCH}}）\n"
+            "1. 主路径验证：通过（traceUUID=MOCK-TRACE-001）\n\n"
+            "【MR】\n"
+            "dev：{{DEV_MR}}\n"
+            "master Draft：{{MASTER_MR}}\n"
+        )
+        workspace.write_mr_draft(
+            {
+                "commit_message": commit_msg,
+                "mr_title": title_line,
+                "mr_description": mr_desc,
+                "zentao_note": zentao_note,
+            }
+        )
+        out = "[mock] 已生成 MR 描述、commit 信息与禅道备注草稿"
+    else:
+        out = f"[mock] 阶段 {stage} 完成"
+
+    if trace_writer:
+        trace_writer.emit("result", out)
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        f"[{_ts()}] === MOCK ENGINE ({stage}, sid={mock_sid}) ===\n"
+        f"[{_ts()}] cwd: {repo_path}\n"
+        f"[{_ts()}] {out}\n",
+        encoding="utf-8",
+    )
+    return EngineResult(
+        exit_code=0,
+        output_text=out,
+        command_display=f"mock-engine:{stage}",
+        log_path=str(log_file),
+        trace_path=str(trace_writer.trace_path) if trace_writer else "",
+        session_id=mock_sid,
+        cost_usd=0.0,
+        duration_ms=50,
+    )
+
+
+def run_engine(
+    engine_cfg: StageEngineConfig,
+    *,
+    stage: str,
+    prompt: str,
+    cwd: Path,
+    log_file: Path,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    extra_add_dirs: Optional[List[Path]] = None,
+    resume_session_id: Optional[str] = None,
+    trace_writer: Optional[TraceWriter] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+    on_session: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    prior_session_cost_usd: float = 0.0,
+) -> EngineResult:
+    """流式运行无头 AI 引擎，支持会话续聊、实时轨迹写入、增量成本与权限拦截检测。"""
+    if (engine_cfg.engine or "").strip().lower() == "mock":
+        return _run_mock_stage(
+            stage=stage,
+            task=task,
+            workspace=workspace,
+            repo_path=cwd,
+            log_file=log_file,
+            trace_writer=trace_writer,
+            prompt=prompt,
+            resume_session_id=resume_session_id,
+        )
+
+    add_dirs = [workspace.dir]
+    for d in (extra_add_dirs or []):
+        if d and d.exists() and d not in add_dirs:
+            add_dirs.append(d)
+    agent_root_env = os.environ.get("MT_AGENT_ROOT", "").strip()
+    if agent_root_env:
+        agent_root = Path(agent_root_env)
+        if agent_root.exists() and agent_root not in add_dirs:
+            add_dirs.append(agent_root)
+
+    cmd_info = build_engine_command(
+        engine_cfg,
+        prompt=prompt,
+        cwd=cwd,
+        add_dirs=add_dirs,
+        resume_session_id=resume_session_id,
+        prior_session_cost_usd=prior_session_cost_usd,
+    )
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    for k in ("ZENTAO_URL", "ZENTAO_ACCOUNT", "ZENTAO_PASSWORD"):
+        if k in env:
+            env[k] = env[k].rstrip("\r\n")
+
+    max_attempts = 3 if cmd_info.engine == "agy" else 1
+    last_rc = -1
+    final_text = ""
+    assistant_chunks: List[str] = []
+    stderr_lines: List[str] = []
+    all_denials: List[str] = []
+    captured_session_id = resume_session_id or ""
+    captured_cost = 0.0
+    tool_calls_count = 0
+    fuse_reason = ""
+    cancelled = False
+    overall_start = time.monotonic()
+
+    with log_file.open("w", encoding="utf-8", buffering=1) as lf:
+        resume_tag = f", resume={resume_session_id}" if resume_session_id else ""
+        header = (
+            f"启动引擎: {cmd_info.engine} (model={engine_cfg.model or 'default'}, "
+            f"readonly={engine_cfg.readonly}{resume_tag})"
+        )
+        lf.write(
+            f"[{_ts()}] {header}\n"
+            f"[{_ts()}] 工作目录: {cwd}\n"
+            f"[{_ts()}] 授权目录: {', '.join(str(d) for d in add_dirs)}\n"
+            f"[{_ts()}] 命令: {cmd_info.display}\n"
+            f"[{_ts()}] ----------------------------------------\n"
+        )
+        lf.flush()
+        if trace_writer:
+            trace_writer.emit("system", header, cmd_info.display)
+        if on_progress:
+            on_progress(f"已启动 {cmd_info.engine}，等待首条输出...")
+
+        for attempt in range(1, max_attempts + 1):
+            final_text = ""
+            assistant_chunks = []
+            stderr_lines = []
+            all_denials = []
+            saw_eof_err = False
+            start_ts = time.monotonic()
+
+            try:
+                proc = subprocess.Popen(
+                    cmd_info.cmd,
+                    cwd=str(cwd),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=env,
+                )
+            except FileNotFoundError:
+                last_rc = 127
+                msg = f"未找到引擎可执行文件: {cmd_info.cmd[0]}"
+                lf.write(f"[{_ts()}] [错误] {msg}\n")
+                if trace_writer:
+                    trace_writer.emit("error", msg)
+                return EngineResult(
+                    exit_code=127,
+                    output_text="",
+                    command_display=cmd_info.display,
+                    log_path=str(log_file),
+                    trace_path=str(trace_writer.trace_path) if trace_writer else "",
+                    error_summary=msg,
+                )
+
+            lf.write(
+                f"[{_ts()}] 进程已启动 PID={proc.pid} (第 {attempt}/{max_attempts} 次)\n"
+            )
+            lf.flush()
+
+            def _drain_stderr() -> None:
+                assert proc.stderr is not None
+                for raw_err in proc.stderr:
+                    line_err = raw_err.rstrip("\n")
+                    if not line_err:
+                        continue
+                    stderr_lines.append(line_err)
+                    lf.write(f"[{_ts()}] [stderr] {line_err[:400]}\n")
+                    lf.flush()
+                    if trace_writer:
+                        trace_writer.emit("stderr", line_err[:220])
+
+            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            err_thread.start()
+
+            timed_out = False
+
+            def _watchdog() -> None:
+                nonlocal timed_out, cancelled
+                while proc.poll() is None:
+                    if cancel_event and cancel_event.is_set():
+                        cancelled = True
+                        lf.write(
+                            f"[{_ts()}] [中止] 收到人工中止请求，正在终止 PID={proc.pid}\n"
+                        )
+                        lf.flush()
+                        if trace_writer:
+                            trace_writer.emit("error", "收到人工中止请求，正在终止子进程")
+                        proc.terminate()
+                        time.sleep(2)
+                        if proc.poll() is None:
+                            proc.kill()
+                        return
+                    if time.monotonic() - start_ts > engine_cfg.timeout_sec:
+                        timed_out = True
+                        lf.write(
+                            f"[{_ts()}] [超时] 超过 {engine_cfg.timeout_sec}s，正在终止 PID={proc.pid}\n"
+                        )
+                        lf.flush()
+                        if trace_writer:
+                            trace_writer.emit(
+                                "error", f"执行超时（>{engine_cfg.timeout_sec}s），已强制终止"
+                            )
+                        proc.terminate()
+                        time.sleep(2)
+                        if proc.poll() is None:
+                            proc.kill()
+                        return
+                    time.sleep(0.5)
+
+            wd_thread = threading.Thread(target=_watchdog, daemon=True)
+            wd_thread.start()
+
+            last_progress_ts = 0.0
+            tool_calls_count = 0
+            fuse_reason = ""
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                parsed = parse_stream_line(cmd_info.engine, raw_line)
+                if parsed.get("session_id") and parsed["session_id"] != captured_session_id:
+                    captured_session_id = parsed["session_id"]
+                    if on_session:
+                        on_session(captured_session_id)
+                if parsed.get("cost_usd"):
+                    captured_cost = float(parsed["cost_usd"])
+                if parsed.get("trace_kind") == "tool_use":
+                    tool_calls_count += 1
+                if parsed.get("is_eof_err"):
+                    saw_eof_err = True
+                if parsed.get("denials"):
+                    for dn in parsed["denials"]:
+                        if dn not in all_denials:
+                            all_denials.append(dn)
+                            if trace_writer:
+                                trace_writer.emit("denial", f"权限被拒: {dn}")
+                if parsed.get("final_text") is not None:
+                    final_text = parsed["final_text"]
+                if parsed.get("assistant_text"):
+                    assistant_chunks.append(parsed["assistant_text"])
+                if parsed.get("log_line"):
+                    lf.write(f"[{_ts()}] {parsed['log_line']}\n")
+                    lf.flush()
+                    if trace_writer:
+                        trace_writer.emit(
+                            parsed.get("trace_kind", "system"),
+                            parsed["log_line"],
+                        )
+                if parsed.get("progress") and on_progress:
+                    now_m = time.monotonic()
+                    if (
+                        now_m - last_progress_ts >= 1.2
+                        or parsed.get("final_text") is not None
+                    ):
+                        on_progress(parsed["progress"])
+                        last_progress_ts = now_m
+
+                # 工具调用轮次 / 单阶段本轮增量费用实时硬熔断（覆盖所有引擎）
+                # 注意：Claude --resume 返回的 cost_usd 是会话累计值，先扣减历史水位得到本轮增量；
+                # 且如果本行已经产出完整 final_text（正常收尾），不再反手杀掉并丢弃已完成的结果。
+                turn_cost_so_far = (
+                    max(0.0, captured_cost - prior_session_cost_usd)
+                    if (
+                        resume_session_id
+                        and prior_session_cost_usd > 0
+                        and captured_cost >= prior_session_cost_usd
+                    )
+                    else captured_cost
+                )
+                is_final_turn_line = parsed.get("final_text") is not None
+                if (
+                    not fuse_reason
+                    and not is_final_turn_line
+                    and engine_cfg.max_tool_calls
+                    and engine_cfg.max_tool_calls > 0
+                    and tool_calls_count > engine_cfg.max_tool_calls
+                ):
+                    fuse_reason = (
+                        f"触发工具调用轮次熔断（已调用 {tool_calls_count} 次 > 上限 {engine_cfg.max_tool_calls} 次），已终止以防死循环"
+                    )
+                elif (
+                    not fuse_reason
+                    and not is_final_turn_line
+                    and engine_cfg.max_budget_usd
+                    and engine_cfg.max_budget_usd > 0
+                    and turn_cost_so_far > engine_cfg.max_budget_usd
+                ):
+                    fuse_reason = (
+                        f"触发单阶段费用熔断（本轮已花费 ${turn_cost_so_far:.3f} > 上限 ${engine_cfg.max_budget_usd:.2f}），已自动中止"
+                    )
+                elif (
+                    is_final_turn_line
+                    and engine_cfg.max_budget_usd
+                    and engine_cfg.max_budget_usd > 0
+                    and turn_cost_so_far > engine_cfg.max_budget_usd
+                ):
+                    warn_msg = (
+                        f"本轮已正常输出最终结果，增量费用 ${turn_cost_so_far:.3f} 略超单轮上限 ${engine_cfg.max_budget_usd:.2f}（已保留成果未丢弃）"
+                    )
+                    lf.write(f"[{_ts()}] [提示] {warn_msg}\n")
+                    lf.flush()
+                    if trace_writer:
+                        trace_writer.emit("system", warn_msg)
+                if fuse_reason:
+                    lf.write(f"[{_ts()}] [熔断] {fuse_reason}\n")
+                    lf.flush()
+                    if trace_writer:
+                        trace_writer.emit("error", fuse_reason)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    break
+
+            proc.wait()
+            err_thread.join(timeout=3)
+            wd_thread.join(timeout=3)
+
+            last_rc = (
+                125
+                if fuse_reason
+                else (124 if timed_out else (130 if cancelled else proc.returncode))
+            )
+            if all_denials:
+                lf.write(
+                    f"[{_ts()}] [权限拦截] 共 {len(all_denials)} 项被拒:\n"
+                    + "\n".join(f"  - {d}" for d in all_denials)
+                    + "\n"
+                )
+            lf.write(f"[{_ts()}] 进程退出 EXIT={last_rc}\n")
+            lf.flush()
+
+            if cancelled or timed_out or fuse_reason:
+                break
+
+            combined_err = "\n".join(stderr_lines)
+            if (
+                cmd_info.engine == "agy"
+                and last_rc != 0
+                and (saw_eof_err or "loadCodeAssist" in combined_err)
+                and attempt < max_attempts
+            ):
+                lf.write(f"[{_ts()}] 检测到 agy loadCodeAssist EOF，10 秒后重试...\n")
+                lf.flush()
+                if trace_writer:
+                    trace_writer.emit("system", f"agy 偶发 EOF，10 秒后第 {attempt + 1} 次重试")
+                if on_progress:
+                    on_progress(f"agy 偶发 EOF，10 秒后进行第 {attempt + 1} 次重试...")
+                time.sleep(10)
+                continue
+            break
+
+    output_text = final_text.strip()
+    if not output_text and assistant_chunks:
+        output_text = (
+            assistant_chunks[-1]
+            if cmd_info.engine in ("claude", "agy")
+            else "\n".join(assistant_chunks)
+        )
+
+    err_summary = ""
+    if fuse_reason:
+        err_summary = fuse_reason
+    elif cancelled:
+        err_summary = "已被人工中止"
+    elif last_rc == 124:
+        err_summary = f"引擎执行超时（>{engine_cfg.timeout_sec}s）"
+    elif last_rc != 0:
+        err_summary = (
+            "\n".join(stderr_lines[-5:]) or output_text or f"exit={last_rc}"
+        ).strip()[:600]
+
+    turn_cost = (
+        max(0.0, captured_cost - prior_session_cost_usd)
+        if (
+            resume_session_id
+            and prior_session_cost_usd > 0
+            and captured_cost >= prior_session_cost_usd
+        )
+        else captured_cost
+    )
+    duration_ms = int((time.monotonic() - overall_start) * 1000)
+    return EngineResult(
+        exit_code=last_rc,
+        output_text=output_text,
+        command_display=cmd_info.display,
+        log_path=str(log_file),
+        trace_path=str(trace_writer.trace_path) if trace_writer else "",
+        session_id=captured_session_id,
+        cost_usd=turn_cost,
+        raw_session_cost_usd=captured_cost,
+        duration_ms=duration_ms,
+        error_summary=err_summary,
+        cancelled=cancelled,
+        permission_denials=all_denials,
+        tool_calls=tool_calls_count,
+        budget_exceeded=bool(fuse_reason),
+        fuse_reason=fuse_reason,
+    )

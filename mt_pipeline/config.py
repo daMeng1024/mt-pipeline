@@ -1,0 +1,207 @@
+"""配置加载与校验。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import yaml
+from pydantic import BaseModel, Field
+
+DEFAULT_CLAUDE_READONLY_TOOLS = (
+    "Read,Glob,Grep,"
+    "Bash(git *),Bash(codegraph *),Bash(python3 *),Bash(ls *),Bash(cat *),Bash(head *),Bash(tail *),Bash(wc *),"
+    "mcp__*"
+)
+DEFAULT_CLAUDE_WRITE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash,mcp__*"
+
+
+class ServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 18900
+    base_url: str = "http://127.0.0.1:18900"
+
+
+class PathsConfig(BaseModel):
+    db_path: str = "data/mt_pipeline.db"
+    log_dir: str = "data/logs"
+    agent_workspace_root: str = "~/agent-workspace"
+    zentao_api_script: str = ""
+    zentao_python: str = "python3"
+    zentao_base_url: str = ""
+    mr_create_script: str = ""
+    build_queue_script: str = ""
+    trade_cloud_local_script: str = ""
+    shaniu_send_bin: str = ""
+    shaniu_config: str = ""
+    dws_wrapper_bin: str = "dws-wrapper"
+    templates_dir: str = ""
+    agent_root_dir: str = ""
+
+
+class ProductQAConfig(BaseModel):
+    enabled: bool = True
+    poll_interval_sec: int = 300
+    auto_resume_on_reply: bool = True
+    dingtalk_base_id: str = ""
+    dingtalk_table_id: str = ""
+    field_task_desc: str = ""
+    field_product_user: str = ""
+    field_tester_user: str = ""
+    field_tester_text: str = ""
+
+
+class NotificationsConfig(BaseModel):
+    enabled: bool = True
+
+
+class MrWatchConfig(BaseModel):
+    """GitLab MR 评审意见（changes-requested）0 额度轮询与熔断升级配置。"""
+
+    enabled: bool = True
+    poll_interval_sec: int = 300
+    auto_fix: bool = False  # 默认半自动：先通知，人工点击后再启动修复
+    quiet_window_sec: int = 180  # 防抖静默窗口：自动模式下，最新评论距今不足 N 秒先继续攒着，避免审核人连续发评论被拆成多次修复
+    max_retries: int = 2
+    escalate_after_min: int = 60
+
+
+class QuotaConfig(BaseModel):
+    """AI 套餐额度只读缓存配置（Claude OAuth / AGY CLI，0 AI 额度）。"""
+
+    enabled: bool = True
+    cache_ttl_sec: int = 600  # 默认 10 分钟（600 秒）缓存；0 表示仅手动刷新
+    min_manual_interval_sec: int = 15  # 手动刷新最小保护间隔，避免频繁触发上游 429
+    timeout_sec: int = 15
+    providers: List[str] = Field(default_factory=lambda: ["claude", "agy"])
+    claude_credentials_path: str = "~/.claude/.credentials.json"
+    claude_usage_url: str = "https://api.anthropic.com/api/oauth/usage"
+    agy_bin: str = "agy"
+
+
+class ProjectHarnessConfig(BaseModel):
+    """本机单项目标准化契约（构建/单测/启动/项目红线），不污染业务仓 git。"""
+
+    display_name: str = ""
+    short_name: str = ""
+    title_keywords: List[str] = Field(default_factory=list)
+    build_mode: str = "custom"  # maven_auto | gradle | custom | none
+    use_build_queue: bool = False
+    default_test_cmd: str = ""
+    local_start_script: str = ""
+    health_url: str = ""
+    rules: List[str] = Field(default_factory=list)
+
+
+class PipelineBehaviorConfig(BaseModel):
+    build_test_auto_fix_max_rounds: int = 2
+    default_selftest_mode: str = "auto_local"  # unit_only | auto_local | manual_local
+    max_task_cost_usd: float = 8.0  # 单任务跨阶段总预算硬上限（0 表示不限）
+    plan_chat_fresh_hint_rounds: int = 3  # 闸门 A 续聊超过 N 轮在页面提示建议开新会话
+    proof_of_work_strict: bool = False  # 默认软门禁：红/黄灯置顶展示，可勾选理由强制放行
+
+
+class GitConfig(BaseModel):
+    branch_author: str = "dev"
+    no_proxy_hosts: List[str] = Field(
+        default_factory=lambda: ["127.0.0.1", "localhost"]
+    )
+    ignored_untracked: List[str] = Field(
+        default_factory=lambda: [
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            ".codegraph/",
+            ".agents/",
+            ".playwright-cli/",
+            ".specify/",
+            ".codex-run/",
+            ".gradle/",
+            ".idea/",
+        ]
+    )
+
+
+class StageEngineConfig(BaseModel):
+    engine: str = "claude"  # claude | agy | codex | mock
+    model: str = ""
+    timeout_sec: int = 900
+    readonly: bool = True
+    allowed_tools: str = ""
+    extra_args: List[str] = Field(default_factory=list)
+    max_budget_usd: float = 0.0  # 单阶段费用硬上限（0=不限；claude 透传 --max-budget-usd）
+    max_tool_calls: int = 80  # 单阶段工具调用轮次硬上限（0=不限；三引擎通用兜底）
+
+
+def _default_projects() -> Dict[str, ProjectHarnessConfig]:
+    return {}
+
+
+class RepoPoolEntry(BaseModel):
+    name: str
+    project: str
+    path: str
+    base_branch: str = "master"
+
+
+class AppConfig(BaseModel):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    product_qa: ProductQAConfig = Field(default_factory=ProductQAConfig)
+    mr_watch: MrWatchConfig = Field(default_factory=MrWatchConfig)
+    quotas: QuotaConfig = Field(default_factory=QuotaConfig)
+    pipeline: PipelineBehaviorConfig = Field(default_factory=PipelineBehaviorConfig)
+    projects: Dict[str, ProjectHarnessConfig] = Field(default_factory=_default_projects)
+    git: GitConfig = Field(default_factory=GitConfig)
+    engines: Dict[str, StageEngineConfig] = Field(
+        default_factory=lambda: {
+            "analyze": StageEngineConfig(
+                engine="claude",
+                timeout_sec=900,
+                readonly=True,
+                allowed_tools=DEFAULT_CLAUDE_READONLY_TOOLS,
+            ),
+            "implement": StageEngineConfig(
+                engine="claude",
+                timeout_sec=1800,
+                readonly=False,
+                allowed_tools=DEFAULT_CLAUDE_WRITE_TOOLS,
+            ),
+            "selftest": StageEngineConfig(
+                engine="claude",
+                timeout_sec=1800,
+                readonly=False,
+                allowed_tools=DEFAULT_CLAUDE_WRITE_TOOLS,
+            ),
+            "review": StageEngineConfig(
+                engine="agy",
+                model="Gemini 4 Neon (High)",
+                timeout_sec=600,
+                readonly=True,
+            ),
+            "draft_mr": StageEngineConfig(
+                engine="claude",
+                timeout_sec=600,
+                readonly=True,
+                allowed_tools=DEFAULT_CLAUDE_READONLY_TOOLS,
+            ),
+        }
+    )
+    repo_pool: List[RepoPoolEntry] = Field(default_factory=list)
+
+
+def default_config_path() -> Path:
+    env_path = os.environ.get("MT_PIPELINE_CONFIG")
+    if env_path:
+        return Path(env_path)
+    return Path(__file__).resolve().parent.parent / "config.yaml"
+
+
+def load_config(path: Optional[Path | str] = None) -> AppConfig:
+    cfg_path = Path(path) if path else default_config_path()
+    if not cfg_path.exists():
+        return AppConfig()
+    with cfg_path.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f) or {}
+    return AppConfig.model_validate(raw)

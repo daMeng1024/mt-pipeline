@@ -1,0 +1,233 @@
+"""领域模型、状态机枚举与 API 请求契约。"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class ItemType(str, Enum):
+    TASK = "task"
+    BUG = "bug"
+
+
+class SelftestMode(str, Enum):
+    UNIT_ONLY = "unit_only"
+    AUTO_LOCAL = "auto_local"
+    MANUAL_LOCAL = "manual_local"
+
+
+class TaskStatus(str, Enum):
+    QUEUED = "QUEUED"
+    INTAKE = "INTAKE"
+    ANALYZING = "ANALYZING"
+    WAIT_PLAN_APPROVAL = "WAIT_PLAN_APPROVAL"  # 闸门 A：方案审批 & 多轮续聊
+    IMPLEMENTING = "IMPLEMENTING"
+    BUILDING_TESTING = "BUILDING_TESTING"  # 确定性构建锁编译与单测门禁
+    SELFTESTING = "SELFTESTING"
+    WAIT_MANUAL_SELFTEST = "WAIT_MANUAL_SELFTEST"  # manual_local 模式等待人工自测确认
+    REVIEWING = "REVIEWING"
+    WAIT_REVIEW_DECISION = "WAIT_REVIEW_DECISION"  # 独立审查命中 P0 阻断，等待人工决策
+    DRAFTING_MR = "DRAFTING_MR"
+    WAIT_MR_APPROVAL = "WAIT_MR_APPROVAL"  # 闸门 B：复核报告/草稿 + 勾文件
+    DELIVERING = "DELIVERING"
+    DELIVERED = "DELIVERED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+STAGE_ORDER: List[str] = [
+    "intake",
+    "analyze",
+    "implement",
+    "build_test",
+    "selftest",
+    "review",
+    "draft_mr",
+    "deliver",
+]
+
+
+class CreateTaskRequest(BaseModel):
+    zentao_ref: str = Field(
+        ...,
+        description="禅道编号或链接，如 18760、task-18760、bug-20096 或完整 URL",
+    )
+    item_type: Optional[ItemType] = Field(default=None)
+    project: str = Field(default="trade_cloud")
+    selftest_mode: SelftestMode = Field(default=SelftestMode.AUTO_LOCAL)
+    test_command: str = Field(
+        default="",
+        description="可选：自定义 build_test 阶段的 mvn/gradle 命令（留空则自动按 git diff 推断）",
+    )
+    repo_slot: Optional[str] = Field(default=None)
+    existing_branch: Optional[str] = Field(default=None)
+    user_notes: str = Field(default="")
+    manual_title: Optional[str] = Field(default=None)
+    manual_desc: Optional[str] = Field(default=None)
+    skip_zentao_fetch: bool = Field(default=False)
+    engine_overrides: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    auto_start: bool = Field(default=True)
+
+
+class ChatPlanRequest(BaseModel):
+    message: str = Field(..., min_length=1, description="回答待确认取舍点、追问或纠偏指令")
+    fresh_session: bool = Field(
+        default=False,
+        description="默认 false（使用原 session_id 续聊省 token）；设为 true 强制开新会话重分析",
+    )
+
+
+class ApprovePlanRequest(BaseModel):
+    plan_content: Optional[str] = Field(default=None)
+    extra_instructions: str = Field(default="")
+    selftest_mode: Optional[SelftestMode] = Field(default=None)
+    test_command: Optional[str] = Field(default=None)
+
+
+class RejectPlanRequest(BaseModel):
+    feedback: str = Field(..., min_length=1, description="纠偏意见（默认续聊修订方案）")
+    fresh_session: bool = Field(default=False)
+
+
+class ConfirmSelftestRequest(BaseModel):
+    evidence_note: str = Field(
+        ..., min_length=1, description="人工自测记录与证据（页面入口、操作、核对结果）"
+    )
+    passed: bool = Field(default=True, description="true=进入审查；false=打回编码修复")
+    fresh_session: bool = Field(
+        default=True,
+        description="打回修复时默认开新会话（Fresh Context），取消勾选可强行续聊原编码会话",
+    )
+
+
+class ReviewDecisionRequest(BaseModel):
+    decision: str = Field(..., pattern="^(fix|ignore)$", description="fix=打回编码修复；ignore=忽略继续起草MR")
+    note: str = Field(default="", description="补充说明或要求修复的重点")
+    fresh_session: bool = Field(
+        default=True,
+        description="跨阶段打回默认开新会话（Fresh Context），取消勾选可强行续聊原编码会话",
+    )
+
+
+class UpdateDraftRequest(BaseModel):
+    commit_message: Optional[str] = None
+    mr_title: Optional[str] = None
+    mr_description: Optional[str] = None
+    zentao_note: Optional[str] = None
+
+
+class ApproveMrRequest(BaseModel):
+    files: List[str] = Field(default_factory=list)
+    write_zentao_note: bool = Field(default=True)
+    commit_message: Optional[str] = None
+    mr_title: Optional[str] = None
+    mr_description: Optional[str] = None
+    zentao_note: Optional[str] = None
+    dry_run_only: bool = Field(default=False)
+    force_ignore_pow: bool = Field(
+        default=False,
+        description="交付证明（Proof of Work）有未达标项时，人工勾选确认强制放行",
+    )
+    force_reason: str = Field(default="", description="强制放行原因说明")
+
+
+class RetryStageRequest(BaseModel):
+    stage: Optional[str] = Field(default=None)
+    feedback: str = Field(default="")
+    resume_session: bool = Field(
+        default=True,
+        description="是否在有历史 session_id 时优先续聊",
+    )
+
+
+class EnqueueInboxItem(BaseModel):
+    zentao_id: str = Field(..., min_length=1)
+    item_type: ItemType = Field(default=ItemType.TASK)
+    title: Optional[str] = Field(default=None)
+    project: str = Field(default="trade_cloud")
+    selftest_mode: SelftestMode = Field(default=SelftestMode.AUTO_LOCAL)
+    repo_slot: Optional[str] = Field(default=None)
+    user_notes: str = Field(default="")
+
+
+class EnqueueInboxRequest(BaseModel):
+    items: List[EnqueueInboxItem] = Field(..., min_length=1)
+    auto_start: bool = Field(
+        default=True,
+        description="入台后是否立即启动流水线推进到方案审批（闸门 A）",
+    )
+
+
+class UpdateProductInquiryRequest(BaseModel):
+    channel: Optional[str] = Field(default=None, pattern="^(group|dm)$")
+    product_name: Optional[str] = None
+    product_user_id: Optional[str] = None
+    product_open_id: Optional[str] = None
+    product_source: Optional[str] = None
+    tester_name: Optional[str] = None
+    tester_user_id: Optional[str] = None
+    group_name: Optional[str] = None
+    extra_member_ids: Optional[List[str]] = None
+    draft_title: Optional[str] = None
+    draft_content: Optional[str] = None
+
+
+class SendProductInquiryRequest(BaseModel):
+    channel: str = Field(default="group", pattern="^(group|dm)$", description="group=建任务专项群并@产品；dm=直接钉钉私聊产品")
+    product_user_id: str = Field(..., min_length=1, description="产品同事的钉钉 userId")
+    product_name: str = Field(default="", description="产品同事姓名")
+    product_open_id: str = Field(default="", description="产品同事 openDingTalkId（用于群内 @）")
+    product_source: Optional[str] = None
+    tester_name: str = Field(default="", description="测试同事姓名（建群时自动拉入）")
+    tester_user_id: str = Field(default="", description="测试同事钉钉 userId（建群时自动拉入）")
+    group_name: str = Field(default="", description="专项群名称（留空自动生成 #编号 标题）")
+    extra_member_ids: List[str] = Field(default_factory=list, description="可选：额外拉入群的成员 userId")
+    draft_title: str = Field(..., min_length=1, description="消息标题")
+    draft_content: str = Field(..., min_length=1, description="消息正文")
+
+
+class AbsorbProductReplyRequest(BaseModel):
+    reply_ids: Optional[List[str]] = Field(default=None, description="可选：指定吸收哪些回复消息 ID，不传则吸收全部未消费回复")
+    extra_note: str = Field(default="", description="附加给 AI 续聊方案的补充说明")
+
+
+class MrWatchFixRequest(BaseModel):
+    note_ids: Optional[List[int]] = Field(
+        default=None, description="可选：指定按哪些评审评论 note_id 修复，不传则按全部待处理评论修复"
+    )
+    extra_note: str = Field(default="", description="补充给修复代理的说明")
+    fresh_session: bool = Field(default=True, description="MR 评审修复默认开新会话（Fresh Context）")
+    override_escalation: bool = Field(
+        default=False,
+        description="若已触发 retries/escalateAfter 熔断升级，需勾选人工放行后再修一轮",
+    )
+
+
+class MrWatchToggleRequest(BaseModel):
+    enabled: bool = Field(..., description="是否开启 MR 评审意见后台轮询")
+
+
+class RaiseBudgetRequest(BaseModel):
+    max_task_cost_usd: Optional[float] = Field(
+        default=None, ge=0, description="本任务总费用上限（USD，0 表示不限）"
+    )
+    stage_budgets: Optional[Dict[str, float]] = Field(
+        default=None,
+        description="按阶段覆盖本任务单轮费用上限（USD，0 表示该阶段不限），如 {'analyze': 3.0}",
+    )
+    stage_tool_calls: Optional[Dict[str, int]] = Field(
+        default=None,
+        description="可选：按阶段覆盖工具调用轮次上限（0 表示不限）",
+    )
+
+
+class UpdateQuotaConfigRequest(BaseModel):
+    cache_ttl_sec: int = Field(
+        ...,
+        ge=0,
+        le=86400,
+        description="额度缓存有效期（秒）：0 表示仅手动刷新，其他需在 60~86400 之间",
+    )

@@ -1,0 +1,237 @@
+"""agent-workspace 产物目录管理，遵循 ~/agent-workspace/README.md 规范。"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+
+def make_slug(title: str, max_len: int = 24) -> str:
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", (title or "").strip())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-_")
+    if not cleaned:
+        return "task"
+    return cleaned[:max_len].rstrip("-_") or "task"
+
+
+class TaskWorkspace:
+    """管理单个任务在 ~/agent-workspace/tasks/<id>-<slug>/ 下的标准文件。"""
+
+    def __init__(self, root: Path | str, task_dir: Path | str) -> None:
+        self.root = Path(root)
+        self.dir = Path(task_dir)
+
+    @classmethod
+    def ensure(
+        cls,
+        workspace_root: Path | str,
+        *,
+        zentao_id: str,
+        title: str,
+        project: str,
+        branch: str = "",
+        existing_dir: Optional[str] = None,
+    ) -> "TaskWorkspace":
+        root = Path(workspace_root)
+        tasks_root = root / "tasks"
+        tasks_root.mkdir(parents=True, exist_ok=True)
+
+        if existing_dir:
+            task_dir = Path(existing_dir)
+        else:
+            # 若已存在同禅道号前缀目录，复用它，避免重复建目录
+            existing_matches = sorted(tasks_root.glob(f"{zentao_id}-*"))
+            if existing_matches:
+                task_dir = existing_matches[0]
+            else:
+                slug = make_slug(title)
+                task_dir = tasks_root / f"{zentao_id}-{slug}"
+
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "docs").mkdir(parents=True, exist_ok=True)
+        ws = cls(root, task_dir)
+        ws.write_readme(
+            zentao_id=zentao_id,
+            project=project,
+            title=title,
+            branch=branch,
+            status="doing",
+            preserve_if_exists=True,
+        )
+        return ws
+
+    @property
+    def readme_path(self) -> Path:
+        return self.dir / "README.md"
+
+    @property
+    def docs_dir(self) -> Path:
+        return self.dir / "docs"
+
+    @property
+    def evidence_dir(self) -> Path:
+        d = self.dir / "evidence"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @property
+    def sql_pending_dir(self) -> Path:
+        d = self.dir / "sql" / "pending"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @property
+    def zentao_md_path(self) -> Path:
+        return self.docs_dir / "zentao.md"
+
+    @property
+    def plan_path(self) -> Path:
+        return self.docs_dir / "plan.md"
+
+    @property
+    def implement_report_path(self) -> Path:
+        return self.docs_dir / "implement-report.md"
+
+    @property
+    def build_test_report_path(self) -> Path:
+        return self.docs_dir / "build-test-report.md"
+
+    @property
+    def selftest_report_path(self) -> Path:
+        return self.docs_dir / "selftest-report.md"
+
+    @property
+    def review_report_path(self) -> Path:
+        return self.docs_dir / "code-review.md"
+
+    @property
+    def mr_draft_json_path(self) -> Path:
+        return self.docs_dir / "mr-draft.json"
+
+    @property
+    def mr_commit_path(self) -> Path:
+        return self.docs_dir / "mr-commit.txt"
+
+    @property
+    def mr_desc_path(self) -> Path:
+        return self.docs_dir / "mr-desc.md"
+
+    @property
+    def zentao_note_path(self) -> Path:
+        return self.docs_dir / "zentao-note.txt"
+
+    @property
+    def deliver_result_path(self) -> Path:
+        return self.docs_dir / "deliver-result.txt"
+
+    def write_readme(
+        self,
+        *,
+        zentao_id: str,
+        project: str,
+        title: str,
+        branch: str = "",
+        status: str = "doing",
+        preserve_if_exists: bool = False,
+    ) -> None:
+        if preserve_if_exists and self.readme_path.exists():
+            # 只更新 branch/status 字段，不覆盖用户可能写过的说明
+            content = self.readme_path.read_text(encoding="utf-8")
+            if branch:
+                content = re.sub(
+                    r"(?m)^branch:.*$", f"branch: {branch}", content, count=1
+                )
+            content = re.sub(
+                r"(?m)^status:.*$", f"status: {status}", content, count=1
+            )
+            self.readme_path.write_text(content, encoding="utf-8")
+            return
+
+        created = datetime.now().strftime("%Y-%m-%d")
+        safe_title = (title or f"禅道 {zentao_id}").replace("\n", " ").strip()
+        text = (
+            "---\n"
+            f"id: {zentao_id}\n"
+            f"project: {project}\n"
+            f"title: {safe_title}\n"
+            f"branch: {branch}\n"
+            f"created: {created}\n"
+            f"status: {status}\n"
+            "---\n\n"
+            f"{safe_title}（由 mt-pipeline 流水台管理）。\n"
+        )
+        self.readme_path.write_text(text, encoding="utf-8")
+
+    def read_text(self, path: Path) -> str:
+        if not path.exists():
+            return ""
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    def write_text(self, path: Path, content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def read_mr_draft(self) -> Dict[str, Any]:
+        draft: Dict[str, Any] = {
+            "commit_message": self.read_text(self.mr_commit_path),
+            "mr_title": "",
+            "mr_description": self.read_text(self.mr_desc_path),
+            "zentao_note": self.read_text(self.zentao_note_path),
+            "dry_run_output": "",
+            "suggested_files": [],
+        }
+        if self.mr_draft_json_path.exists():
+            try:
+                loaded = json.loads(self.mr_draft_json_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    draft.update({k: v for k, v in loaded.items() if v is not None})
+            except json.JSONDecodeError:
+                pass
+        if not draft.get("mr_title") and draft.get("commit_message"):
+            draft["mr_title"] = draft["commit_message"].splitlines()[0].strip()
+        return draft
+
+    def write_mr_draft(self, draft: Dict[str, Any]) -> Dict[str, Any]:
+        merged = self.read_mr_draft()
+        for key in (
+            "commit_message",
+            "mr_title",
+            "mr_description",
+            "zentao_note",
+            "dry_run_output",
+            "suggested_files",
+        ):
+            if key in draft and draft[key] is not None:
+                merged[key] = draft[key]
+        if not merged.get("mr_title") and merged.get("commit_message"):
+            merged["mr_title"] = merged["commit_message"].splitlines()[0].strip()
+
+        self.write_text(self.mr_commit_path, merged.get("commit_message", ""))
+        self.write_text(self.mr_desc_path, merged.get("mr_description", ""))
+        self.write_text(self.zentao_note_path, merged.get("zentao_note", ""))
+        self.write_text(
+            self.mr_draft_json_path,
+            json.dumps(merged, ensure_ascii=False, indent=2),
+        )
+        return merged
+
+    def snapshot_artifacts(self) -> Dict[str, Any]:
+        return {
+            "workspace_dir": str(self.dir),
+            "zentao_md": self.read_text(self.zentao_md_path),
+            "plan_md": self.read_text(self.plan_path),
+            "implement_report_md": self.read_text(self.implement_report_path),
+            "build_test_report_md": self.read_text(self.build_test_report_path),
+            "selftest_report_md": self.read_text(self.selftest_report_path),
+            "review_report_md": self.read_text(self.review_report_path),
+            "mr_draft": self.read_mr_draft(),
+            "deliver_result": self.read_text(self.deliver_result_path),
+            "evidence_files": sorted(
+                [p.name for p in self.evidence_dir.iterdir() if p.is_file()]
+            )
+            if (self.dir / "evidence").exists()
+            else [],
+        }

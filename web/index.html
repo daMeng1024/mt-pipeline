@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mt-pipeline 研发自动化流水台</title>
+  <link rel="stylesheet" href="/static/style.css?v=20261214-2" />
+</head>
+<body>
+  <header>
+    <h1>
+      mt-pipeline 研发自动化流水台
+      <span class="badge-ver">v0.2 · SSE 轨迹 · Session 续聊 · 硬门禁</span>
+    </h1>
+    <div class="header-actions">
+      <button class="warn" id="btnZentaoInbox" onclick="openInboxModal()">📥 禅道待办 <span class="inbox-badge" id="inboxBadge">-</span></button>
+      <button class="ghost" onclick="openRepoModal()">仓库池详情</button>
+      <button class="ghost" onclick="refreshAll()">刷新</button>
+      <button class="primary" onclick="openCreateModal()">+ 手工录单</button>
+    </div>
+  </header>
+
+  <div class="kpi-bar">
+    <div class="kpi run"><div><div class="label">自动运行中</div><div class="val" id="kpiRun">0</div></div></div>
+    <div class="kpi wait"><div><div class="label">待你审批 / 决策</div><div class="val" id="kpiWait">0</div></div></div>
+    <div class="kpi done"><div><div class="label">已交付</div><div class="val" id="kpiDone">0</div></div></div>
+    <div class="kpi" style="cursor:pointer;" onclick="toggleRepoOverview(true)" title="点击展开全部仓库状态">
+      <div>
+        <div class="label">空闲且干净 / 全部仓库</div>
+        <div class="val" id="kpiRepos">0 / 0</div>
+        <div class="sub" id="kpiReposSub"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="quota-overview" id="quotaOverviewSection">
+    <div class="repo-overview-head">
+      <div class="row" style="gap:8px;">
+        <span>AI 套餐额度总览</span>
+        <span class="muted-sm" id="quotaMetaText">加载中（0 AI 额度）...</span>
+      </div>
+      <div class="row" style="gap:8px;">
+        <select id="quotaTtlSelect" class="mini-select" onchange="onQuotaTtlChange(this.value)" title="低频缓存周期（0 AI 额度）">
+          <option value="300">每 5 分钟缓存</option>
+          <option value="600" selected>每 10 分钟缓存</option>
+          <option value="900">每 15 分钟缓存</option>
+          <option value="1800">每 30 分钟缓存</option>
+          <option value="0">仅手动刷新</option>
+        </select>
+        <button class="mini-btn" id="btnRefreshQuotas" onclick="loadQuotas(true)">刷新额度</button>
+        <button class="mini-btn" id="btnToggleQuotaOverview" onclick="toggleQuotaOverview()">收起</button>
+      </div>
+    </div>
+    <div class="quota-body" id="quotaOverviewBody">
+      <div class="hint" style="padding:12px 15px;">正在读取 Claude / AGY 套餐额度...</div>
+    </div>
+  </div>
+
+  <div class="repo-overview" id="repoOverviewSection">
+    <div class="repo-overview-head">
+      <span id="repoOverviewTitle">独立仓库池总览（全部项目）</span>
+      <div class="row">
+        <button class="mini-btn" onclick="loadRepos()">刷新 git 状态</button>
+        <button class="mini-btn" id="btnToggleRepoOverview" onclick="toggleRepoOverview()">收起</button>
+      </div>
+    </div>
+    <div class="repo-groups" id="repoOverviewBody"></div>
+  </div>
+
+  <div class="main-grid">
+    <div class="panel">
+      <div class="panel-head">
+        <span>任务队列</span>
+        <span class="muted-sm" id="taskCountText">0 条</span>
+      </div>
+      <div class="filters" id="filterBar">
+        <span class="chip active" data-filter="all" onclick="setFilter('all')">全部</span>
+        <span class="chip" data-filter="wait" onclick="setFilter('wait')">待处理</span>
+        <span class="chip" data-filter="running" onclick="setFilter('running')">运行中</span>
+        <span class="chip" data-filter="failed" onclick="setFilter('failed')">中断失败</span>
+        <span class="chip" data-filter="delivered" onclick="setFilter('delivered')">已交付</span>
+      </div>
+      <div class="task-list" id="taskList"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span id="detailHeaderTitle" class="detail-header-title">任务详情与审批工作区</span>
+        <div class="row" id="detailHeaderActions"></div>
+      </div>
+      <div class="detail-body" id="detailBody">
+        <div class="empty-state">
+          <div class="empty-title">还没有选中任务</div>
+          <div>点击右上角「+ 录入禅道任务」或从上方仓库卡片点「用此仓录单」启动流水线。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 录单弹窗 -->
+  <div class="modal-mask" id="createModal">
+    <div class="modal">
+      <div class="modal-head">
+        <span>录入禅道任务 / Bug</span>
+        <button onclick="closeModal('createModal')">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field">
+          <label>禅道编号或链接 *</label>
+          <input type="text" id="inZentaoRef" placeholder="例如：10001、bug-20002 或 https://zentao.example.com/zentao/task-view-10001.html" />
+        </div>
+        <div class="row">
+          <div class="form-field flex-1">
+            <label>类型</label>
+            <select id="inItemType">
+              <option value="">自动识别（默认 Task）</option>
+              <option value="task">Task 任务</option>
+              <option value="bug">Bug 缺陷</option>
+            </select>
+          </div>
+          <div class="form-field flex-1">
+            <label>目标项目</label>
+            <select id="inProject" onchange="renderRepoSlotOptions()">
+              <option value="backend-service">backend-service</option>
+              <option value="web-app">web-app</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <div class="form-field flex-1">
+            <label>独立仓库槽位</label>
+            <select id="inRepoSlot"></select>
+            <div class="hint">默认自动挑空闲且干净的槽位；如要接管已有工作区请手动选择</div>
+          </div>
+          <div class="form-field flex-1">
+            <label>自测模式（批准方案时仍可改）</label>
+            <select id="inSelftestMode">
+              <option value="auto_local">auto_local — 自动受管起服务联调</option>
+              <option value="unit_only">unit_only — 仅跑编译与单测硬门禁</option>
+              <option value="manual_local">manual_local — 暂停等你人工本地自测</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <div class="form-field flex-1">
+            <label>接管已有分支（可选）</label>
+            <input type="text" id="inExistingBranch" placeholder="留空则从最新 origin/master 新建分支" />
+          </div>
+          <div class="form-field flex-1">
+            <label>自定义构建/单测命令（可选）</label>
+            <input type="text" id="inTestCommand" placeholder="留空自动按改动模块推断 mvn 命令" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label>你的补充说明 / 纠偏口径 / 不处理范围（高优先级）</label>
+          <textarea id="inUserNotes" rows="3" placeholder="例如：只改目标环境/租户逻辑，不新增表字段，注意兼容历史数据"></textarea>
+        </div>
+        <details class="details-box">
+          <summary>按阶段自定义 AI 引擎（可选）</summary>
+          <div class="details-inner" id="engineOverridesBox"></div>
+        </details>
+        <details class="details-box">
+          <summary>离线 / 演练选项（跳过禅道拉取）</summary>
+          <div class="details-inner">
+            <label class="check-row">
+              <input type="checkbox" id="inSkipZentao" /> 跳过禅道 API 拉取，直接使用下面手工填写的标题和描述
+            </label>
+            <div class="form-field">
+              <label>手工标题（可选）</label>
+              <input type="text" id="inManualTitle" placeholder="仅在跳过禅道或兜底时使用" />
+            </div>
+            <div class="form-field">
+              <label>手工描述（可选）</label>
+              <textarea id="inManualDesc" rows="3" placeholder="需求或 Bug 描述"></textarea>
+            </div>
+          </div>
+        </details>
+      </div>
+      <div class="modal-foot">
+        <button onclick="closeModal('createModal')">取消</button>
+        <button class="primary" onclick="submitCreateTask()">创建并启动（推进到方案审批）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 禅道待办池弹窗（指派给我的 Bug / Task） -->
+  <div class="modal-mask" id="inboxModal">
+    <div class="modal modal-xl" style="width:1060px;">
+      <div class="modal-head">
+        <div>
+          <span>📥 禅道待办池（指派给我的 Bug / Task）</span>
+          <span class="muted-sm" id="inboxMetaText" style="margin-left:10px;font-weight:400;"></span>
+        </div>
+        <div class="row">
+          <button onclick="loadZentaoInbox(true)">🔄 立即刷新禅道</button>
+          <button onclick="closeModal('inboxModal')">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="inbox-toolbar">
+          <div class="row" id="inboxFilterChips">
+            <span class="chip active" data-type="all" onclick="setInboxTypeFilter('all')">全部</span>
+            <span class="chip" data-type="bug" onclick="setInboxTypeFilter('bug')">Bug</span>
+            <span class="chip" data-type="task" onclick="setInboxTypeFilter('task')">Task</span>
+          </div>
+          <input type="text" id="inboxSearchInput" placeholder="搜索禅道号或标题..." oninput="renderInboxTable()" style="max-width:260px;" />
+          <label class="check-row" style="margin:0;font-weight:500;">
+            <input type="checkbox" id="inboxHideInPipeline" onchange="renderInboxTable()" /> 隐藏已在流水台
+          </label>
+        </div>
+        <div id="inboxTableWrap" class="inbox-table-wrap">
+          <div class="empty-state" style="padding:40px 12px;">正在扫描指派给你的禅道待办...</div>
+        </div>
+      </div>
+      <div class="modal-foot" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
+        <div class="row">
+          <span class="muted-sm" id="inboxSelectedCount">已选 0 条</span>
+          <label class="check-row" style="margin:0;font-weight:500;">
+            <input type="checkbox" id="inboxBatchAutoStart" checked /> 入台后立即启动分析（推进到闸门 A）
+          </label>
+        </div>
+        <div class="row">
+          <button onclick="closeModal('inboxModal')">取消</button>
+          <button class="primary" id="btnBatchEnqueue" onclick="batchEnqueueInbox()" disabled>将选中项加入流水台</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 仓库池弹窗 -->
+  <div class="modal-mask" id="repoModal">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <span>独立仓库池实时状态</span>
+        <div class="row">
+          <button onclick="loadRepos()">刷新 git 状态</button>
+          <button onclick="closeModal('repoModal')">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body" id="repoModalBody"></div>
+    </div>
+  </div>
+
+  <!-- 指定阶段重跑弹窗 -->
+  <div class="modal-mask" id="retryModal">
+    <div class="modal" style="width:620px;">
+      <div class="modal-head">
+        <span id="retryModalTitle">指定阶段重跑</span>
+        <button onclick="closeModal('retryModal')">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field">
+          <label for="retryStageSelect">选择要重跑的起始阶段 *</label>
+          <select id="retryStageSelect" onchange="onRetryStageChange()"></select>
+        </div>
+        <div id="retryStageDescBox" class="retry-stage-desc"></div>
+        <div class="form-field">
+          <label for="retryFeedbackInput">补充本次重跑的纠偏要求 / 指令（可选）</label>
+          <textarea id="retryFeedbackInput" rows="3" placeholder="例如：重新核对 FBA 取数 SQL，或按最新口径补充单测..."></textarea>
+        </div>
+        <label class="check-row" style="margin-bottom:0;font-weight:500;">
+          <input type="checkbox" id="retryResumeSession" checked /> 优先续聊该阶段原会话（--resume，保留上下文且更省额度）
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button onclick="closeModal('retryModal')">取消</button>
+        <button class="primary" onclick="submitRetryModal()">开始重跑所选阶段</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 本任务与各阶段预算弹窗 -->
+  <div class="modal-mask" id="budgetModal">
+    <div class="modal" style="width:680px;">
+      <div class="modal-head">
+        <span id="budgetModalTitle">调整本任务及各阶段预算</span>
+        <button onclick="closeModal('budgetModal')">关闭</button>
+      </div>
+      <div class="modal-body" id="budgetModalBody"></div>
+      <div class="modal-foot" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
+        <button class="mini-btn" onclick="setBudgetModalAllUnlimited()" title="将总预算和各阶段单轮限额全部设为 0（不限）">本任务全部设为不限 (0)</button>
+        <div class="row">
+          <button onclick="closeModal('budgetModal')">取消</button>
+          <button class="primary" onclick="submitBudgetModal()">保存预算（即时生效）</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轨迹 / 日志弹窗 -->
+  <div class="modal-mask" id="logModal">
+    <div class="modal modal-xl">
+      <div class="modal-head">
+        <span id="logModalTitle">执行轨迹与日志</span>
+        <button onclick="closeModal('logModal')">关闭</button>
+      </div>
+      <div class="modal-body" id="logModalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/static/vendor/marked.min.js"></script>
+  <script src="/static/vendor/purify.min.js"></script>
+  <script src="/static/app.js?v=20261214-2"></script>
+</body>
+</html>

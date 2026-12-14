@@ -1,0 +1,173 @@
+# mt-pipeline 示例配置
+# 使用方法：cp config.example.yaml config.yaml，然后按本机环境补全路径与项目契约。
+# 注意：config.yaml 已加入 .gitignore，绝不要将真实内网地址、钉钉表 ID 或凭据提交到公开仓库。
+
+server:
+  host: "127.0.0.1"
+  port: 18900
+  base_url: "http://127.0.0.1:18900"
+
+paths:
+  db_path: "data/mt_pipeline.db"
+  log_dir: "data/logs"
+  agent_workspace_root: "~/agent-workspace"
+  zentao_api_script: ""
+  zentao_python: "python3"
+  zentao_base_url: "https://zentao.example.com/zentao"
+  mr_create_script: ""
+  build_queue_script: ""
+  trade_cloud_local_script: ""
+  shaniu_send_bin: ""
+  shaniu_config: ""
+  dws_wrapper_bin: "dws-wrapper"
+  templates_dir: ""
+  agent_root_dir: ""
+
+notifications:
+  enabled: false
+
+product_qa:
+  enabled: false
+  poll_interval_sec: 300
+  auto_resume_on_reply: true
+  dingtalk_base_id: ""
+  dingtalk_table_id: ""
+  field_task_desc: ""
+  field_product_user: ""
+  field_tester_user: ""
+  field_tester_text: ""
+
+pipeline:
+  # BUILD_TEST 编译/单测失败时自动修复最大轮次（第 1 轮续聊，第 2 轮起自动切新会话）
+  build_test_auto_fix_max_rounds: 2
+  # 默认自测模式：unit_only | auto_local | manual_local
+  default_selftest_mode: "auto_local"
+  # 单任务跨阶段累计费用硬上限（USD，0 表示不限）
+  max_task_cost_usd: 8.0
+  # 闸门 A 续聊超过 N 轮时，页面提示建议改用“新会话”
+  plan_chat_fresh_hint_rounds: 3
+  # 交付证明（Proof of Work）门禁：false=软门禁（红/黄灯展示，可勾选强制放行）| true=硬门禁
+  proof_of_work_strict: false
+
+mr_watch:
+  enabled: true
+  poll_interval_sec: 300
+  # false=半自动（拉到评论打包通知，人工点击「合并修复」才启动 AI）；true=自动修到闸门 B（绝不自动 push）
+  auto_fix: false
+  # 自动模式防抖静默窗口（秒）
+  quiet_window_sec: 180
+  max_retries: 2
+  escalate_after_min: 60
+
+quotas:
+  enabled: true
+  cache_ttl_sec: 600
+  min_manual_interval_sec: 15
+  timeout_sec: 15
+  providers:
+    - "claude"
+    - "agy"
+
+# 本机项目标准化契约（构建/单测/启动/项目红线），集中维护不污染业务仓库 git
+projects:
+  backend-service:
+    display_name: "后端服务（backend-service）"
+    short_name: "backend"
+    title_keywords: []
+    build_mode: "maven_auto"
+    use_build_queue: true
+    default_test_cmd: ""
+    local_start_script: ""
+    health_url: "http://localhost:8080/health"
+    rules:
+      - "坚持最小改动，复用现有 Service/DTO，不跨层破坏既有架构。"
+      - "数据库 DDL 脚本单独落盘到 workspace/sql/pending/，不混入业务代码提交。"
+  web-app:
+    display_name: "Web 前端（web-app）"
+    short_name: "web"
+    title_keywords: ["web", "vue", "前端"]
+    build_mode: "custom"
+    use_build_queue: true
+    default_test_cmd: "npm run build"
+    local_start_script: ""
+    health_url: ""
+    rules:
+      - "不整文件格式化无关前端文件。"
+  mobile-app:
+    display_name: "移动端（mobile-app）"
+    short_name: "mobile"
+    title_keywords: ["android", "mobile", "app"]
+    build_mode: "gradle"
+    use_build_queue: false
+    default_test_cmd: "./gradlew testDebugUnitTest"
+    local_start_script: ""
+    health_url: ""
+    rules:
+      - "UI 改动留存关键分辨率截图到 evidence/。"
+
+git:
+  branch_author: "dev"
+  no_proxy_hosts:
+    - "gitlab.example.com"
+    - "zentao.example.com"
+    - "127.0.0.1"
+    - "localhost"
+  ignored_untracked:
+    - "CLAUDE.md"
+    - "CLAUDE.local.md"
+    - ".codegraph/"
+    - ".agents/"
+    - ".playwright-cli/"
+    - ".specify/"
+    - ".codex-run/"
+    - ".gradle/"
+    - ".idea/"
+
+# 按流水线阶段配置默认 AI 引擎（可选: claude | agy | codex | mock）
+engines:
+  analyze:
+    engine: "claude"
+    model: ""
+    timeout_sec: 900
+    readonly: true
+    max_budget_usd: 3.0
+    max_tool_calls: 60
+  implement:
+    engine: "claude"
+    model: ""
+    timeout_sec: 1800
+    readonly: false
+    max_budget_usd: 3.0
+    max_tool_calls: 100
+  selftest:
+    engine: "claude"
+    model: ""
+    timeout_sec: 1800
+    readonly: false
+    max_budget_usd: 2.0
+    max_tool_calls: 80
+  review:
+    engine: "agy"
+    model: "Gemini 4 Neon (High)"
+    timeout_sec: 600
+    readonly: true
+    max_budget_usd: 1.0
+    max_tool_calls: 50
+  draft_mr:
+    engine: "claude"
+    model: ""
+    timeout_sec: 600
+    readonly: true
+    max_budget_usd: 0.8
+    max_tool_calls: 30
+
+# 独立仓库池（每个槽位为独立克隆副本，避免多任务冲突）
+repo_pool:
+  - name: "backend-slot-1"
+    project: "backend-service"
+    path: "/path/to/repos/backend-service-1"
+    base_branch: "master"
+  - name: "web-slot-1"
+    project: "web-app"
+    path: "/path/to/repos/web-app-1"
+    base_branch: "master"
