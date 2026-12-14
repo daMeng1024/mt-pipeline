@@ -112,6 +112,10 @@ class TaskWorkspace:
         return self.docs_dir / "mr-draft.json"
 
     @property
+    def mr_draft_md_path(self) -> Path:
+        return self.docs_dir / "mr-draft.md"
+
+    @property
     def mr_commit_path(self) -> Path:
         return self.docs_dir / "mr-commit.txt"
 
@@ -194,6 +198,58 @@ class TaskWorkspace:
             draft["mr_title"] = draft["commit_message"].splitlines()[0].strip()
         return draft
 
+    def render_mr_draft_markdown(self, draft: Optional[Dict[str, Any]] = None) -> str:
+        """按 /mr 流程标准草稿格式渲染 docs/mr-draft.md，供钉钉分段查看与全屏阅读页使用。"""
+        d = draft if draft is not None else self.read_mr_draft()
+        commit_msg = (d.get("commit_message") or "").strip() or "（空）"
+        mr_title = (d.get("mr_title") or "").strip() or "（空）"
+        mr_desc = (d.get("mr_description") or "").strip() or "（空）"
+        zt_note = (d.get("zentao_note") or "").strip() or "（空）"
+        files = d.get("suggested_files") or []
+        dry_run = (d.get("dry_run_output") or "").strip()
+
+        lines = [
+            f"# MR 交付草稿预览",
+            "",
+            f"- **MR 标题**：{mr_title}",
+            f"- **变更文件数**：共 {len(files)} 个",
+            "",
+            "## 1. Commit 信息",
+            "",
+            "```text",
+            commit_msg,
+            "```",
+            "",
+            "## 2. MR 描述",
+            "",
+            mr_desc,
+            "",
+            "## 3. 禅道备注",
+            "",
+            "```text",
+            zt_note,
+            "```",
+            "",
+            f"## 4. 待提交文件清单（共 {len(files)} 个）",
+            "",
+        ]
+        if files:
+            lines.extend(f"- `{p}`" for p in files)
+        else:
+            lines.append("- （无未提交改动）")
+        if dry_run:
+            lines.extend(
+                [
+                    "",
+                    "## 5. mr-create.sh 预检输出",
+                    "",
+                    "```text",
+                    dry_run[:3000],
+                    "```",
+                ]
+            )
+        return "\n".join(lines).strip() + "\n"
+
     def write_mr_draft(self, draft: Dict[str, Any]) -> Dict[str, Any]:
         merged = self.read_mr_draft()
         for key in (
@@ -216,6 +272,7 @@ class TaskWorkspace:
             self.mr_draft_json_path,
             json.dumps(merged, ensure_ascii=False, indent=2),
         )
+        self.write_text(self.mr_draft_md_path, self.render_mr_draft_markdown(merged))
         return merged
 
     def snapshot_artifacts(self) -> Dict[str, Any]:

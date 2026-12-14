@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from mt_pipeline.config import AppConfig
+from mt_pipeline.config import AppConfig, ProjectHarnessConfig
 from mt_pipeline.repo_pool import inspect_repo, list_changed_relative_paths
 from mt_pipeline.trace import TraceWriter
 
@@ -40,6 +44,7 @@ class ReviewVerdict:
     scope_drift_count: int = 0
     needs_decision: bool = False
     summary: str = ""
+    issues: List[str] = field(default_factory=list)
 
 
 _GENERIC_BASENAMES = {
@@ -498,6 +503,157 @@ def parse_surefire_counts(output: str) -> Tuple[int, int, int]:
     return total_run, total_fail, total_err
 
 
+def parse_gradle_junit_counts(repo_path: Path) -> Tuple[int, int, int]:
+    """解析 Gradle JUnit XML 报告（**/build/test-results/**/TEST-*.xml）中的测试计数。"""
+    total_run = 0
+    total_fail = 0
+    total_err = 0
+    for xml_path in sorted(repo_path.glob("**/build/test-results/**/TEST-*.xml")):
+        # 跳过隐藏目录（如 .git / .gradle）
+        if any(part.startswith(".") for part in xml_path.relative_to(repo_path).parts):
+            continue
+        try:
+            root = ET.parse(xml_path).getroot()
+        except Exception:
+            continue
+        suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+        for suite in suites:
+            try:
+                total_run += int(suite.attrib.get("tests", "0") or 0)
+                total_fail += int(suite.attrib.get("failures", "0") or 0)
+                total_err += int(suite.attrib.get("errors", "0") or 0)
+            except ValueError:
+                continue
+    return total_run, total_fail, total_err
+
+
+_WIN_STOREFILE_RE = re.compile(
+    r"""(storeFile\s+file\s*\(\s*['"])([A-Za-z]:\\[^'"]+)(['"]\s*\))"""
+)
+
+
+def _is_gradle_command(tokens: List[str]) -> bool:
+    if not tokens:
+        return False
+    first = Path(tokens[0]).name
+    if first in ("gradlew", "gradle"):
+        return True
+    if first in ("sh", "bash") and len(tokens) >= 2 and Path(tokens[1]).name == "gradlew":
+        return True
+    return False
+
+
+def _normalize_gradle_tokens(tokens: List[str], repo_path: Path) -> List[str]:
+    """当 git 里的 gradlew 为 100644 无 +x 执行位时，自动改用 `sh ./gradlew` 执行，不改业务仓权限。"""
+    if not tokens:
+        return tokens
+    if tokens[0] in ("./gradlew", "gradlew"):
+        gradlew_path = repo_path / "gradlew"
+        if gradlew_path.exists() and not os.access(gradlew_path, os.X_OK):
+            return ["sh", "./gradlew", *tokens[1:]]
+    return tokens
+
+
+def _build_gate_env(
+    proj_cfg: Optional[ProjectHarnessConfig],
+    repo_path: Path,
+    is_gradle: bool,
+) -> Dict[str, str]:
+    """构造构建子进程环境：注入项目级 build_env，并在 Linux 下为旧版 Gradle/Android 自动兜底。"""
+    env = os.environ.copy()
+    explicit_env = proj_cfg.build_env if (proj_cfg and proj_cfg.build_env) else {}
+    for k, v in explicit_env.items():
+        if v is not None and str(v).strip():
+            env[k] = os.path.expanduser(str(v).strip())
+
+    if is_gradle and os.name == "posix":
+        # Android SDK 兜底（当仓库无 local.properties 且环境未设 ANDROID_HOME 时）
+        if not env.get("ANDROID_HOME") and not env.get("ANDROID_SDK_ROOT"):
+            candidate_sdk = Path.home() / ".local" / "share" / "android-sdk"
+            if candidate_sdk.is_dir():
+                env["ANDROID_HOME"] = str(candidate_sdk)
+                env["ANDROID_SDK_ROOT"] = str(candidate_sdk)
+        # Gradle 4/5/6 与 JDK 21 不兼容：若未显式指定 JAVA_HOME，自动探测本机 JDK 8
+        if "JAVA_HOME" not in explicit_env:
+            wrapper_props = repo_path / "gradle" / "wrapper" / "gradle-wrapper.properties"
+            if wrapper_props.exists():
+                try:
+                    props_text = wrapper_props.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    props_text = ""
+                if re.search(r"gradle-[456]\.", props_text):
+                    java_root = Path.home() / ".local" / "share" / "java"
+                    if java_root.is_dir():
+                        jdk8_candidates = sorted(
+                            p
+                            for p in java_root.iterdir()
+                            if p.is_dir()
+                            and not p.is_symlink()
+                            and (re.search(r"(^|[-_])8(\.|$)", p.name) or "jdk8" in p.name.lower())
+                        )
+                        if jdk8_candidates:
+                            env["JAVA_HOME"] = str(jdk8_candidates[0])
+
+    # 若设置了独立 JAVA_HOME，将其 bin 前置到 PATH，确保子进程 java 一致
+    java_home = env.get("JAVA_HOME", "")
+    if java_home:
+        java_bin = str(Path(java_home) / "bin")
+        old_path = env.get("PATH", "")
+        if not old_path.startswith(java_bin + os.pathsep):
+            env["PATH"] = f"{java_bin}{os.pathsep}{old_path}" if old_path else java_bin
+    return env
+
+
+@contextlib.contextmanager
+def _prepare_gradle_linux_compat(
+    repo_path: Path, tokens: List[str]
+) -> Iterator[List[str]]:
+    """Linux 下零污染兼容 build.gradle 中写死的 Windows 盘符 storeFile（如 C:\\...jks）。
+    通过临时目录生成脱敏 build.gradle 副本与 `-I init.gradle`，绝不修改业务仓库任何文件。
+    """
+    if os.name != "posix" or not _is_gradle_command(tokens):
+        yield tokens
+        return
+
+    patched_modules: List[Tuple[str, Path, str]] = []
+    # 扫描一级子模块（如 app/build.gradle），避免遍历构建产物目录
+    for sub in sorted(repo_path.iterdir()):
+        if not sub.is_dir() or sub.name.startswith(".") or sub.name in ("build", "gradle"):
+            continue
+        bg = sub / "build.gradle"
+        if not bg.is_file():
+            continue
+        try:
+            raw = bg.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        patched = _WIN_STOREFILE_RE.sub(
+            r"\1/tmp/mt-gradle-placeholder.jks\3",
+            raw,
+        )
+        if patched != raw:
+            patched_modules.append((f":{sub.name}", sub, patched))
+
+    if not patched_modules:
+        yield tokens
+        return
+
+    with tempfile.TemporaryDirectory(prefix="mt-gradle-compat-") as td:
+        td_path = Path(td)
+        init_lines = ["gradle.settingsEvaluated { settings ->"]
+        for idx, (proj_path, mod_dir, patched_text) in enumerate(patched_modules):
+            tmp_build = td_path / f"mod-{idx}-build.gradle"
+            tmp_build.write_text(patched_text, encoding="utf-8")
+            rel_build = os.path.relpath(tmp_build, mod_dir).replace("\\", "/")
+            escaped_rel = rel_build.replace("'", "\\'")
+            init_lines.append(f"    def p{idx} = settings.findProject('{proj_path}')")
+            init_lines.append(f"    if (p{idx} != null) {{ p{idx}.buildFileName = '{escaped_rel}' }}")
+        init_lines.append("}")
+        init_gradle = td_path / "init.gradle"
+        init_gradle.write_text("\n".join(init_lines) + "\n", encoding="utf-8")
+        yield [*tokens, "-I", str(init_gradle)]
+
+
 def run_build_and_test_gate(
     config: AppConfig,
     *,
@@ -557,18 +713,21 @@ def run_build_and_test_gate(
         return tokens
 
     run_cmd: List[str]
+    base_tokens: List[str] = []
     expect_tests = False
+    wrap_kind: Optional[str] = None
 
     if custom_cmd:
-        tokens = shlex.split(custom_cmd)
-        expect_tests = "test" in tokens or any(t.startswith("-Dtest=") for t in tokens)
+        tokens = _normalize_gradle_tokens(shlex.split(custom_cmd), repo_path)
+        expect_tests = any("test" in t.lower() for t in tokens) or any(
+            t.startswith("-Dtest=") for t in tokens
+        )
         if tokens and tokens[0] == "mvn" and expect_tests and "-DskipTests=false" not in tokens:
             tokens.append("-DskipTests=false")
         kind = "test" if expect_tests else "build"
-        if tokens and tokens[0] in ("mvn", "npm", "pnpm", "yarn", "./gradlew"):
-            run_cmd = _wrap_bq(tokens, kind)
-        else:
-            run_cmd = tokens
+        base_tokens = tokens
+        if tokens and (tokens[0] in ("mvn", "npm", "pnpm", "yarn", "./gradlew") or _is_gradle_command(tokens)):
+            wrap_kind = kind
     elif build_mode == "maven_auto" and has_pom:
         kind, modules, test_classes = infer_trade_cloud_mvn_plan(
             repo_path, changed_files
@@ -601,15 +760,20 @@ def run_build_and_test_gate(
             ]
         else:
             mvn_args = ["mvn", "-pl", pl_arg, "-am", "test-compile"]
-        run_cmd = _wrap_bq(mvn_args, kind)
+        base_tokens = mvn_args
+        wrap_kind = kind
     elif build_mode == "gradle" and has_gradle:
-        tokens = shlex.split(default_cmd or "./gradlew testDebugUnitTest")
+        tokens = _normalize_gradle_tokens(
+            shlex.split(default_cmd or "./gradlew testDebugUnitTest"), repo_path
+        )
         expect_tests = any("test" in t.lower() for t in tokens)
-        run_cmd = _wrap_bq(tokens, "test" if expect_tests else "build")
+        base_tokens = tokens
+        wrap_kind = "test" if expect_tests else "build"
     elif default_cmd:
-        tokens = shlex.split(default_cmd)
+        tokens = _normalize_gradle_tokens(shlex.split(default_cmd), repo_path)
         expect_tests = any("test" in t.lower() for t in tokens)
-        run_cmd = _wrap_bq(tokens, "test" if expect_tests else "build")
+        base_tokens = tokens
+        wrap_kind = "test" if expect_tests else "build"
     else:
         report = (
             "# 编译与单测硬门禁（BUILD_TEST）\n\n"
@@ -624,50 +788,67 @@ def run_build_and_test_gate(
             report_markdown=report,
         )
 
-    cmd_display = " ".join(shlex.quote(x) for x in run_cmd)
-    if trace_writer:
-        trace_writer.emit("system", "开始执行确定性构建/单测门禁", cmd_display)
+    is_gradle = _is_gradle_command(base_tokens)
+    run_env = _build_gate_env(proj_cfg, repo_path, is_gradle)
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
     collected_lines: List[str] = []
-    with log_file.open("w", encoding="utf-8", buffering=1) as lf:
-        lf.write(f"CMD: {cmd_display}\nCWD: {repo_path}\n{'-' * 60}\n")
-        proc = subprocess.Popen(
-            run_cmd,
-            cwd=str(repo_path),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        assert proc.stdout is not None
-        for raw_ln in proc.stdout:
-            ln = raw_ln.rstrip("\n")
-            collected_lines.append(ln)
-            lf.write(ln + "\n")
-            if trace_writer and any(
-                kw in ln
-                for kw in (
-                    "[ERROR]",
-                    "BUILD SUCCESS",
-                    "BUILD FAILURE",
-                    "Tests run:",
-                    "Running ",
-                    "COMPILATION ERROR",
-                    "Failed to execute",
-                    "LOCK",
+    with _prepare_gradle_linux_compat(repo_path, base_tokens) as compat_tokens:
+        run_cmd = _wrap_bq(compat_tokens, wrap_kind) if wrap_kind else compat_tokens
+        cmd_display = " ".join(shlex.quote(x) for x in run_cmd)
+        if trace_writer:
+            trace_writer.emit("system", "开始执行确定性构建/单测门禁", cmd_display)
+
+        with log_file.open("w", encoding="utf-8", buffering=1) as lf:
+            lf.write(f"CMD: {cmd_display}\nCWD: {repo_path}\n")
+            if is_gradle:
+                lf.write(
+                    f"ENV: JAVA_HOME={run_env.get('JAVA_HOME', '')} "
+                    f"ANDROID_HOME={run_env.get('ANDROID_HOME', '')}\n"
                 )
-            ):
-                trace_writer.emit("tool_use", ln[:240])
-        proc.wait(timeout=900)
-        rc = proc.returncode
-        lf.write(f"\nEXIT={rc}\n")
+            lf.write(f"{'-' * 60}\n")
+            proc = subprocess.Popen(
+                run_cmd,
+                cwd=str(repo_path),
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for raw_ln in proc.stdout:
+                ln = raw_ln.rstrip("\n")
+                collected_lines.append(ln)
+                lf.write(ln + "\n")
+                if trace_writer and any(
+                    kw in ln
+                    for kw in (
+                        "[ERROR]",
+                        "BUILD SUCCESS",
+                        "BUILD FAILURE",
+                        "BUILD FAILED",
+                        "> Task :",
+                        "Tests run:",
+                        "Running ",
+                        "COMPILATION ERROR",
+                        "Failed to execute",
+                        "FAILURE:",
+                        "LOCK",
+                    )
+                ):
+                    trace_writer.emit("tool_use", ln[:240])
+            proc.wait(timeout=900)
+            rc = proc.returncode
+            lf.write(f"\nEXIT={rc}\n")
 
     full_out = "\n".join(collected_lines)
     tail_out = "\n".join(collected_lines[-60:])
     dur_ms = int((time.monotonic() - t0) * 1000)
     t_run, t_fail, t_err = parse_surefire_counts(full_out)
+    if t_run == 0 and is_gradle:
+        t_run, t_fail, t_err = parse_gradle_junit_counts(repo_path)
 
     passed = rc == 0
     reason = ""
@@ -675,7 +856,9 @@ def run_build_and_test_gate(
         reason = f"构建/单测退出码 {rc}"
     elif expect_tests and t_run == 0:
         passed = False
-        reason = "防假绿灯拦截：执行了 test 命令但 Surefire 实测运行用例数为 0"
+        reason = (
+            "防假绿灯拦截：执行了 test 命令但未解析到任何已运行测试用例（Surefire / JUnit XML 计数为 0）"
+        )
     elif t_fail > 0 or t_err > 0:
         passed = False
         reason = f"单测存在失败（Tests run={t_run}, Failures={t_fail}, Errors={t_err}）"
@@ -784,17 +967,109 @@ def collect_review_diff_bundle(
     return "\n".join(status_lines) or "（无未提交改动）", combined or "（无代码差异）"
 
 
-def parse_review_verdict(markdown: str) -> ReviewVerdict:
-    """结构化解析独立审查报告的结论、P0/P1/P2 计数与需求覆盖/范围漂移阻断。"""
-    txt = markdown or ""
-    p0 = len(re.findall(r"\[P0[^\]]*\]", txt, re.IGNORECASE))
-    p1 = len(re.findall(r"\[P1[^\]]*\]", txt, re.IGNORECASE))
-    p2 = len(re.findall(r"\[P2[^\]]*\]", txt, re.IGNORECASE))
-    missing_req = len(re.findall(r"\[(?:缺失|偏离)\]", txt))
-    scope_drift = len(re.findall(r"\[越界-阻断\]", txt))
+_EMPTY_ISSUE_RE = re.compile(
+    r"^[：:\-\s*]*[（(]?(?:无|暂无|没有|none|n/a|0\s*项|无阻断|无高风险|无问题|无建议)[）)]?[。.;；\s]*$",
+    re.IGNORECASE,
+)
 
-    has_needs_fix = bool(re.search(r"\bNEEDS_FIX\b", txt))
-    has_notes = bool(re.search(r"\bPASS_WITH_NOTES\b", txt))
+
+def _clean_md_line(text: str) -> str:
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", text or "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def parse_review_verdict(markdown: str) -> ReviewVerdict:
+    """结构化解析独立审查报告的结论、P0/P1/P2 计数、需求覆盖/范围漂移阻断及具体问题清单。
+
+    同时兼容两种常见报告写法：
+    1. 单行标签式：`- [P0 阻断] 空指针风险`
+    2. 分组标题式：`**[P0 阻断]** 无。` / `**[P1 高风险]**\\n1. xxx\\n2. yyy`
+    """
+    txt = markdown or ""
+    p0_items: List[str] = []
+    p1_items: List[str] = []
+    p2_items: List[str] = []
+    missing_items: List[str] = []
+    drift_items: List[str] = []
+
+    current_bucket: Optional[str] = None
+    in_code_block = False
+
+    def _bucket_list(bucket: str) -> List[str]:
+        if bucket == "P0":
+            return p0_items
+        if bucket == "P1":
+            return p1_items
+        return p2_items
+
+    for raw_ln in txt.splitlines():
+        s = raw_ln.strip()
+        if s.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            continue
+
+        # 1. 检测 [缺失] / [偏离] / [越界-阻断]（常见于表格或列表行）
+        if re.search(r"\[(?:缺失|偏离)\]", s):
+            cleaned = _clean_md_line(s.strip("|").replace("|", " | "))
+            if cleaned:
+                missing_items.append(f"[需求缺失/偏离] {cleaned[:180]}")
+        if "[越界-阻断]" in s:
+            cleaned = _clean_md_line(s.strip("|").replace("|", " | "))
+            if cleaned:
+                drift_items.append(f"[越界-阻断] {cleaned[:180]}")
+
+        if not s:
+            continue
+
+        # 2. 匹配带 [P0/P1/P2...] 标签的行
+        m_tag = re.search(r"\[(P[012])[^\]]*\]", s, re.IGNORECASE)
+        if m_tag:
+            lvl = m_tag.group(1).upper()
+            after = s[m_tag.end() :].lstrip("*_：: \t-").strip()
+            if not after:
+                # 纯分组标题（如 `**[P1 高风险]**`），后续列表项归入该分级
+                current_bucket = lvl
+            elif _EMPTY_ISSUE_RE.match(after):
+                # 明确写明“无”（如 `**[P0 阻断]** 无。`），计数为 0
+                current_bucket = None
+            else:
+                # 同一行里直接写了具体问题描述（如 `- [P0 阻断] 空指针风险`）
+                _bucket_list(lvl).append(f"[{lvl}] {_clean_md_line(after)[:180]}")
+                current_bucket = None
+            continue
+
+        # 遇到新的 Markdown 标题或独立粗体小节（如 **补充说明**），结束当前分级分组
+        if s.startswith("#") or (s.startswith("**") and ("说明" in s or "结论" in s or "总结" in s)):
+            current_bucket = None
+            continue
+
+        # 3. 处于分级标题分组下时，提取编号列表或无序列表条目
+        if current_bucket:
+            m_item = re.match(r"^(?:\d+[.)、]|[-*•])\s+(.+)$", s)
+            if m_item:
+                body = m_item.group(1).strip()
+                if body and not _EMPTY_ISSUE_RE.match(body):
+                    _bucket_list(current_bucket).append(
+                        f"[{current_bucket}] {_clean_md_line(body)[:180]}"
+                    )
+            elif _EMPTY_ISSUE_RE.match(s):
+                current_bucket = None
+
+    p0 = len(p0_items)
+    p1 = len(p1_items)
+    p2 = len(p2_items)
+    missing_req = len(missing_items)
+    scope_drift = len(drift_items)
+
+    # 仅在前 15 行（报告声明区）识别 NEEDS_FIX / PASS_WITH_NOTES，避免正文引用触发误判
+    head_txt = "\n".join(txt.splitlines()[:15])
+    has_needs_fix = bool(re.search(r"\bNEEDS_FIX\b", head_txt))
+    has_notes = bool(re.search(r"\bPASS_WITH_NOTES\b", head_txt))
+
+    issues = [*p0_items, *drift_items, *missing_items, *p1_items, *p2_items]
 
     drift_tail = ""
     if missing_req or scope_drift:
@@ -822,6 +1097,7 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
         scope_drift_count=scope_drift,
         needs_decision=needs_decision,
         summary=summary,
+        issues=issues,
     )
 
 

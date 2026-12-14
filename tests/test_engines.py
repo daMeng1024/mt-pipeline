@@ -80,13 +80,14 @@ def test_build_engine_commands(tmp_path: Path) -> None:
     assert "acceptEdits" in c1w.cmd
     assert "Read,Edit,Write,Glob,Grep,Bash,mcp__*" in c1w.cmd
 
-    # agy 关键约束：带 --dangerously-skip-permissions、--output-format json、--print 在最后
+    # agy 关键约束：带 --dangerously-skip-permissions、--output-format stream-json、--print 在最后
     c2 = build_engine_command(
         StageEngineConfig(engine="agy", model="Gemini 4 Neon (High)", readonly=True),
         prompt="review diff",
         cwd=tmp_path,
     )
     assert "--dangerously-skip-permissions" in c2.cmd
+    assert "--output-format" in c2.cmd and "stream-json" in c2.cmd
     assert c2.cmd[-2:] == ["--print", "review diff"]
     assert "--model" in c2.cmd and "Gemini 4 Neon (High)" in c2.cmd
 
@@ -116,6 +117,116 @@ def test_parse_stream_line() -> None:
     p3 = parse_stream_line("agy", agy_denied)
     assert p3["final_text"] == ""
     assert p3["denials"] == ["agy:Bash"]
+
+    # agy stream-json: init + step_update(工具) + nested result
+    agy_init = '{"event":"init","conversation_id":"conv-agy-1","init":{"permission_mode":"auto"}}'
+    p4 = parse_stream_line("agy", agy_init)
+    assert p4["session_id"] == "conv-agy-1" and p4["trace_kind"] == "system"
+
+    agy_step = '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/Foo.java","StartLine":1}}}}'
+    p5 = parse_stream_line("agy", agy_step)
+    assert p5["trace_kind"] == "tool_use"
+    assert "read_file(Path=/repo/Foo.java)" in p5["log_line"]
+
+    agy_step_done = '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.4,"tool_info":{"name":"read_file","parameters":{"Path":"/repo/Foo.java"},"output":"66 lines, 5336 bytes"}}}'
+    p5d = parse_stream_line("agy", agy_step_done)
+    assert p5d["trace_kind"] == "tool_result"
+    assert "read_file → 66 lines, 5336 bytes (0.4s)" in p5d["log_line"]
+
+    agy_res = '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"# 完整审查结论","duration_seconds":12.3}}'
+    p6 = parse_stream_line("agy", agy_res)
+    assert p6["session_id"] == "conv-agy-1"
+    assert p6["final_text"] == "# 完整审查结论"
+    assert p6["trace_kind"] == "result"
+
+    # agy 人话轨迹：update_steps 提取 in_progress，run_command 优先 toolSummary + 场景标签
+    agy_steps = (
+        '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","state":"ACTIVE","step_type":"tool",'
+        '"tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":['
+        '{"status":"done","title":"检查环境"},{"status":"in_progress","title":"DT50真机验证英文页面"},{"status":"pending","title":"生成报告"}'
+        ']}}}}'
+    )
+    p7 = parse_stream_line("agy", agy_steps)
+    assert "进度 1/3" in p7["progress"] and "DT50真机验证英文页面" in p7["progress"]
+
+    agy_pda_cmd = (
+        '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","state":"ACTIVE","step_type":"tool",'
+        '"tool_name":"run_command","tool_info":{"name":"run_command","parameters":{'
+        '"CommandLine":"dt50-adb -s DEV123 exec-out screencap -p > a.png",'
+        '"toolSummary":"截取 DT50 订单组包英文页面"}}}}'
+    )
+    p8 = parse_stream_line("agy", agy_pda_cmd)
+    assert "[PDA真机 · DT50]" in p8["progress"] and "截取 DT50 订单组包英文页面" in p8["progress"]
+
+    agy_pc_cmd = (
+        '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","state":"ACTIVE","step_type":"tool",'
+        '"tool_name":"run_command","tool_info":{"name":"run_command","parameters":{'
+        '"CommandLine":"npx playwright test spec.ts",'
+        '"toolSummary":"验证 PC 自拍图列表页面"}}}}'
+    )
+    p9 = parse_stream_line("agy", agy_pc_cmd)
+    assert "[PC浏览器]" in p9["progress"] and "验证 PC 自拍图列表页面" in p9["progress"]
+
+
+def test_detect_quota_error_and_plan_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mt_pipeline.engines import EngineResult, detect_quota_or_rate_limit_error
+
+    assert detect_quota_or_rate_limit_error("You've hit your 5-hour limit · resets 4pm (Asia/Shanghai)")
+    assert detect_quota_or_rate_limit_error("rate_limit_error: Too many requests")
+    assert not detect_quota_or_rate_limit_error("# 实施方案\n\n## 1. 限流策略\nYou've hit your 5-hour limit 示例文案")
+
+    # 验证即使 AI 进程 exit_code=0 返回限额报错，也绝不会覆盖已有 docs/plan.md
+    from mt_pipeline.app import create_app
+    from mt_pipeline.config import AppConfig, DingTalkControlConfig, MrWatchConfig, NotificationsConfig, PathsConfig, ProductQAConfig, QuotaConfig, RepoPoolEntry, StageEngineConfig
+
+    repo = tmp_path / "repo_q"
+    repo.mkdir()
+    import subprocess
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "master"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "dev"], check=True)
+    (repo / "a.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    cfg = AppConfig(
+        paths=PathsConfig(agent_workspace_root=str(tmp_path / "ws"), db_path=str(tmp_path / "d.db"), log_dir=str(tmp_path / "logs")),
+        notifications=NotificationsConfig(enabled=False),
+        dingtalk_control=DingTalkControlConfig(enabled=False),
+        product_qa=ProductQAConfig(enabled=False),
+        mr_watch=MrWatchConfig(enabled=False),
+        quotas=QuotaConfig(enabled=False),
+        repo_pool=[RepoPoolEntry(name="s1", project="p1", path=str(repo))],
+        engines={st: StageEngineConfig(engine="mock", readonly=(st in ("analyze", "review", "draft_mr"))) for st in ("analyze", "implement", "selftest", "review", "draft_mr")},
+    )
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    t = ctx.db.create_task(
+        zentao_id="9901", item_type="task", zentao_url="https://z/1", title="防覆盖测试", project="p1",
+        extra_context={"skip_zentao_fetch": True, "manual_title": "防覆盖测试", "manual_desc": "desc"},
+    )
+    tid = t["id"]
+    ctx.runner.start_to_plan_gate(tid, sync=True)
+    ws = ctx.runner._load_workspace(ctx.db.get_task(tid))
+    orig_plan = ws.read_text(ws.plan_path)
+    assert "实施方案" in orig_plan
+
+    def fake_exec_quota(*args, **kwargs):
+        rid = ctx.db.create_step_run(task_id=tid, stage="analyze", engine="claude", model="")
+        return rid, EngineResult(
+            exit_code=0,
+            output_text="You've hit your 5-hour limit · resets 4pm (Asia/Shanghai)",
+            command_display="claude",
+            log_path="",
+        )
+
+    monkeypatch.setattr(ctx.runner, "_execute_ai_step", fake_exec_quota)
+    ctx.runner.chat_plan(tid, message="继续补充", fresh_session=False, sync=True)
+    assert ctx.db.get_task(tid)["status"] == "FAILED"
+    assert "额度/限流" in ctx.db.get_task(tid)["error_message"]
+    assert ws.read_text(ws.plan_path) == orig_plan  # 原方案丝毫未损！
 
 
 def test_extract_engine_text() -> None:

@@ -56,6 +56,21 @@ class NotificationsConfig(BaseModel):
     enabled: bool = True
 
 
+class DingTalkControlConfig(BaseModel):
+    """钉钉专属控制群 0 AI 额度轮询与全流程交互配置。"""
+
+    enabled: bool = False
+    group_id: str = ""
+    group_name: str = "mt-pipeline 研发控制台"
+    webhook_url: str = ""  # 可选：群自定义机器人 Webhook URL 或 token（配置后由左侧机器人回复，视觉与你彻底分离）
+    webhook_secret: str = ""  # 可选：自定义机器人「加签」密钥 SEC...（如使用关键词「mt」可留空）
+    send_md_files: bool = False  # 默认 false：由左侧机器人按章节分段发全文 + 附极简阅读页链接（绝不用本人账号发文件）；设为 true 才由本人 OAuth 上传 .md 文件
+    poll_interval_sec: int = 15  # 轮询间隔（秒，可按需调整，0 AI 额度）
+    allow_group_deliver: bool = True  # 允许在群里回复「确认交付」直接执行 mr-create.sh
+    mirror_notifications: bool = True  # 自动把流水线状态与决策摘要卡同步推到此控制群
+    state_file: str = "data/dingtalk_control_state.json"
+
+
 class MrWatchConfig(BaseModel):
     """GitLab MR 评审意见（changes-requested）0 额度轮询与熔断升级配置。"""
 
@@ -89,6 +104,7 @@ class ProjectHarnessConfig(BaseModel):
     build_mode: str = "custom"  # maven_auto | gradle | custom | none
     use_build_queue: bool = False
     default_test_cmd: str = ""
+    build_env: Dict[str, str] = Field(default_factory=dict)  # 项目级构建环境变量（如老 Gradle 需独立 JAVA_HOME / ANDROID_HOME）
     local_start_script: str = ""
     health_url: str = ""
     rules: List[str] = Field(default_factory=list)
@@ -148,6 +164,9 @@ class AppConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    dingtalk_control: DingTalkControlConfig = Field(
+        default_factory=DingTalkControlConfig
+    )
     product_qa: ProductQAConfig = Field(default_factory=ProductQAConfig)
     mr_watch: MrWatchConfig = Field(default_factory=MrWatchConfig)
     quotas: QuotaConfig = Field(default_factory=QuotaConfig)

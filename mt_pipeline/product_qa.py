@@ -838,8 +838,9 @@ class ProductReplyPoller:
             url = f"{self.config.server.base_url.rstrip('/')}/#task-{task_id}"
             self.notifier.send(
                 f"【收到产品私聊·请确认是否本单】#{task['zentao_id']} {task['title']}\n"
-                f"{preview}\n"
-                f"若属于本任务请点「吸收到方案」：{url}"
+                f"{preview}\n\n"
+                f"👉 引用本条回复「吸收产品回复」即可直接吸收并续聊更新方案\n"
+                f"控制台：{url}"
             )
 
         return {

@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+from mt_pipeline.config import ProjectHarnessConfig
 from mt_pipeline.gates import (
+    _build_gate_env,
+    _normalize_gradle_tokens,
+    _prepare_gradle_linux_compat,
     infer_trade_cloud_mvn_plan,
+    parse_gradle_junit_counts,
     parse_review_verdict,
     parse_surefire_counts,
 )
@@ -57,3 +63,103 @@ def test_parse_review_verdict() -> None:
     v2 = parse_review_verdict("NEEDS_FIX\n\n- [P0 阻断] 空指针风险\n- [P1 高风险] 缺少事务")
     assert v2.verdict == "NEEDS_FIX" and v2.needs_decision
     assert v2.p0_count == 1 and v2.p1_count == 1
+    assert any("空指针风险" in x for x in v2.issues)
+
+    # 真实分组式报告：**[P0 阻断]** 无。不应被误计为 P0=1，且需精确提取越界阻断与 P1/P2 清单
+    grouped_md = """PASS_WITH_NOTES
+
+## 改动范围核对
+| `TestActivity.java` | **[越界-阻断]** | 历史实验代码 |
+| 未跟踪 `.gradle/` | **[越界-阻断]** | 构建产物 |
+
+## 代码审查问题清单
+
+**[P0 阻断]** 无。
+
+**[P1 高风险]**
+1. **提交范围必须收窄**：只能逐个暂存。
+
+**[P2 建议]**
+1. 删除未用常量。
+2. 缓存文件清单。
+3. 标记引擎不可用。
+4. 补文件大小校验。
+"""
+    v3 = parse_review_verdict(grouped_md)
+    assert v3.p0_count == 0
+    assert v3.p1_count == 1
+    assert v3.p2_count == 4
+    assert v3.scope_drift_count == 2
+    assert v3.needs_decision is True
+    assert any("[越界-阻断]" in x and "TestActivity.java" in x for x in v3.issues)
+    assert any("[P1]" in x and "提交范围必须收窄" in x for x in v3.issues)
+
+
+def test_normalize_gradle_tokens_without_exec_bit(tmp_path: Path) -> None:
+    gradlew = tmp_path / "gradlew"
+    gradlew.write_text("#!/usr/bin/env sh\necho ok\n", encoding="utf-8")
+    gradlew.chmod(0o600)
+    assert _normalize_gradle_tokens(["./gradlew", "testDebugUnitTest"], tmp_path) == [
+        "sh",
+        "./gradlew",
+        "testDebugUnitTest",
+    ]
+    gradlew.chmod(0o755)
+    assert _normalize_gradle_tokens(["./gradlew", "testDebugUnitTest"], tmp_path) == [
+        "./gradlew",
+        "testDebugUnitTest",
+    ]
+
+
+def test_prepare_gradle_linux_compat_zero_repo_pollution(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    orig = (
+        "android {\n"
+        "  signingConfigs {\n"
+        "    release {\n"
+        "      storeFile file('C:\\\\Users\\\\user\\\\Desktop\\\\demo.jks')\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    bg = app_dir / "build.gradle"
+    bg.write_text(orig, encoding="utf-8")
+
+    with _prepare_gradle_linux_compat(tmp_path, ["sh", "./gradlew", "testDebugUnitTest"]) as cmds:
+        assert "-I" in cmds
+        init_path = Path(cmds[cmds.index("-I") + 1])
+        assert init_path.is_file()
+        assert ":app" in init_path.read_text(encoding="utf-8")
+        # 原仓库文件纹丝不动
+        assert bg.read_text(encoding="utf-8") == orig
+
+    # 退出后临时目录自动清理
+    assert not init_path.exists()
+
+
+def test_parse_gradle_junit_counts(tmp_path: Path) -> None:
+    res_dir = tmp_path / "app" / "build" / "test-results" / "testDebugUnitTest"
+    res_dir.mkdir(parents=True)
+    (res_dir / "TEST-a.xml").write_text(
+        '<testsuite name="A" tests="4" failures="0" errors="0"/>', encoding="utf-8"
+    )
+    (res_dir / "TEST-b.xml").write_text(
+        '<testsuite name="B" tests="3" failures="1" errors="0"/>', encoding="utf-8"
+    )
+    assert parse_gradle_junit_counts(tmp_path) == (7, 1, 0)
+
+
+def test_build_gate_env_expands_tilde_and_prepends_path(tmp_path: Path) -> None:
+    cfg = ProjectHarnessConfig(
+        build_mode="gradle",
+        build_env={
+            "JAVA_HOME": "~/fake-jdk8",
+            "ANDROID_HOME": "~/fake-sdk",
+        },
+    )
+    env = _build_gate_env(cfg, tmp_path, is_gradle=True)
+    expected_java = os.path.expanduser("~/fake-jdk8")
+    assert env["JAVA_HOME"] == expected_java
+    assert env["ANDROID_HOME"] == os.path.expanduser("~/fake-sdk")
+    assert env["PATH"].startswith(str(Path(expected_java) / "bin") + os.pathsep)

@@ -26,6 +26,20 @@ paths:
 notifications:
   enabled: false
 
+dingtalk_control:
+  enabled: false
+  group_id: ""
+  group_name: "mt-pipeline 研发控制台"
+  # 可选：在钉钉群里添加「自定义机器人」（安全设置选关键词 `mt` 或加签），填入 Webhook URL 后由左侧机器人回复，与你本人消息彻底区分
+  webhook_url: ""
+  webhook_secret: ""
+  # 默认 false：看方案/审查时由左侧机器人按章节分段发 Markdown 全文 + 附极简阅读页链接（不再用本人账号上传文件）
+  send_md_files: false
+  poll_interval_sec: 15
+  allow_group_deliver: true
+  mirror_notifications: true
+  state_file: "data/dingtalk_control_state.json"
+
 product_qa:
   enabled: false
   poll_interval_sec: 300
@@ -100,6 +114,10 @@ projects:
     build_mode: "gradle"
     use_build_queue: false
     default_test_cmd: "./gradlew testDebugUnitTest"
+    build_env:
+      # 如需与全局默认 JDK 隔离（例如旧版 Gradle 5.x 需 JDK 8），可按项目注入：
+      # JAVA_HOME: "~/.local/share/java/jdk8"
+      # ANDROID_HOME: "~/.local/share/android-sdk"
     local_start_script: ""
     health_url: ""
     rules:

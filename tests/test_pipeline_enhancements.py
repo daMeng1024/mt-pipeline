@@ -407,3 +407,454 @@ def test_e2e_fresh_context_budget_fuse_and_mr_watch_batch_fix(
     assert override_r.status_code == 200
     ctx.runner.wait_for_idle(tid, timeout=15)
     assert ctx.db.get_task(tid)["status"] == "WAIT_MR_APPROVAL"
+
+
+def test_chat_plan_image_attachment_upload_preview_and_prompt(tmp_path: Path) -> None:
+    import base64
+
+    repo_dir = tmp_path / "repo_img"
+    _init_git_repo(repo_dir)
+    cfg = _make_test_config(tmp_path, repo_dir)
+    app = create_app(cfg)
+    client = TestClient(app)
+    ctx = app.state.ctx
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-8899",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "图片贴图测试",
+            "manual_desc": "验证聊天框图片上传",
+            "auto_start": False,
+        },
+    )
+    tid = resp.json()["task"]["id"]
+    ctx.runner.start_to_plan_gate(tid, sync=True)
+
+    # 1. 非图片 MIME 拦截
+    bad = client.post(
+        f"/api/tasks/{tid}/attachments",
+        json={"filename": "a.txt", "data_url": "data:text/plain;base64,aGVsbG8="},
+    )
+    assert bad.status_code == 400
+
+    # 2. 上传最小合法 PNG，验证读取与路径穿越防护
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    up = client.post(
+        f"/api/tasks/{tid}/attachments",
+        json={"filename": "demo.png", "data_url": data_url},
+    )
+    assert up.status_code == 200
+    info = up.json()
+    assert info["filename"].endswith(".png")
+    assert Path(info["path"]).is_file()
+
+    got = client.get(info["url"])
+    assert got.status_code == 200
+    assert got.content == png_bytes
+
+    trav = client.get(f"/api/tasks/{tid}/attachments/..secret.png")
+    assert trav.status_code == 400
+
+    # 3. 仅发图片（不打字）也能触发 chat-plan，且消息包含预览链接与本地路径
+    chat_r = client.post(
+        f"/api/tasks/{tid}/chat-plan",
+        json={"message": "", "images": [info["filename"]], "fresh_session": False},
+    )
+    assert chat_r.status_code == 200
+    assert chat_r.json()["images"] == [info["filename"]]
+    ctx.runner.wait_for_idle(tid, timeout=10)
+
+    msgs = ctx.db.list_messages(tid, stage="analyze")
+    user_msgs = [m for m in msgs if m["role"] == "user"]
+    assert user_msgs
+    last_u = user_msgs[-1]["content"]
+    assert info["url"] in last_u
+    assert info["path"] in last_u
+    assert "Read 工具" in last_u
+
+
+def test_all_reply_endpoints_support_image_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证除方案续聊外，审查决策、人工自测、批准方案、重跑、MR批量修复与产品回复吸收接口均支持附带图片。"""
+    import base64
+
+    repo_dir = tmp_path / "repo_all_img"
+    _init_git_repo(repo_dir)
+    cfg = _make_test_config(tmp_path, repo_dir)
+    app = create_app(cfg)
+    client = TestClient(app)
+    ctx = app.state.ctx
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-9001",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "全回复框图片透传测试",
+            "manual_desc": "验证各阶段回复接口都能合并图片与本地路径",
+            "auto_start": False,
+        },
+    )
+    tid = resp.json()["task"]["id"]
+    ctx.runner.start_to_plan_gate(tid, sync=True)
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    up = client.post(
+        f"/api/tasks/{tid}/attachments",
+        json={"filename": "shot.png", "data_url": data_url},
+    )
+    assert up.status_code == 200
+    img = up.json()
+    fname, fpath, furl = img["filename"], img["path"], img["url"]
+
+    captured: Dict[str, Any] = {}
+
+    # 1. /review-decision
+    ctx.db.update_task(tid, status="WAIT_REVIEW_DECISION")
+    monkeypatch.setattr(
+        ctx.runner,
+        "handle_review_decision",
+        lambda task_id, **kw: captured.update({"review_decision": kw}),
+    )
+    r_rev = client.post(
+        f"/api/tasks/{tid}/review-decision",
+        json={"decision": "fix", "note": "请按截图调整 SQL 权限", "images": [fname], "fresh_session": True},
+    )
+    assert r_rev.status_code == 200
+    assert r_rev.json()["images"] == [fname]
+    assert fpath in captured["review_decision"]["note"]
+    assert furl in captured["review_decision"]["note"]
+    assert "Read 工具" in captured["review_decision"]["note"]
+
+    # 2. /confirm-selftest（空文本+空图拦截；仅图放行）
+    ctx.db.update_task(tid, status="WAIT_MANUAL_SELFTEST")
+    r_self_empty = client.post(
+        f"/api/tasks/{tid}/confirm-selftest",
+        json={"evidence_note": "", "images": [], "passed": True},
+    )
+    assert r_self_empty.status_code == 400
+
+    monkeypatch.setattr(
+        ctx.runner,
+        "confirm_manual_selftest",
+        lambda task_id, **kw: captured.update({"confirm_selftest": kw}),
+    )
+    r_self = client.post(
+        f"/api/tasks/{tid}/confirm-selftest",
+        json={"evidence_note": "", "images": [fname], "passed": False, "fresh_session": True},
+    )
+    assert r_self.status_code == 200
+    assert r_self.json()["images"] == [fname]
+    assert fpath in captured["confirm_selftest"]["evidence_note"]
+    assert "Read 工具" in captured["confirm_selftest"]["evidence_note"]
+
+    # 3. /approve-plan
+    ctx.db.update_task(tid, status="WAIT_PLAN_APPROVAL")
+    monkeypatch.setattr(
+        ctx.runner,
+        "approve_plan_and_continue",
+        lambda task_id, **kw: captured.update({"approve_plan": kw}),
+    )
+    r_app = client.post(
+        f"/api/tasks/{tid}/approve-plan",
+        json={"extra_instructions": "按钮样式对齐截图", "images": [fname]},
+    )
+    assert r_app.status_code == 200
+    assert r_app.json()["images"] == [fname]
+    assert fpath in captured["approve_plan"]["extra_instructions"]
+
+    # 4. /retry
+    monkeypatch.setattr(
+        ctx.runner,
+        "retry_from_stage",
+        lambda task_id, **kw: captured.update({"retry": kw}),
+    )
+    r_retry = client.post(
+        f"/api/tasks/{tid}/retry",
+        json={"stage": "implement", "feedback": "", "images": [fname], "resume_session": True},
+    )
+    assert r_retry.status_code == 200
+    assert r_retry.json()["images"] == [fname]
+    assert fpath in captured["retry"]["feedback"]
+
+    # 5. /mr-watch/fix
+    monkeypatch.setattr(
+        ctx.mr_poller,
+        "trigger_batch_fix",
+        lambda task_id, **kw: (captured.update({"mr_watch_fix": kw}) or {"ok": True, "consumed_count": 1, "fix_rounds": 1}),
+    )
+    r_mw = client.post(
+        f"/api/tasks/{tid}/mr-watch/fix",
+        json={"note_ids": [101], "extra_note": "看截图说明", "images": [fname]},
+    )
+    assert r_mw.status_code == 200
+    assert r_mw.json()["images"] == [fname]
+    assert fpath in captured["mr_watch_fix"]["extra_note"]
+
+    # 6. /product-qa/absorb
+    inq = ctx.db.create_inquiry(
+        task_id=tid,
+        channel="dm",
+        product_name="产品A",
+        product_user_id="u1",
+    )
+    ctx.db.update_inquiry(
+        inq["id"],
+        status="SENT_WAITING",
+        pending_replies=[{"id": "m1", "sender": "产品A", "time": "2026-12-14 11:00", "content": "确认第1条"}],
+    )
+    monkeypatch.setattr(
+        ctx.runner,
+        "chat_plan",
+        lambda task_id, **kw: captured.update({"pqa_absorb": kw}),
+    )
+    r_pqa = client.post(
+        f"/api/tasks/{tid}/product-qa/absorb",
+        json={"extra_note": "结合原型图", "images": [fname]},
+    )
+    assert r_pqa.status_code == 200
+    assert r_pqa.json()["images"] == [fname]
+    assert fpath in captured["pqa_absorb"]["message"]
+
+
+def test_plan_chat_session_round_resets_on_fresh_session(tmp_path: Path) -> None:
+    """验证方案续聊按真实 session_id 统计「第几次会话 · 第几轮」，新开会话后立刻清零腐化提示。"""
+    repo_dir = tmp_path / "repo_sess"
+    _init_git_repo(repo_dir)
+    cfg = _make_test_config(
+        tmp_path,
+        repo_dir,
+        pipeline=PipelineBehaviorConfig(plan_chat_fresh_hint_rounds=2),
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    ctx = app.state.ctx
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-9002",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "会话轮次计数测试",
+            "manual_desc": "验证新开会话重置腐化提示",
+            "auto_start": False,
+        },
+    )
+    tid = resp.json()["task"]["id"]
+
+    # 第 1 次会话 · 第 1 轮（初始分析）
+    ctx.runner.start_to_plan_gate(tid, sync=True)
+    d1 = client.get(f"/api/tasks/{tid}").json()
+    s1 = d1["plan_chat_session"]
+    assert s1["session_index"] == 1
+    assert s1["session_round"] == 1
+    assert s1["session_resume_rounds"] == 0
+    assert d1["plan_chat_fresh_hint"] is False
+
+    # 第 1 次会话续聊 2 次（达到阈值 2 → 触发腐化提示）
+    ctx.runner.chat_plan(tid, message="第1次补充", fresh_session=False, sync=True)
+    ctx.runner.chat_plan(tid, message="第2次补充", fresh_session=False, sync=True)
+    d2 = client.get(f"/api/tasks/{tid}").json()
+    s2 = d2["plan_chat_session"]
+    assert s2["session_index"] == 1
+    assert s2["session_round"] == 3
+    assert s2["session_resume_rounds"] == 2
+    assert d2["plan_chat_fresh_hint"] is True
+
+    # 点「新会话重分析」→ 第 2 次会话 · 第 1 轮（腐化提示立刻清除！）
+    ctx.runner.chat_plan(tid, message="新会话重算", fresh_session=True, sync=True)
+    d3 = client.get(f"/api/tasks/{tid}").json()
+    s3 = d3["plan_chat_session"]
+    assert s3["session_index"] == 2
+    assert s3["session_round"] == 1
+    assert s3["session_resume_rounds"] == 0
+    assert s3["total_rounds"] == 4
+    assert d3["plan_chat_fresh_hint"] is False
+
+    # 第 2 次会话再续聊 1 次 → 第 2 次会话 · 第 2 轮（仍低于阈值 2）
+    ctx.runner.chat_plan(tid, message="新会话第1次续聊", fresh_session=False, sync=True)
+    d4 = client.get(f"/api/tasks/{tid}").json()
+    s4 = d4["plan_chat_session"]
+    assert s4["session_index"] == 2
+    assert s4["session_round"] == 2
+    assert s4["session_resume_rounds"] == 1
+    assert s4["total_rounds"] == 5
+    assert d4["plan_chat_fresh_hint"] is False
+
+
+def test_evidence_gallery_and_adb_live_screen_guards(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_ev"
+    _init_git_repo(repo)
+    cfg = _make_test_config(tmp_path, repo)
+    app = create_app(cfg)
+    client = TestClient(app)
+    ctx = app.state.ctx
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-99102",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "PDA 实景监控测试",
+            "manual_desc": "验证子目录证据图与 ADB 看屏参数校验",
+            "auto_start": False,
+        },
+    )
+    assert resp.status_code == 200
+    tid = resp.json()["task"]["id"]
+    ws_dir = Path(ctx.config.paths.agent_workspace_root) / "tasks" / "99102-pda-visual"
+    ctx.db.update_task(tid, workspace_dir=str(ws_dir))
+    ev_dir = ws_dir / "evidence"
+    (ev_dir / "dt50").mkdir(parents=True, exist_ok=True)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+    (ev_dir / "dt50" / "order_en.png").write_bytes(png_bytes)
+    (ev_dir / "pc_page.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 16)
+
+    # 1. 列出子目录与根目录证据图
+    r_list = client.get(f"/api/tasks/{tid}/evidence")
+    assert r_list.status_code == 200
+    items = r_list.json()["items"]
+    rel_paths = [x["rel_path"] for x in items]
+    assert "dt50/order_en.png" in rel_paths
+    assert "pc_page.jpg" in rel_paths
+
+    # 2. 按相对路径读取子目录截图 + 路径穿越拦截
+    r_ok = client.get(f"/api/tasks/{tid}/evidence/file", params={"path": "dt50/order_en.png"})
+    assert r_ok.status_code == 200 and r_ok.content.startswith(b"\x89PNG")
+    r_bad = client.get(f"/api/tasks/{tid}/evidence/file", params={"path": "../../etc/passwd"})
+    assert r_bad.status_code == 400
+
+    # 3. ADB 截屏非法 serial 拦截
+    r_bad_serial = client.get("/api/live/adb/screen", params={"serial": "abc;rm -rf /"})
+    assert r_bad_serial.status_code == 400
+
+
+def test_build_test_exception_and_fail_task_close_running_step_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo_zombie"
+    _init_git_repo(repo)
+    cfg = _make_test_config(tmp_path, repo)
+    app = create_app(cfg)
+    client = TestClient(app)
+    ctx = app.state.ctx
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-99103",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "异常收口回归测试",
+            "manual_desc": "验证 build_test 抛异常与 _fail_task 自动关闭 RUNNING 记录",
+            "auto_start": False,
+        },
+    )
+    assert resp.status_code == 200
+    tid = resp.json()["task"]["id"]
+    ws_dir = Path(ctx.config.paths.agent_workspace_root) / "tasks" / "99103-zombie"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ctx.db.update_task(tid, repo_path=str(repo), workspace_dir=str(ws_dir))
+
+    # 1. build_test 内部直接抛出 PermissionError 时，step_run 必须被收口为 FAILED
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError("[Errno 13] Permission denied: './gradlew'")
+
+    monkeypatch.setattr("mt_pipeline.runner.run_build_and_test_gate", _boom)
+    with pytest.raises(PermissionError):
+        ctx.runner._stage_build_test_with_autofix(tid)
+
+    runs_after_boom = ctx.db.list_step_runs(tid)
+    assert len(runs_after_boom) == 1
+    assert runs_after_boom[0]["status"] == "FAILED"
+    assert "Permission denied" in (runs_after_boom[0]["summary"] or "")
+
+    # 2. _fail_task 兜底关闭任意阶段残留的 RUNNING step_run
+    orphan_run_id = ctx.db.create_step_run(
+        task_id=tid, stage="deliver", engine="mr-create.sh"
+    )
+    ctx.runner._fail_task(tid, "deliver", "MR 标题为空，请先补全 MR 草稿")
+    runs_after_fail = {r["id"]: r for r in ctx.db.list_step_runs(tid)}
+    assert runs_after_fail[orphan_run_id]["status"] == "FAILED"
+    assert "MR 标题为空" in (runs_after_fail[orphan_run_id]["summary"] or "")
+    assert ctx.db.get_task(tid)["status"] == "FAILED"
+
+
+def test_stale_running_step_run_does_not_pollute_or_overwrite_waiting_task(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo_reset"
+    _init_git_repo(repo)
+    cfg = _make_test_config(tmp_path, repo)
+    app = create_app(cfg)
+    client = TestClient(app)
+    ctx = app.state.ctx
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-99104",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "失联横幅与复位保护测试",
+            "manual_desc": "验证等待态不被历史 RUNNING 污染且 /stop 不覆盖等待态",
+            "auto_start": False,
+        },
+    )
+    assert resp.status_code == 200
+    tid = resp.json()["task"]["id"]
+    ws_dir = Path(ctx.config.paths.agent_workspace_root) / "tasks" / "99104-reset"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ctx.db.update_task(
+        tid,
+        repo_path=str(repo),
+        workspace_dir=str(ws_dir),
+        status="WAIT_REVIEW_DECISION",
+        current_stage="review",
+    )
+
+    # 模拟更早阶段遗留了一条 RUNNING step_run
+    stale_id = ctx.db.create_step_run(
+        task_id=tid, stage="build_test", engine="build-queue.sh"
+    )
+
+    # 等待态下详情接口不应再渲染失联 live_progress
+    detail = client.get(f"/api/tasks/{tid}").json()
+    assert detail["live_progress"] is None
+
+    # 即使显式调用 /stop，也只清理残留 step_run，不把 WAIT_REVIEW_DECISION 覆盖成 FAILED
+    r_stop = client.post(f"/api/tasks/{tid}/stop")
+    assert r_stop.status_code == 200
+    assert r_stop.json()["mode"] == "reset"
+    assert ctx.db.get_task(tid)["status"] == "WAIT_REVIEW_DECISION"
+    runs = {r["id"]: r for r in ctx.db.list_step_runs(tid)}
+    assert runs[stale_id]["status"] == "FAILED"
+
+    # 若任务本身处于运行中状态且失联，则详情仍应暴露 live_progress(is_alive=False)，且 /stop 正常复位为 FAILED
+    ctx.db.update_task(tid, status="BUILDING_TESTING", current_stage="build_test")
+    stuck_id = ctx.db.create_step_run(
+        task_id=tid, stage="build_test", engine="build-queue.sh"
+    )
+    detail_stuck = client.get(f"/api/tasks/{tid}").json()
+    assert detail_stuck["live_progress"] is not None
+    assert detail_stuck["live_progress"]["run_id"] == stuck_id
+    assert detail_stuck["live_progress"]["is_alive"] is False
+
+    r_stop2 = client.post(f"/api/tasks/{tid}/stop")
+    assert r_stop2.status_code == 200
+    assert ctx.db.get_task(tid)["status"] == "FAILED"
+    runs2 = {r["id"]: r for r in ctx.db.list_step_runs(tid)}
+    assert runs2[stuck_id]["status"] == "FAILED"

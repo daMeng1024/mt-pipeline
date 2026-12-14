@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import html as html_lib
 import json
+import os
 import queue
+import re
+import shutil
+import subprocess
+import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 from mt_pipeline.config import AppConfig, load_config
@@ -37,7 +52,9 @@ from mt_pipeline.models import (
     UpdateDraftRequest,
     UpdateProductInquiryRequest,
     UpdateQuotaConfigRequest,
+    UploadAttachmentRequest,
 )
+from mt_pipeline.dingtalk_bot import DingTalkControlPoller
 from mt_pipeline.mr_watch import MrReviewPoller, MrWatchError
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.quotas import QuotaService
@@ -79,8 +96,80 @@ class PipelineContext:
         )
         self.mr_poller.start()
         self.quota_service = QuotaService(config)
+        self.dingtalk_poller = DingTalkControlPoller(
+            config,
+            self.db,
+            self.runner,
+            self.notifier,
+            self.repo_pool,
+            self.mr_poller,
+            quota_service=self.quota_service,
+        )
+        self.dingtalk_poller.start()
         self._inbox_cache: Optional[Dict[str, Any]] = None
         self._inbox_cache_ts: float = 0.0
+
+
+def compute_plan_chat_session_stats(
+    step_runs: List[Dict[str, Any]],
+    messages: List[Dict[str, Any]],
+    active_session_id: str,
+    fresh_hint_rounds: int,
+) -> Dict[str, Any]:
+    """按 analyze 阶段的真实 session_id 精确计算「第几次会话 · 第几轮」，仅对当前会话判断上下文腐化。"""
+    analyze_runs = [
+        r
+        for r in reversed(step_runs)
+        if r.get("stage") == "analyze"
+        and r.get("status") in ("SUCCESS", "RUNNING")
+    ]
+    total_user_rounds = sum(
+        1 for m in messages if m.get("stage") == "analyze" and m.get("role") == "user"
+    )
+
+    ordered_sids: List[str] = []
+    counts_by_sid: Dict[str, int] = {}
+    for r in analyze_runs:
+        sid = str(r.get("session_id") or "").strip()
+        if not sid:
+            continue
+        if sid not in counts_by_sid:
+            ordered_sids.append(sid)
+            counts_by_sid[sid] = 0
+        counts_by_sid[sid] += 1
+
+    active_sid = str(active_session_id or "").strip()
+    if active_sid and active_sid not in counts_by_sid:
+        ordered_sids.append(active_sid)
+        counts_by_sid[active_sid] = 0
+
+    if ordered_sids:
+        current_sid = active_sid if active_sid in counts_by_sid else ordered_sids[-1]
+        session_index = ordered_sids.index(current_sid) + 1
+        session_round = counts_by_sid[current_sid]
+        session_resume_rounds = max(0, session_round - 1)
+        total_rounds = sum(counts_by_sid.values())
+    else:
+        session_index = 1 if (analyze_runs or total_user_rounds) else 0
+        session_round = len(analyze_runs) or total_user_rounds
+        session_resume_rounds = total_user_rounds
+        total_rounds = session_round
+        current_sid = ""
+
+    session_order_map = {sid: idx + 1 for idx, sid in enumerate(ordered_sids)}
+    fresh_hint = fresh_hint_rounds > 0 and session_resume_rounds >= fresh_hint_rounds
+    return {
+        "session_index": session_index,
+        "session_count": len(ordered_sids) or session_index,
+        "session_round": session_round,
+        "session_resume_rounds": session_resume_rounds,
+        "total_rounds": total_rounds,
+        "total_user_rounds": total_user_rounds,
+        "current_session_id": current_sid,
+        "session_order": session_order_map,
+        "fresh_hint": fresh_hint,
+        "fresh_hint_threshold": fresh_hint_rounds,
+    }
 
 
 def create_app(config: Optional[AppConfig] = None) -> FastAPI:
@@ -121,6 +210,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "notifications_enabled": ctx.config.notifications.enabled,
             "pipeline": ctx.config.pipeline.model_dump(),
             "mr_watch": ctx.config.mr_watch.model_dump(),
+            "dingtalk_control": ctx.dingtalk_poller.get_status(),
             "quotas": {
                 **ctx.config.quotas.model_dump(),
                 "cache_ttl_sec": ctx.quota_service.cache_ttl_sec,
@@ -133,6 +223,18 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             },
             "projects": sorted({r.project for r in ctx.config.repo_pool}),
         }
+
+    # ---------- 钉钉专属控制群状态与手动触发轮询 ----------
+    @app.get("/api/dingtalk-control/status")
+    def get_dingtalk_control_status() -> Dict[str, Any]:
+        return ctx.dingtalk_poller.get_status()
+
+    @app.post("/api/dingtalk-control/poll")
+    def poll_dingtalk_control_now() -> Dict[str, Any]:
+        try:
+            return ctx.dingtalk_poller.poll_once()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # ---------- AI 套餐额度只读总览（Claude / AGY，0 AI 额度） ----------
     @app.get("/api/quotas")
@@ -351,10 +453,22 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 task["repo_path"], ctx.config.git.ignored_untracked
             )
 
+        running_task_statuses = {
+            TaskStatus.INTAKE.value,
+            TaskStatus.ANALYZING.value,
+            TaskStatus.IMPLEMENTING.value,
+            TaskStatus.BUILDING_TESTING.value,
+            TaskStatus.SELFTESTING.value,
+            TaskStatus.REVIEWING.value,
+            TaskStatus.DRAFTING_MR.value,
+            TaskStatus.DELIVERING.value,
+        }
         step_runs = ctx.db.list_step_runs(task_id)
         live_progress: Optional[Dict[str, Any]] = None
         active_run = next((r for r in step_runs if r.get("status") == "RUNNING"), None)
-        if active_run:
+        if active_run and (
+            task["is_running"] or task.get("status") in running_task_statuses
+        ):
             elapsed_sec = 0
             try:
                 started = datetime.strptime(
@@ -398,8 +512,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     takeover_commands[stage_key] = cmd_str
 
         messages = ctx.db.list_messages(task_id)
-        plan_chat_user_rounds = sum(
-            1 for m in messages if m.get("stage") == "analyze" and m.get("role") == "user"
+        plan_chat_session = compute_plan_chat_session_stats(
+            step_runs=step_runs,
+            messages=messages,
+            active_session_id=str(smap.get("analyze") or ""),
+            fresh_hint_rounds=ctx.config.pipeline.plan_chat_fresh_hint_rounds,
         )
         extra_ctx = task.get("extra_context") or {}
         override_total = extra_ctx.get("max_task_cost_usd_override")
@@ -416,11 +533,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             eff_cfg = ctx.runner.resolve_stage_engine(task, st)
             st_ov = overrides_map.get(st) if isinstance(overrides_map.get(st), dict) else {}
             stage_budgets[st] = {
+                "engine": eff_cfg.engine,
+                "model": eff_cfg.model or "",
+                "default_engine": base_cfg.engine if base_cfg else "claude",
+                "default_model": (base_cfg.model or "") if base_cfg else "",
                 "limit_usd": float(eff_cfg.max_budget_usd or 0.0),
                 "default_usd": float(base_cfg.max_budget_usd if base_cfg else 0.0),
                 "max_tool_calls": int(eff_cfg.max_tool_calls or 0),
                 "default_tool_calls": int(base_cfg.max_tool_calls if base_cfg else 0),
-                "overridden": ("max_budget_usd" in st_ov) or ("max_tool_calls" in st_ov),
+                "overridden": any(
+                    k in st_ov for k in ("engine", "model", "max_budget_usd", "max_tool_calls")
+                ),
             }
 
         return {
@@ -435,9 +558,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 "default_limit_usd": float(ctx.config.pipeline.max_task_cost_usd or 0.0),
                 "stage_budgets": stage_budgets,
             },
-            "plan_chat_rounds": plan_chat_user_rounds,
-            "plan_chat_fresh_hint": plan_chat_user_rounds
-            >= ctx.config.pipeline.plan_chat_fresh_hint_rounds,
+            "plan_chat_session": plan_chat_session,
+            "plan_chat_rounds": plan_chat_session["session_resume_rounds"],
+            "plan_chat_fresh_hint": plan_chat_session["fresh_hint"],
             "changed_files": changed_files,
             "step_runs": step_runs,
             "events": ctx.db.list_events(task_id, limit=80),
@@ -695,8 +818,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if not chosen:
             raise HTTPException(status_code=400, detail="暂无可吸收的产品回复")
 
+        merged_extra, valid_imgs = _merge_text_and_images(
+            task,
+            req.extra_note,
+            req.images,
+            default_text="请同时结合下方附带截图更新方案：",
+        )
         resume_msg = format_replies_for_plan_resume(
-            inquiry=inq, replies=chosen, extra_note=req.extra_note
+            inquiry=inq, replies=chosen, extra_note=merged_extra
         )
         ctx.db.update_inquiry(
             inq["id"],
@@ -704,13 +833,405 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             replies=confirmed_all,
             pending_replies=remaining_pending,
         )
+        ev_img_tag = f"（附 {len(valid_imgs)} 张图）" if valid_imgs else ""
         ctx.db.add_event(
             task_id,
             "PRODUCT_REPLY_ABSORBED",
-            f"人工确认吸收 {len(chosen)} 条产品回复并触发原会话续聊更新方案",
+            f"人工确认吸收 {len(chosen)} 条产品回复并触发原会话续聊更新方案{ev_img_tag}",
         )
         ctx.runner.chat_plan(task_id, message=resume_msg, fresh_session=False)
-        return {"ok": True, "absorbed_count": len(chosen)}
+        return {"ok": True, "absorbed_count": len(chosen), "images": valid_imgs}
+
+    # ---------- 任务图片附件（聊天截图上传与预览，复用 workspace/evidence） ----------
+    _ALLOWED_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+    _MIME_TO_EXT = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }
+
+    def _ensure_task_ws(task: Dict[str, Any]) -> TaskWorkspace:
+        if task.get("workspace_dir"):
+            return TaskWorkspace(
+                ctx.config.paths.agent_workspace_root, task["workspace_dir"]
+            )
+        ws = TaskWorkspace.ensure(
+            ctx.config.paths.agent_workspace_root,
+            zentao_id=task["zentao_id"],
+            title=task.get("title") or f"禅道 {task['zentao_id']}",
+            project=task["project"],
+            branch=task.get("branch_name") or "",
+        )
+        ctx.db.update_task(task["id"], workspace_dir=str(ws.dir))
+        return ws
+
+    def _merge_text_and_images(
+        task: Dict[str, Any],
+        base_text: str,
+        image_names: Optional[List[str]],
+        *,
+        default_text: str = "",
+    ) -> Tuple[str, List[str]]:
+        """校验任务 evidence 目录中的图片文件名，并拼装 Markdown 缩略图 + 本地路径提示供 AI Read 查看。"""
+        text = (base_text or "").strip()
+        image_blocks: List[str] = []
+        valid_img_names: List[str] = []
+        if image_names:
+            ws = _ensure_task_ws(task)
+            tid = int(task["id"])
+            for raw_name in image_names:
+                safe_name = Path(str(raw_name)).name
+                if (
+                    safe_name == raw_name
+                    and Path(safe_name).suffix.lower() in _ALLOWED_IMG_EXTS
+                ):
+                    fp = ws.evidence_dir / safe_name
+                    if fp.is_file():
+                        valid_img_names.append(safe_name)
+                        image_blocks.append(
+                            f"![{safe_name}](/api/tasks/{tid}/attachments/{safe_name})\n"
+                            f"- 本地图片路径：`{fp}`"
+                        )
+        if not image_blocks:
+            return text, valid_img_names
+        merged = text or default_text
+        block = (
+            f"### 附带图片（共 {len(image_blocks)} 张，请使用 Read 工具查看本地图片路径中的截图内容）\n\n"
+            + "\n\n".join(image_blocks)
+        )
+        merged = f"{merged}\n\n{block}" if merged else block
+        return merged, valid_img_names
+
+    @app.post("/api/tasks/{task_id}/attachments")
+    def upload_task_attachment(
+        task_id: int, req: UploadAttachmentRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+
+        raw_str = (req.data_url or "").strip()
+        ext = Path(req.filename or "screenshot.png").suffix.lower()
+        b64_payload = raw_str
+        m = re.match(r"^data:([^;]+);base64,(.*)$", raw_str, re.DOTALL | re.IGNORECASE)
+        if m:
+            mime = m.group(1).strip().lower()
+            b64_payload = m.group(2).strip()
+            if mime in _MIME_TO_EXT:
+                ext = _MIME_TO_EXT[mime]
+            elif not mime.startswith("image/"):
+                raise HTTPException(status_code=400, detail=f"仅支持图片上传，当前类型: {mime}")
+        if ext not in _ALLOWED_IMG_EXTS:
+            ext = ".png"
+
+        try:
+            data = base64.b64decode(b64_payload, validate=False)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"图片 Base64 解码失败: {exc}") from exc
+        if not data:
+            raise HTTPException(status_code=400, detail="上传的图片内容为空")
+        if len(data) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="单张图片不能超过 10MB")
+
+        ws = _ensure_task_ws(task)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        fname = f"chat-{ts}-{uuid.uuid4().hex[:6]}{ext}"
+        dest = ws.evidence_dir / fname
+        dest.write_bytes(data)
+        return {
+            "filename": fname,
+            "path": str(dest),
+            "url": f"/api/tasks/{task_id}/attachments/{fname}",
+            "size": len(data),
+        }
+
+    @app.get("/api/tasks/{task_id}/attachments/{filename}")
+    def get_task_attachment(task_id: int, filename: str) -> FileResponse:
+        task = ctx.db.get_task(task_id)
+        if not task or not task.get("workspace_dir"):
+            raise HTTPException(status_code=404, detail="任务或工作区不存在")
+        safe_name = Path(filename).name
+        if (
+            safe_name != filename
+            or ".." in filename
+            or Path(safe_name).suffix.lower() not in _ALLOWED_IMG_EXTS
+        ):
+            raise HTTPException(status_code=400, detail="非法图片文件名")
+        ws = TaskWorkspace(
+            ctx.config.paths.agent_workspace_root, task["workspace_dir"]
+        )
+        target = ws.evidence_dir / safe_name
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="图片不存在")
+        return FileResponse(str(target))
+
+    # ---------- 实景证据图浏览（支持 dt40/dt50 等子目录）与 PDA 按需实时看屏 ----------
+    _ADB_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{2,64}$")
+    _adb_screen_lock = threading.Lock()
+    _adb_screen_cache: Dict[str, Tuple[float, bytes]] = {}
+
+    def _find_adb_bin() -> Optional[str]:
+        candidates = [
+            Path.home() / ".local" / "bin" / "dt50-adb",
+            Path.home() / ".local" / "share" / "android-sdk" / "platform-tools" / "adb",
+        ]
+        for c in candidates:
+            if c.is_file() and os.access(c, os.X_OK):
+                return str(c)
+        return shutil.which("adb")
+
+    @app.get("/api/tasks/{task_id}/evidence")
+    def list_task_evidence_images(task_id: int, limit: int = 30) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task or not task.get("workspace_dir"):
+            return {"items": []}
+        ws = TaskWorkspace(
+            ctx.config.paths.agent_workspace_root, task["workspace_dir"]
+        )
+        root = ws.evidence_dir
+        if not root.is_dir():
+            return {"items": []}
+        found: List[Tuple[float, Dict[str, Any]]] = []
+        root_resolved = root.resolve()
+        for fp in root.rglob("*"):
+            if not fp.is_file():
+                continue
+            if fp.suffix.lower() not in _ALLOWED_IMG_EXTS:
+                continue
+            try:
+                rel = fp.resolve().relative_to(root_resolved)
+            except Exception:
+                continue
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            rel_posix = rel.as_posix()
+            st = fp.stat()
+            group = rel.parts[0] if len(rel.parts) > 1 else "root"
+            found.append(
+                (
+                    st.st_mtime,
+                    {
+                        "rel_path": rel_posix,
+                        "name": fp.name,
+                        "group": group,
+                        "mtime": int(st.st_mtime),
+                        "size": st.st_size,
+                        "url": f"/api/tasks/{task_id}/evidence/file?path={quote(rel_posix)}",
+                    },
+                )
+            )
+        found.sort(key=lambda x: x[0], reverse=True)
+        capped = max(1, min(int(limit or 30), 60))
+        return {"items": [item for _, item in found[:capped]]}
+
+    @app.get("/api/tasks/{task_id}/evidence/file")
+    def get_task_evidence_file(task_id: int, path: str) -> FileResponse:
+        task = ctx.db.get_task(task_id)
+        if not task or not task.get("workspace_dir"):
+            raise HTTPException(status_code=404, detail="任务或工作区不存在")
+        ws = TaskWorkspace(
+            ctx.config.paths.agent_workspace_root, task["workspace_dir"]
+        )
+        root_resolved = ws.evidence_dir.resolve()
+        if not path or ".." in Path(path).parts or path.startswith("/"):
+            raise HTTPException(status_code=400, detail="非法证据路径")
+        target = (root_resolved / path).resolve()
+        try:
+            target.relative_to(root_resolved)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="路径越界")
+        if target.suffix.lower() not in _ALLOWED_IMG_EXTS or not target.is_file():
+            raise HTTPException(status_code=404, detail="证据图片不存在")
+        return FileResponse(str(target), headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/live/adb/devices")
+    def list_live_adb_devices() -> Dict[str, Any]:
+        adb_bin = _find_adb_bin()
+        if not adb_bin:
+            return {"available": False, "adb_bin": "", "devices": [], "error": "本机未找到 adb / dt50-adb"}
+        try:
+            proc = subprocess.run(
+                [adb_bin, "devices", "-l"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception as e:
+            return {"available": True, "adb_bin": adb_bin, "devices": [], "error": str(e)}
+        devices: List[Dict[str, str]] = []
+        for raw in (proc.stdout or "").splitlines():
+            ln = raw.strip()
+            if not ln or ln.startswith("List of devices") or ln.startswith("*"):
+                continue
+            parts = ln.split()
+            if len(parts) < 2:
+                continue
+            serial, st = parts[0], parts[1]
+            meta: Dict[str, str] = {}
+            for tok in parts[2:]:
+                if ":" in tok:
+                    k, v = tok.split(":", 1)
+                    meta[k] = v
+            devices.append(
+                {
+                    "serial": serial,
+                    "state": st,
+                    "model": meta.get("model") or meta.get("device") or serial,
+                    "product": meta.get("product") or "",
+                }
+            )
+        return {"available": True, "adb_bin": adb_bin, "devices": devices, "error": ""}
+
+    @app.get("/api/live/adb/screen")
+    def get_live_adb_screen(serial: str) -> Response:
+        if not _ADB_SERIAL_RE.match(serial or ""):
+            raise HTTPException(status_code=400, detail="非法设备序列号")
+        adb_bin = _find_adb_bin()
+        if not adb_bin:
+            raise HTTPException(status_code=503, detail="本机未找到 adb / dt50-adb")
+        now = time.monotonic()
+        with _adb_screen_lock:
+            cached = _adb_screen_cache.get(serial)
+            if cached and (now - cached[0]) < 0.8:
+                return Response(
+                    content=cached[1],
+                    media_type="image/png",
+                    headers={"Cache-Control": "no-store"},
+                )
+            try:
+                proc = subprocess.run(
+                    [adb_bin, "-s", serial, "exec-out", "screencap", "-p"],
+                    capture_output=True,
+                    timeout=8,
+                )
+            except subprocess.TimeoutExpired:
+                raise HTTPException(status_code=504, detail=f"读取设备 {serial} 截屏超时")
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=f"读取设备截屏失败: {e}")
+            png = proc.stdout or b""
+            if proc.returncode != 0 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                err = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:160]
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"设备 {serial} 截屏失败（可能未连接或已息屏）{': ' + err if err else ''}",
+                )
+            _adb_screen_cache[serial] = (time.monotonic(), png)
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/tasks/{task_id}/docs/{kind}", response_class=HTMLResponse)
+    def view_task_doc_page(task_id: int, kind: str, raw: bool = False) -> Any:
+        """极简全屏 Markdown 纯阅读页（供钉钉机器人卡片一键点开阅读带表格/目录的完整文档）。"""
+        task = ctx.db.get_task(task_id)
+        if not task or not task.get("workspace_dir"):
+            raise HTTPException(status_code=404, detail="任务或工作区不存在")
+        ws = TaskWorkspace(
+            ctx.config.paths.agent_workspace_root, task["workspace_dir"]
+        )
+        doc_map = {
+            "plan": (ws.plan_path, "实施方案 (plan.md)"),
+            "review": (ws.review_report_path, "独立代码审查 (code-review.md)"),
+            "selftest": (ws.selftest_report_path, "本地自测报告 (selftest-report.md)"),
+            "build_test": (ws.build_test_report_path, "构建与单测报告 (build-test-report.md)"),
+            "implement": (ws.implement_report_path, "编码实现报告 (implement-report.md)"),
+            "mr_draft": (ws.mr_draft_md_path, "MR 交付草稿 (mr-draft.md)"),
+            "zentao": (ws.zentao_md_path, "禅道原文 (zentao.md)"),
+        }
+        entry = doc_map.get(kind)
+        if not entry:
+            raise HTTPException(status_code=404, detail=f"不支持的文档类型: {kind}")
+        doc_path, doc_label = entry
+        content = ws.read_text(doc_path).strip()
+        if kind == "mr_draft" and not content and ws.mr_draft_json_path.exists():
+            content = ws.render_mr_draft_markdown().strip()
+        if raw:
+            return PlainTextResponse(content or "(暂无内容)", media_type="text/markdown; charset=utf-8")
+
+        page_title = f"#{task['zentao_id']} {doc_label}"
+        escaped_title = html_lib.escape(page_title)
+        escaped_task_title = html_lib.escape(task.get("title") or "")
+        safe_md_json = json.dumps(content or "（暂无文档内容）", ensure_ascii=False).replace("</", "<\\/")
+        nav_links = []
+        for k, (p, lbl) in doc_map.items():
+            if p.exists() and ws.read_text(p).strip():
+                cls = "nav-pill active" if k == kind else "nav-pill"
+                short_lbl = lbl.split(" (")[0]
+                nav_links.append(
+                    f'<a class="{cls}" href="/api/tasks/{task_id}/docs/{k}">{html_lib.escape(short_lbl)}</a>'
+                )
+        nav_html = "".join(nav_links)
+
+        html_doc = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{escaped_title}</title>
+  <style>
+    :root {{ --bg:#f8fafc; --card:#fff; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --primary:#2563eb; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; line-height:1.68; }}
+    .topbar {{ position:sticky; top:0; z-index:10; background:rgba(255,255,255,.94); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); padding:10px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
+    .topbar-left {{ display:flex; align-items:center; gap:10px; min-width:0; flex-wrap:wrap; }}
+    .doc-badge {{ background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; border-radius:99px; padding:2px 10px; font-size:12px; font-weight:600; white-space:nowrap; }}
+    .task-name {{ font-size:14px; font-weight:600; color:var(--text); }}
+    .topbar-actions {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+    .btn {{ border:1px solid var(--border); background:#fff; color:var(--text); border-radius:6px; padding:5px 11px; font-size:12.5px; cursor:pointer; text-decoration:none; }}
+    .btn:hover {{ border-color:var(--primary); color:var(--primary); }}
+    .nav-bar {{ max-width:960px; margin:14px auto 0; padding:0 16px; display:flex; gap:6px; flex-wrap:wrap; }}
+    .nav-pill {{ padding:4px 11px; border-radius:99px; border:1px solid var(--border); background:#fff; color:#475569; font-size:12.5px; text-decoration:none; }}
+    .nav-pill.active {{ background:var(--primary); border-color:var(--primary); color:#fff; font-weight:600; }}
+    .reader {{ max-width:960px; margin:12px auto 40px; padding:26px 32px; background:var(--card); border:1px solid var(--border); border-radius:12px; box-shadow:0 1px 3px rgba(15,23,42,.04); }}
+    .reader h1 {{ font-size:22px; margin-top:0; border-bottom:1px solid var(--border); padding-bottom:10px; }}
+    .reader h2 {{ font-size:18px; margin-top:26px; border-bottom:1px solid #f1f5f9; padding-bottom:6px; }}
+    .reader h3 {{ font-size:15.5px; margin-top:18px; }}
+    .reader table {{ width:100%; border-collapse:collapse; margin:14px 0; font-size:13.5px; display:block; overflow-x:auto; }}
+    .reader th, .reader td {{ border:1px solid var(--border); padding:7px 10px; text-align:left; vertical-align:top; }}
+    .reader th {{ background:#f8fafc; font-weight:600; }}
+    .reader pre {{ background:#0f172a; color:#e2e8f0; padding:12px 14px; border-radius:8px; overflow-x:auto; font-size:12.5px; line-height:1.55; }}
+    .reader code {{ background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:.9em; }}
+    .reader pre code {{ background:transparent; padding:0; }}
+    .reader blockquote {{ margin:10px 0; padding:6px 14px; border-left:3px solid #94a3b8; background:#f8fafc; color:#475569; }}
+    .reader img {{ max-width:100%; border-radius:6px; border:1px solid var(--border); cursor:zoom-in; }}
+    @media (max-width:680px) {{ .reader {{ margin:10px; padding:18px 16px; }} }}
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-left">
+      <span class="doc-badge">{escaped_title}</span>
+      <span class="task-name">{escaped_task_title}</span>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn" onclick="copyRaw()">复制原文</button>
+      <a class="btn" href="/api/tasks/{task_id}/docs/{kind}?raw=1" target="_blank">原始 MD</a>
+      <a class="btn" href="/#task-{task_id}">打开控制台</a>
+    </div>
+  </div>
+  <div class="nav-bar">{nav_html}</div>
+  <article class="reader" id="docContent">渲染中...</article>
+  <script src="/static/vendor/marked.min.js"></script>
+  <script src="/static/vendor/purify.min.js"></script>
+  <script>
+    const RAW_MD = {safe_md_json};
+    marked.setOptions({{ gfm: true, breaks: true }});
+    document.getElementById('docContent').innerHTML = DOMPurify.sanitize(marked.parse(RAW_MD));
+    document.getElementById('docContent').addEventListener('click', (e) => {{
+      if (e.target && e.target.tagName === 'IMG' && e.target.src) window.open(e.target.src, '_blank');
+    }});
+    async function copyRaw() {{
+      try {{ await navigator.clipboard.writeText(RAW_MD); alert('已复制完整 Markdown 原文'); }}
+      catch (_) {{ alert('复制失败，请点“原始 MD”查看'); }}
+    }}
+  </script>
+</body>
+</html>"""
+        return HTMLResponse(content=html_doc)
 
     # ---------- 闸门 A：方案多轮续聊与批准 ----------
     @app.post("/api/tasks/{task_id}/chat-plan")
@@ -720,15 +1241,27 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
+
+        base_msg = (req.message or "").strip()
+        final_message, valid_img_names = _merge_text_and_images(
+            task,
+            base_msg,
+            req.images,
+            default_text="请查看下方附带的截图并结合当前方案分析更新：",
+        )
+        if not final_message:
+            raise HTTPException(status_code=400, detail="请输入文字内容或附加至少一张图片")
+
+        ev_img_tag = f"（附 {len(valid_img_names)} 张图）" if valid_img_names else ""
         ctx.db.add_event(
             task_id,
             "PLAN_CHAT",
-            f"方案多轮续聊（{'新会话' if req.fresh_session else '续聊原会话'}）：{req.message[:200]}",
+            f"方案多轮续聊（{'新会话' if req.fresh_session else '续聊原会话'}）{ev_img_tag}：{(base_msg or '查看附带截图')[:200]}",
         )
         ctx.runner.chat_plan(
-            task_id, message=req.message, fresh_session=req.fresh_session
+            task_id, message=final_message, fresh_session=req.fresh_session
         )
-        return {"ok": True}
+        return {"ok": True, "images": valid_img_names}
 
     @app.post("/api/tasks/{task_id}/approve-plan")
     def approve_plan(task_id: int, req: ApprovePlanRequest) -> Dict[str, Any]:
@@ -751,6 +1284,24 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             updates["selftest_mode"] = req.selftest_mode.value
         if req.test_command is not None:
             updates["test_command"] = req.test_command.strip()
+        if req.implement_engine is not None or req.implement_model is not None:
+            eng_ov, smap_new, eng_changes = _apply_stage_engine_overrides(
+                task,
+                {
+                    "implement": {
+                        k: v
+                        for k, v in {
+                            "engine": req.implement_engine,
+                            "model": req.implement_model,
+                        }.items()
+                        if v is not None
+                    }
+                },
+            )
+            updates["engine_overrides"] = eng_ov
+            updates["session_map"] = smap_new
+            if eng_changes:
+                ctx.db.add_event(task_id, "ENGINE_CHANGED", f"批准方案时切换引擎：{'，'.join(eng_changes)}")
         if updates:
             ctx.db.update_task(task_id, **updates)
 
@@ -760,16 +1311,23 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             )
             ws.write_text(ws.plan_path, req.plan_content)
 
+        merged_extra, valid_imgs = _merge_text_and_images(
+            task,
+            req.extra_instructions,
+            req.images,
+            default_text="请参考下方附带截图按方案编码实现：",
+        )
+        ev_img_tag = f"，附 {len(valid_imgs)} 张图" if valid_imgs else ""
         ctx.db.add_event(
             task_id,
             "PLAN_APPROVED",
-            f"人工批准方案（闸门 A 通过，自测模式={req.selftest_mode.value if req.selftest_mode else task.get('selftest_mode')}）",
-            {"extra_instructions": req.extra_instructions},
+            f"人工批准方案（闸门 A 通过，自测模式={req.selftest_mode.value if req.selftest_mode else task.get('selftest_mode')}{ev_img_tag}）",
+            {"extra_instructions": merged_extra, "images": valid_imgs},
         )
         ctx.runner.approve_plan_and_continue(
-            task_id, extra_instructions=req.extra_instructions
+            task_id, extra_instructions=merged_extra
         )
-        return {"ok": True}
+        return {"ok": True, "images": valid_imgs}
 
     @app.post("/api/tasks/{task_id}/reject-plan")
     def reject_plan(task_id: int, req: RejectPlanRequest) -> Dict[str, Any]:
@@ -778,15 +1336,24 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
+        merged_fb, valid_imgs = _merge_text_and_images(
+            task,
+            req.feedback,
+            req.images,
+            default_text="请查看下方附带截图并修订方案：",
+        )
+        if not merged_fb:
+            raise HTTPException(status_code=400, detail="请输入纠偏意见或附加至少一张图片")
+        ev_img_tag = f"（附 {len(valid_imgs)} 张图）" if valid_imgs else ""
         ctx.db.add_event(
             task_id,
             "PLAN_REJECTED",
-            f"人工退回方案并纠偏：{req.feedback[:300]}",
+            f"人工退回方案并纠偏{ev_img_tag}：{(req.feedback.strip() or '查看附带截图')[:300]}",
         )
         ctx.runner.chat_plan(
-            task_id, message=req.feedback, fresh_session=req.fresh_session
+            task_id, message=merged_fb, fresh_session=req.fresh_session
         )
-        return {"ok": True}
+        return {"ok": True, "images": valid_imgs}
 
     # ---------- 人工自测确认（manual_local 模式） ----------
     @app.post("/api/tasks/{task_id}/confirm-selftest")
@@ -803,13 +1370,25 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(
                 status_code=409, detail=f"当前状态 {task['status']} 不在待人工自测阶段"
             )
+        merged_evidence, valid_imgs = _merge_text_and_images(
+            task,
+            req.evidence_note,
+            req.images,
+            default_text=(
+                "人工本地自测已通过，详见下方截图证据："
+                if req.passed
+                else "人工本地自测发现问题，请查看下方截图并修复："
+            ),
+        )
+        if not merged_evidence:
+            raise HTTPException(status_code=400, detail="请填写自测证据/问题描述或附加至少一张截图")
         ctx.runner.confirm_manual_selftest(
             task_id,
-            evidence_note=req.evidence_note,
+            evidence_note=merged_evidence,
             passed=req.passed,
             fresh_session=req.fresh_session,
         )
-        return {"ok": True}
+        return {"ok": True, "images": valid_imgs}
 
     # ---------- 独立审查 P0 阻断决策 ----------
     @app.post("/api/tasks/{task_id}/review-decision")
@@ -826,13 +1405,23 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(
                 status_code=409, detail=f"当前状态 {task['status']} 不在审查决策阶段"
             )
+        merged_note, valid_imgs = _merge_text_and_images(
+            task,
+            req.note,
+            req.images,
+            default_text=(
+                "请结合下方附带截图按审查意见修复："
+                if req.decision == "fix"
+                else "人工复核附带截图后忽略本次阻断："
+            ),
+        )
         ctx.runner.handle_review_decision(
             task_id,
             decision=req.decision,
-            note=req.note,
+            note=merged_note,
             fresh_session=req.fresh_session,
         )
-        return {"ok": True}
+        return {"ok": True, "images": valid_imgs}
 
     # ---------- 闸门 B：草稿保存与批准交付 ----------
     @app.put("/api/tasks/{task_id}/draft")
@@ -935,14 +1524,23 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        merged_extra, valid_imgs = _merge_text_and_images(
+            task,
+            req.extra_note,
+            req.images,
+            default_text="请结合下方附带截图修复选中的 MR 评审意见：",
+        )
         try:
-            return ctx.mr_poller.trigger_batch_fix(
+            res = ctx.mr_poller.trigger_batch_fix(
                 task_id,
                 note_ids=req.note_ids,
-                extra_note=req.extra_note,
+                extra_note=merged_extra,
                 fresh_session=req.fresh_session,
                 override_escalation=req.override_escalation,
             )
+            if isinstance(res, dict):
+                res["images"] = valid_imgs
+            return res
         except MrWatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -963,15 +1561,63 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         return {"ok": True, "mr_watch": watch}
 
+    _VALID_AI_STAGES = {"analyze", "implement", "selftest", "review", "draft_mr"}
+    _VALID_ENGINES = {"claude", "agy", "codex", "mock"}
+
+    def _apply_stage_engine_overrides(
+        task: Dict[str, Any],
+        stage_engines: Dict[str, Dict[str, Any]],
+        *,
+        base_overrides: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+        """更新单任务各阶段 AI 引擎与模型；若某阶段切换了不同 CLI 引擎，自动清理该阶段旧 session_id 防不兼容。"""
+        eng_overrides = dict(
+            base_overrides if base_overrides is not None else (task.get("engine_overrides") or {})
+        )
+        smap = dict(task.get("session_map") or {})
+        changes: List[str] = []
+        for st, cfg_patch in stage_engines.items():
+            if st not in _VALID_AI_STAGES:
+                raise HTTPException(status_code=400, detail=f"不支持切换引擎的阶段: {st}")
+            if not isinstance(cfg_patch, dict):
+                continue
+            prev_eff = ctx.runner.resolve_stage_engine(task, st)
+            cur_ov = dict(eng_overrides.get(st) or {})
+            new_eng = cfg_patch.get("engine")
+            new_mod = cfg_patch.get("model")
+            if new_eng is not None:
+                eng_norm = str(new_eng).strip().lower()
+                if eng_norm not in _VALID_ENGINES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"不支持的 AI 引擎: {new_eng}（可选: claude / agy / codex / mock）",
+                    )
+                cur_ov["engine"] = eng_norm
+            if new_mod is not None:
+                cur_ov["model"] = str(new_mod).strip()
+            eng_overrides[st] = cur_ov
+
+            eff_eng_now = cur_ov.get("engine", prev_eff.engine)
+            eff_mod_now = cur_ov.get("model", prev_eff.model or "")
+            if eff_eng_now != prev_eff.engine:
+                # 跨 CLI 引擎切换后旧 session_id 不可复用，主动清除避免 --resume 报错
+                smap.pop(st, None)
+            if eff_eng_now != prev_eff.engine or eff_mod_now != (prev_eff.model or ""):
+                mod_tag = f"/{eff_mod_now}" if eff_mod_now else ""
+                changes.append(f"{st}→{eff_eng_now}{mod_tag}")
+        return eng_overrides, smap, changes
+
     @app.post("/api/tasks/{task_id}/budget")
     def raise_task_budget(task_id: int, req: RaiseBudgetRequest) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
-        valid_stages = {"analyze", "implement", "selftest", "review", "draft_mr"}
+        valid_stages = _VALID_AI_STAGES
         extra = dict(task.get("extra_context") or {})
         eng_overrides = dict(task.get("engine_overrides") or {})
+        smap = dict(task.get("session_map") or {})
         changes: List[str] = []
+        engine_changes: List[str] = []
 
         if req.max_task_cost_usd is not None:
             val = float(req.max_task_cost_usd)
@@ -998,17 +1644,26 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 eng_overrides[st] = cur_ov
                 changes.append(f"{st}工具上限={'不限' if ival == 0 else f'{ival}次'}")
 
-        if not changes:
-            raise HTTPException(status_code=400, detail="未提供任何预算调整项")
+        if req.stage_engines:
+            eng_overrides, smap, engine_changes = _apply_stage_engine_overrides(
+                task, req.stage_engines, base_overrides=eng_overrides
+            )
+            changes.extend(engine_changes)
+
+        if not changes and not req.stage_engines:
+            raise HTTPException(status_code=400, detail="未提供任何预算或引擎调整项")
 
         ctx.db.update_task(
-            task_id, extra_context=extra, engine_overrides=eng_overrides
+            task_id,
+            extra_context=extra,
+            engine_overrides=eng_overrides,
+            session_map=smap,
         )
-        desc = "，".join(changes)
+        desc = "，".join(changes) if changes else "保持原有引擎/预算配置"
         ctx.db.add_event(
             task_id,
-            "BUDGET_RAISED",
-            f"人工调整本任务预算：{desc}",
+            "ENGINE_CHANGED" if engine_changes and len(engine_changes) == len(changes) else "BUDGET_RAISED",
+            f"人工调整本任务引擎/预算：{desc}",
         )
         override_total = extra.get("max_task_cost_usd_override")
         effective_total = float(
@@ -1020,6 +1675,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "ok": True,
             "max_task_cost_usd": effective_total,
             "engine_overrides": eng_overrides,
+            "engine_changes": engine_changes,
         }
 
     # ---------- 重试、中止与取消 ----------
@@ -1031,19 +1687,42 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
         target = req.stage or task.get("current_stage") or "intake"
+        eng_tag = ""
+        if target in _VALID_AI_STAGES and (req.engine is not None or req.model is not None):
+            eng_ov, smap_new, eng_changes = _apply_stage_engine_overrides(
+                task,
+                {
+                    target: {
+                        k: v
+                        for k, v in {"engine": req.engine, "model": req.model}.items()
+                        if v is not None
+                    }
+                },
+            )
+            ctx.db.update_task(task_id, engine_overrides=eng_ov, session_map=smap_new)
+            if eng_changes:
+                eng_tag = f"（切换引擎：{'，'.join(eng_changes)}）"
+                ctx.db.add_event(task_id, "ENGINE_CHANGED", f"重跑前切换引擎：{'，'.join(eng_changes)}")
+        merged_fb, valid_imgs = _merge_text_and_images(
+            task,
+            req.feedback,
+            req.images,
+            default_text="请查看下方附带截图并按要求重跑本阶段：",
+        )
+        ev_img_tag = f"（附 {len(valid_imgs)} 张图）" if valid_imgs else ""
         ctx.db.add_event(
             task_id,
             "STAGE_RETRY",
-            f"人工触发从阶段 [{target}] 重跑",
-            {"feedback": req.feedback, "resume_session": req.resume_session},
+            f"人工触发从阶段 [{target}] 重跑{eng_tag}{ev_img_tag}",
+            {"feedback": merged_fb, "images": valid_imgs, "resume_session": req.resume_session},
         )
         ctx.runner.retry_from_stage(
             task_id,
             stage=target,
-            feedback=req.feedback,
+            feedback=merged_fb,
             resume_session=req.resume_session,
         )
-        return {"ok": True, "stage": target}
+        return {"ok": True, "stage": target, "images": valid_imgs}
 
     @app.post("/api/tasks/{task_id}/stop")
     def stop_task(task_id: int) -> Dict[str, Any]:
@@ -1052,6 +1731,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
         stopped = ctx.runner.stop_task(task_id)
         if not stopped:
+            cleaned = 0
             for r in ctx.db.list_step_runs(task_id):
                 if r.get("status") == "RUNNING":
                     ctx.db.finish_step_run(
@@ -1060,12 +1740,30 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                         exit_code=130,
                         summary="进程已失联，人工复位中止",
                     )
-            ctx.db.update_task(
-                task_id,
-                status=TaskStatus.FAILED.value,
-                error_message="已被人工中止/复位，可直接点重跑",
-            )
-            ctx.db.add_event(task_id, "TASK_STOPPED", "人工复位了未存活的运行状态")
+                    cleaned += 1
+            running_task_statuses = {
+                TaskStatus.INTAKE.value,
+                TaskStatus.ANALYZING.value,
+                TaskStatus.IMPLEMENTING.value,
+                TaskStatus.BUILDING_TESTING.value,
+                TaskStatus.SELFTESTING.value,
+                TaskStatus.REVIEWING.value,
+                TaskStatus.DRAFTING_MR.value,
+                TaskStatus.DELIVERING.value,
+            }
+            if task.get("status") in running_task_statuses:
+                ctx.db.update_task(
+                    task_id,
+                    status=TaskStatus.FAILED.value,
+                    error_message="已被人工中止/复位，可直接点重跑",
+                )
+                ctx.db.add_event(task_id, "TASK_STOPPED", "人工复位了未存活的运行状态")
+            elif cleaned:
+                ctx.db.add_event(
+                    task_id,
+                    "TASK_STOPPED",
+                    f"人工清理了 {cleaned} 条失联步骤记录（保留当前任务状态 {task.get('status')}）",
+                )
             ctx.runner._publish_state(task_id)
             return {"ok": True, "mode": "reset"}
         ctx.db.add_event(task_id, "TASK_STOP_REQUESTED", "人工触发中止当前正在运行的步骤")

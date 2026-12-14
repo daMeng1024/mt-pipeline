@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261214-2" />
+  <link rel="stylesheet" href="/static/style.css?v=20261214-4" />
 </head>
 <body>
   <header>
@@ -34,12 +34,14 @@
   </div>
 
   <div class="quota-overview" id="quotaOverviewSection">
-    <div class="repo-overview-head">
-      <div class="row" style="gap:8px;">
-        <span>AI 套餐额度总览</span>
-        <span class="muted-sm" id="quotaMetaText">加载中（0 AI 额度）...</span>
+    <div class="repo-overview-head collapsible-head" onclick="toggleQuotaOverview()">
+      <div class="row overview-head-left" style="gap:8px;min-width:0;flex:1;">
+        <span class="collapse-arrow" id="quotaOverviewArrow">▸</span>
+        <span style="white-space:nowrap;">AI 套餐额度总览</span>
+        <span class="muted-sm" id="quotaMetaText" style="white-space:nowrap;">加载中...</span>
+        <div class="overview-preview-strip" id="quotaPreviewStrip"></div>
       </div>
-      <div class="row" style="gap:8px;">
+      <div class="row" style="gap:8px;flex-shrink:0;" onclick="event.stopPropagation()">
         <select id="quotaTtlSelect" class="mini-select" onchange="onQuotaTtlChange(this.value)" title="低频缓存周期（0 AI 额度）">
           <option value="300">每 5 分钟缓存</option>
           <option value="600" selected>每 10 分钟缓存</option>
@@ -48,23 +50,27 @@
           <option value="0">仅手动刷新</option>
         </select>
         <button class="mini-btn" id="btnRefreshQuotas" onclick="loadQuotas(true)">刷新额度</button>
-        <button class="mini-btn" id="btnToggleQuotaOverview" onclick="toggleQuotaOverview()">收起</button>
+        <button class="mini-btn" id="btnToggleQuotaOverview" onclick="toggleQuotaOverview()">展开</button>
       </div>
     </div>
-    <div class="quota-body" id="quotaOverviewBody">
+    <div class="quota-body" id="quotaOverviewBody" style="display:none;">
       <div class="hint" style="padding:12px 15px;">正在读取 Claude / AGY 套餐额度...</div>
     </div>
   </div>
 
   <div class="repo-overview" id="repoOverviewSection">
-    <div class="repo-overview-head">
-      <span id="repoOverviewTitle">独立仓库池总览（全部项目）</span>
-      <div class="row">
+    <div class="repo-overview-head collapsible-head" onclick="toggleRepoOverview()">
+      <div class="row overview-head-left" style="gap:8px;min-width:0;flex:1;">
+        <span class="collapse-arrow" id="repoOverviewArrow">▸</span>
+        <span id="repoOverviewTitle" style="white-space:nowrap;">独立仓库池总览（全部项目）</span>
+        <div class="overview-preview-strip" id="repoPreviewStrip"></div>
+      </div>
+      <div class="row" style="flex-shrink:0;" onclick="event.stopPropagation()">
         <button class="mini-btn" onclick="loadRepos()">刷新 git 状态</button>
-        <button class="mini-btn" id="btnToggleRepoOverview" onclick="toggleRepoOverview()">收起</button>
+        <button class="mini-btn" id="btnToggleRepoOverview" onclick="toggleRepoOverview()">展开</button>
       </div>
     </div>
-    <div class="repo-groups" id="repoOverviewBody"></div>
+    <div class="repo-groups" id="repoOverviewBody" style="display:none;"></div>
   </div>
 
   <div class="main-grid">
@@ -254,9 +260,41 @@
           <select id="retryStageSelect" onchange="onRetryStageChange()"></select>
         </div>
         <div id="retryStageDescBox" class="retry-stage-desc"></div>
+        <div class="row" id="retryEngineRow" style="margin-bottom:10px;display:none;">
+          <div class="form-field flex-1" style="margin-bottom:0;">
+            <label for="retryEngineSelect">本次重跑使用 AI 引擎</label>
+            <select id="retryEngineSelect">
+              <option value="claude">claude</option>
+              <option value="agy">agy</option>
+              <option value="codex">codex</option>
+              <option value="mock">mock</option>
+            </select>
+          </div>
+          <div class="form-field flex-1" style="margin-bottom:0;">
+            <label for="retryModelInput">模型名（可选，留空用默认）</label>
+            <input type="text" id="retryModelInput" placeholder="留空按引擎默认模型" />
+          </div>
+        </div>
         <div class="form-field">
-          <label for="retryFeedbackInput">补充本次重跑的纠偏要求 / 指令（可选）</label>
-          <textarea id="retryFeedbackInput" rows="3" placeholder="例如：重新核对 FBA 取数 SQL，或按最新口径补充单测..."></textarea>
+          <label for="retryFeedbackInput">补充本次重跑的纠偏要求 / 指令（可选，支持 Ctrl+V 粘贴截图 / 拖拽图片）</label>
+          <div class="reply-img-box" id="replyBox_retryModal"
+            ondragover="event.preventDefault();this.classList.add('drag-over');"
+            ondragleave="this.classList.remove('drag-over');"
+            ondrop="handleSlotDrop(event, state.retryTaskId, 'retryModal')">
+            <div id="imgStrip_retryModal"></div>
+            <textarea id="retryFeedbackInput" rows="3"
+              placeholder="例如：重新核对取数 SQL，或按最新口径补充单测（支持 Ctrl+V 贴图）..."
+              oninput="setComposerDraft('retryModal', this.value)"
+              onpaste="handleSlotPaste(event, state.retryTaskId, 'retryModal')"></textarea>
+            <input type="file" id="imgFile_retryModal" accept="image/*" multiple style="display:none;"
+              onchange="handleSlotFileInput(event, state.retryTaskId, 'retryModal')" />
+            <div class="reply-img-toolbar">
+              <button type="button" class="mini-btn" id="imgBtn_retryModal"
+                onclick="document.getElementById('imgFile_retryModal').click()"
+                title="选择图片或直接 Ctrl+V 粘贴截图">🖼️ 添加图片</button>
+              <span class="muted-sm">支持 Ctrl+V 贴图 / 拖拽上传（AI 自动查看）</span>
+            </div>
+          </div>
         </div>
         <label class="check-row" style="margin-bottom:0;font-weight:500;">
           <input type="checkbox" id="retryResumeSession" checked /> 优先续聊该阶段原会话（--resume，保留上下文且更省额度）
@@ -269,19 +307,19 @@
     </div>
   </div>
 
-  <!-- 本任务与各阶段预算弹窗 -->
+  <!-- 本任务各阶段 AI 引擎与预算弹窗 -->
   <div class="modal-mask" id="budgetModal">
-    <div class="modal" style="width:680px;">
+    <div class="modal" style="width:820px;max-width:96vw;">
       <div class="modal-head">
-        <span id="budgetModalTitle">调整本任务及各阶段预算</span>
+        <span id="budgetModalTitle">调整本任务 AI 引擎与预算</span>
         <button onclick="closeModal('budgetModal')">关闭</button>
       </div>
       <div class="modal-body" id="budgetModalBody"></div>
       <div class="modal-foot" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
-        <button class="mini-btn" onclick="setBudgetModalAllUnlimited()" title="将总预算和各阶段单轮限额全部设为 0（不限）">本任务全部设为不限 (0)</button>
+        <button class="mini-btn" onclick="setBudgetModalAllUnlimited()" title="将总预算和各阶段单轮限额全部设为 0（不限）">本任务预算全部不限 (0)</button>
         <div class="row">
           <button onclick="closeModal('budgetModal')">取消</button>
-          <button class="primary" onclick="submitBudgetModal()">保存预算（即时生效）</button>
+          <button class="primary" onclick="submitBudgetModal()">保存引擎与预算（即时生效）</button>
         </div>
       </div>
     </div>
@@ -302,6 +340,6 @@
 
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
-  <script src="/static/app.js?v=20261214-2"></script>
+  <script src="/static/app.js?v=20261214-5"></script>
 </body>
 </html>

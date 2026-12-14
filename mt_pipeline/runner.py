@@ -16,12 +16,17 @@ from typing import Any, Dict, List, Optional
 
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
-from mt_pipeline.engines import EngineResult, run_engine
+from mt_pipeline.engines import (
+    EngineResult,
+    detect_quota_or_rate_limit_error,
+    run_engine,
+)
 from mt_pipeline.gates import (
     check_scope_drift,
     collect_branch_changed_files,
     collect_review_diff_bundle,
     detect_cross_task_file_conflicts,
+    evaluate_proof_of_work,
     extract_mentioned_files,
     parse_review_verdict,
     run_build_and_test_gate,
@@ -187,6 +192,19 @@ class PipelineRunner:
 
     def _task_url(self, task_id: int) -> str:
         return f"{self.config.server.base_url.rstrip('/')}/#task-{task_id}"
+
+    def _doc_url(self, task_id: int, kind: str) -> str:
+        return f"{self.config.server.base_url.rstrip('/')}/api/tasks/{task_id}/docs/{kind}"
+
+    def _send_doc_to_control_group(self, file_path: Path, display_name: str) -> None:
+        dc = self.config.dingtalk_control
+        if dc.enabled and dc.group_id and dc.send_md_files:
+            try:
+                self.notifier.send_file_to_control_group(
+                    file_path, display_name=display_name
+                )
+            except Exception:
+                pass
 
     def _notify(self, task_id: int, text: str) -> None:
         ok, msg = self.notifier.send(text)
@@ -375,6 +393,14 @@ class PipelineRunner:
     # ==================== 内部编排链路 ====================
 
     def _fail_task(self, task_id: int, stage: str, err: str) -> None:
+        for run in self.db.list_step_runs(task_id):
+            if run.get("status") == "RUNNING":
+                self.db.finish_step_run(
+                    run["id"],
+                    status="FAILED",
+                    exit_code=1,
+                    summary=err[:400],
+                )
         self.db.update_task(
             task_id,
             status=TaskStatus.FAILED.value,
@@ -1076,6 +1102,7 @@ class PipelineRunner:
         before_dirty = snapshot_dirty_fingerprint(
             repo_path, self.config.git.ignored_untracked
         )
+        prev_plan_backup = ws.read_text(ws.plan_path) if ws.plan_path.exists() else ""
         before_mtime = ws.plan_path.stat().st_mtime if ws.plan_path.exists() else 0.0
         run_id, result = self._execute_ai_step(
             task_id=task_id,
@@ -1089,8 +1116,38 @@ class PipelineRunner:
         )
         chat_reply, clean_plan = split_chat_reply_and_plan(result.output_text)
         after_mtime = ws.plan_path.stat().st_mtime if ws.plan_path.exists() else 0.0
+
+        # 强保护：若本轮执行失败或返回限额/限流错误，绝不覆盖已有 docs/plan.md（并恢复意外覆写）
+        quota_in_plan = detect_quota_or_rate_limit_error(clean_plan) or detect_quota_or_rate_limit_error(
+            ws.read_text(ws.plan_path) if after_mtime > before_mtime else ""
+        )
+        if result.exit_code != 0 or quota_in_plan:
+            if after_mtime > before_mtime and prev_plan_backup.strip():
+                ws.write_text(ws.plan_path, prev_plan_backup)
+            if quota_in_plan and result.exit_code == 0:
+                result.exit_code = 1
+                result.error_summary = f"AI 引擎触发额度/限流限制（已保留原方案不被覆盖）：{quota_in_plan}"
+            self._assert_ai_stage_ok(
+                stage="analyze",
+                run_id=run_id,
+                result=result,
+                report_text="",
+                require_non_empty=True,
+            )
+
         if after_mtime <= before_mtime and clean_plan.strip():
-            ws.write_text(ws.plan_path, clean_plan.strip() + "\n")
+            # 额外防误覆写保护：已有完整方案时，禁止被极短无标题报错串覆盖
+            if (
+                len(prev_plan_backup.strip()) >= 300
+                and len(clean_plan.strip()) < 100
+                and "#" not in clean_plan
+            ):
+                result.exit_code = 1
+                result.error_summary = (
+                    f"AI 返回内容异常过短（{len(clean_plan.strip())}字），已保护原 docs/plan.md 不被覆盖：{clean_plan.strip()}"
+                )
+            else:
+                ws.write_text(ws.plan_path, clean_plan.strip() + "\n")
 
         self._assert_ai_stage_ok(
             stage="analyze",
@@ -1169,11 +1226,55 @@ class PipelineRunner:
             "方案已生成，进入闸门 A 等待审批（支持原会话多轮续聊）",
         )
         self._publish_state(task_id)
+        tech_qs, biz_qs = extract_questions_from_plan(plan_text_now)
+        qa_summary = (
+            f"待确认：技术 {len(tech_qs)} 项 / 业务问产品 {len(biz_qs)} 项"
+            if (tech_qs or biz_qs)
+            else "待确认：无"
+        )
+        reply_clean = (chat_reply or "").strip()
+        is_revision = bool(effective_feedback)
+
+        if is_revision and reply_clean:
+            # 续聊/修订轮次：直接推送 AI 本轮的增量回答与变更结论，绝不再重复贴 plan.md 开头静态摘要
+            card_title = f"【方案已更新 · 闸门A】#{task['zentao_id']} {task['title']}"
+            body_text = reply_clean[:1800]
+            if len(reply_clean) > 1800:
+                body_text += "\n...(完整方案请回复「看方案」或点下方阅读页)"
+        else:
+            card_title = f"【待审批方案 · 闸门A】#{task['zentao_id']} {task['title']}"
+            if reply_clean:
+                body_text = reply_clean[:1200]
+            else:
+                body_text = plan_text_now.strip()[:700]
+                if len(plan_text_now.strip()) > 700:
+                    body_text += "\n...(完整方案请回复「看方案」或点下方阅读页)"
+            # 初版方案顺手列出具体待确认项，免得再翻文档找问题
+            q_parts: List[str] = []
+            if tech_qs:
+                q_parts.append(
+                    "🔧 **技术待你定：**\n"
+                    + "\n".join(f"{i + 1}. {q.splitlines()[0][:120]}" for i, q in enumerate(tech_qs[:5]))
+                )
+            if biz_qs:
+                q_parts.append(
+                    "📋 **业务问产品：**\n"
+                    + "\n".join(f"{i + 1}. {q.splitlines()[0][:120]}" for i, q in enumerate(biz_qs[:5]))
+                )
+            if q_parts:
+                body_text = f"{body_text}\n\n" + "\n\n".join(q_parts)
+
         self._notify(
             task_id,
-            f"【待审批方案】#{task['zentao_id']} {task['title']}\n"
-            f"仓库：{task['repo_slot']} | 引擎：{eng_cfg.engine}{conflict_line}\n"
-            f"请在控制台审阅方案、回答取舍项或直接批准开工：{self._task_url(task_id)}",
+            f"{card_title}\n"
+            f"仓库：{task['repo_slot']} | 引擎：{eng_cfg.engine} | {qa_summary}{conflict_line}\n\n"
+            f"{body_text}\n\n"
+            f"👉 直接引用本条回复：「批准」/「批准 unit_only」/「问产品」/「看方案」/ 或直接发文字或截图继续修订\n"
+            f"📄 完整方案阅读页：{self._doc_url(task_id, 'plan')}\n"
+            f"控制台：{self._task_url(task_id)}",
+        )
+        self._send_doc_to_control_group(
+            ws.plan_path, f"{task['zentao_id']}-plan.md"
         )
 
     def prepare_product_inquiry(
@@ -1409,13 +1510,22 @@ class PipelineRunner:
                 bus=self.bus,
             )
 
-            gate_res = run_build_and_test_gate(
-                self.config,
-                task=task,
-                repo_path=repo_path,
-                log_file=log_file,
-                trace_writer=tw,
-            )
+            try:
+                gate_res = run_build_and_test_gate(
+                    self.config,
+                    task=task,
+                    repo_path=repo_path,
+                    log_file=log_file,
+                    trace_writer=tw,
+                )
+            except Exception as exc:
+                self.db.finish_step_run(
+                    run_id,
+                    status="FAILED",
+                    exit_code=1,
+                    summary=str(exc)[:400],
+                )
+                raise
             ws.write_text(ws.build_test_report_path, gate_res.report_markdown)
             self.db.finish_step_run(
                 run_id,
@@ -1510,8 +1620,9 @@ class PipelineRunner:
             self._notify(
                 task_id,
                 f"【待人工本地自测】#{task['zentao_id']} {task['title']}\n"
-                f"编译与单测硬门禁已通过，请在本地验证后前往控制台确认：\n"
-                f"{self._task_url(task_id)}",
+                f"编译与单测硬门禁已通过，请在本地验证后操作：\n"
+                f"👉 引用本条回复：「通过 <自测证据>」或「打回 <问题描述>」\n"
+                f"控制台：{self._task_url(task_id)}",
             )
             return True
 
@@ -1690,11 +1801,27 @@ class PipelineRunner:
                 current_stage="review",
             )
             self._publish_state(task_id)
+            if verdict.issues:
+                issues_block = "\n".join(f"- {item}" for item in verdict.issues[:10])
+                if len(verdict.issues) > 10:
+                    issues_block += f"\n- ... 共 {len(verdict.issues)} 项（详见完整审查报告）"
+                body_preview = f"**本次分析出的具体问题清单：**\n{issues_block}"
+            else:
+                review_excerpt = review_md.strip()[:700]
+                if len(review_md.strip()) > 700:
+                    review_excerpt += "\n...(回复「看审查」由机器人分段发全文，或点下方阅读页)"
+                body_preview = review_excerpt
             self._notify(
                 task_id,
                 f"【独立审查发现阻断问题】#{task['zentao_id']} {task['title']}\n"
-                f"{verdict.summary}\n"
-                f"请前往控制台决定回炉修复或忽略继续：{self._task_url(task_id)}",
+                f"{verdict.summary}\n\n"
+                f"{body_preview}\n\n"
+                f"👉 引用本条回复：「修复」/「修复 <补充重点>」/「忽略」/「看审查」\n"
+                f"📄 完整审查阅读页：{self._doc_url(task_id, 'review')}\n"
+                f"控制台：{self._task_url(task_id)}",
+            )
+            self._send_doc_to_control_group(
+                ws.review_report_path, f"{task['zentao_id']}-code-review.md"
             )
             return True
         return False
@@ -1744,6 +1871,14 @@ class PipelineRunner:
         )
 
         parsed = _parse_json_object(result.output_text)
+        if not parsed and result.assistant_chunks:
+            # 兜底：若最终 result 仅返回短确认语（如 plan 模式尾注），倒序在前序输出块中提取完整 JSON 草稿
+            for chunk in reversed(result.assistant_chunks):
+                cand = _parse_json_object(chunk)
+                if cand and (cand.get("mr_title") or cand.get("commit_message")):
+                    parsed = cand
+                    break
+
         update_payload: Dict[str, Any] = {
             "dry_run_output": dry_run_out,
             "suggested_files": [f["path"] for f in changed_files],
@@ -1751,8 +1886,23 @@ class PipelineRunner:
         if parsed:
             for k in ("commit_message", "mr_title", "mr_description", "zentao_note"):
                 if parsed.get(k):
-                    update_payload[k] = str(parsed[k])
-        ws.write_mr_draft(update_payload)
+                    update_payload[k] = str(parsed[k]).strip()
+
+        merged_draft = ws.write_mr_draft(update_payload)
+        if not (merged_draft.get("mr_title") or merged_draft.get("commit_message")):
+            self.db.finish_step_run(
+                run_id,
+                status="FAILED",
+                exit_code=1,
+                summary="AI 未输出有效的 MR 草稿 JSON（mr_title 与 commit_message 均为空）",
+                command=result.command_display,
+                session_id=result.session_id,
+                cost_usd=result.cost_usd,
+                duration_ms=result.duration_ms,
+            )
+            raise RuntimeError(
+                "MR 草稿解析失败：AI 未返回包含 commit_message / mr_title 的 JSON 草稿，已阻断进入闸门 B（请直接重跑 draft_mr 阶段）"
+            )
 
         self.db.finish_step_run(
             run_id,
@@ -1787,11 +1937,46 @@ class PipelineRunner:
                 for c in conflicts_b[:3]
             )
         self._publish_state(task_id)
+        pow_res = evaluate_proof_of_work(task, ws)
+        pow_lines = "\n".join(
+            f"- {'✅' if it['status']=='pass' else ('❌' if it['status']=='fail' else '⚠️')} {it['label']}：{it['detail']}"
+            for it in (pow_res.get("items") or [])
+        )
+        draft_now = ws.read_mr_draft()
+        sug_files = draft_now.get("suggested_files") or []
+        commit_preview = (draft_now.get("commit_message") or "").strip()[:300] or "-"
+        mr_desc_raw = (draft_now.get("mr_description") or "").strip()
+        mr_desc_preview = (
+            mr_desc_raw[:500] + ("\n...(详见草稿阅读页)" if len(mr_desc_raw) > 500 else "")
+            if mr_desc_raw
+            else "-"
+        )
+        zt_note_raw = (draft_now.get("zentao_note") or "").strip()
+        zt_note_preview = (
+            zt_note_raw[:450] + ("\n...(详见草稿阅读页)" if len(zt_note_raw) > 450 else "")
+            if zt_note_raw
+            else "（空）"
+        )
+        deliver_hint = (
+            "「强行交付 <理由>」/「看草稿」/「预览」"
+            if pow_res.get("has_blocking_issues")
+            else "「确认交付」/「确认交付 不写禅道」/「看草稿」/「预览」"
+        )
         self._notify(
             task_id,
-            f"【待审批交付】#{task['zentao_id']} {task['title']}\n"
-            f"仓库：{task['repo_slot']} | 分支：{task['branch_name']}{conflict_tail}\n"
-            f"请复核自测/审查报告、交付证明与草稿后确认提交：{self._task_url(task_id)}",
+            f"【待审批交付 · 闸门B（MR 草稿预览）】#{task['zentao_id']} {task['title']}\n"
+            f"仓库：{task['repo_slot']} | 分支：{task['branch_name']} | 变更文件：共 {len(sug_files)} 个{conflict_tail}\n\n"
+            f"**1. Commit 信息**\n{commit_preview}\n\n"
+            f"**2. MR 标题**\n{draft_now.get('mr_title') or '-'}\n\n"
+            f"**3. MR 描述预览**\n{mr_desc_preview}\n\n"
+            f"**4. 禅道备注预览**\n{zt_note_preview}\n\n"
+            f"**交付证明（{pow_res['passed_count']}/{pow_res['total_count']} 通过）：**\n{pow_lines}\n\n"
+            f"👉 引用本条回复：{deliver_hint}\n"
+            f"📄 MR 完整草稿阅读页（含全部变更文件清单）：{self._doc_url(task_id, 'mr_draft')}\n"
+            f"控制台：{self._task_url(task_id)}",
+        )
+        self._send_doc_to_control_group(
+            ws.mr_draft_md_path, f"{task['zentao_id']}-mr-draft.md"
         )
 
     def _run_deliver(
@@ -1922,4 +2107,26 @@ class PipelineRunner:
                 f"mr-create.sh 已完成执行，详情：{self._task_url(task_id)}",
             )
         except Exception as exc:
+            if dry_run_only:
+                # dry-run 预检失败不把闸门 B 打成 FAILED，保持 WAIT_MR_APPROVAL 并提示原因
+                self.db.finish_step_run(
+                    run_id,
+                    status="FAILED",
+                    exit_code=1,
+                    summary=str(exc)[:400],
+                )
+                self.db.update_task(
+                    task_id,
+                    status=TaskStatus.WAIT_MR_APPROVAL.value,
+                    current_stage="draft_mr",
+                )
+                self.db.add_event(task_id, "DELIVER_DRY_RUN_FAIL", str(exc)[:400])
+                self._publish_state(task_id)
+                self._notify(
+                    task_id,
+                    f"【预检未通过】#{task['zentao_id']} {task['title']}\n"
+                    f"原因：{str(exc)[:400]}\n"
+                    f"任务仍停留在闸门 B，可回复 `重跑 draft_mr` 重新生成草稿，或前往控制台编辑：{self._task_url(task_id)}",
+                )
+                return
             self._fail_task(task_id, "deliver", str(exc))

@@ -72,8 +72,17 @@ class CreateTaskRequest(BaseModel):
     auto_start: bool = Field(default=True)
 
 
+class UploadAttachmentRequest(BaseModel):
+    filename: str = Field(default="screenshot.png", description="原始图片文件名")
+    data_url: str = Field(..., min_length=1, description="Base64 Data URL 或纯 Base64 字符串")
+
+
 class ChatPlanRequest(BaseModel):
-    message: str = Field(..., min_length=1, description="回答待确认取舍点、追问或纠偏指令")
+    message: str = Field(default="", description="回答待确认取舍点、追问或纠偏指令（可仅发图片）")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
     fresh_session: bool = Field(
         default=False,
         description="默认 false（使用原 session_id 续聊省 token）；设为 true 强制开新会话重分析",
@@ -83,18 +92,36 @@ class ChatPlanRequest(BaseModel):
 class ApprovePlanRequest(BaseModel):
     plan_content: Optional[str] = Field(default=None)
     extra_instructions: str = Field(default="")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
     selftest_mode: Optional[SelftestMode] = Field(default=None)
     test_command: Optional[str] = Field(default=None)
+    implement_engine: Optional[str] = Field(
+        default=None, description="可选：批准时顺便指定编码阶段引擎（claude/agy/codex/mock）"
+    )
+    implement_model: Optional[str] = Field(
+        default=None, description="可选：批准时顺便指定编码阶段模型名"
+    )
 
 
 class RejectPlanRequest(BaseModel):
-    feedback: str = Field(..., min_length=1, description="纠偏意见（默认续聊修订方案）")
+    feedback: str = Field(default="", description="纠偏意见（默认续聊修订方案，可仅发图片）")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
     fresh_session: bool = Field(default=False)
 
 
 class ConfirmSelftestRequest(BaseModel):
     evidence_note: str = Field(
-        ..., min_length=1, description="人工自测记录与证据（页面入口、操作、核对结果）"
+        default="", description="人工自测记录与证据（页面入口、操作、核对结果，可仅附截图）"
+    )
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
     )
     passed: bool = Field(default=True, description="true=进入审查；false=打回编码修复")
     fresh_session: bool = Field(
@@ -106,6 +133,10 @@ class ConfirmSelftestRequest(BaseModel):
 class ReviewDecisionRequest(BaseModel):
     decision: str = Field(..., pattern="^(fix|ignore)$", description="fix=打回编码修复；ignore=忽略继续起草MR")
     note: str = Field(default="", description="补充说明或要求修复的重点")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
     fresh_session: bool = Field(
         default=True,
         description="跨阶段打回默认开新会话（Fresh Context），取消勾选可强行续聊原编码会话",
@@ -137,9 +168,19 @@ class ApproveMrRequest(BaseModel):
 class RetryStageRequest(BaseModel):
     stage: Optional[str] = Field(default=None)
     feedback: str = Field(default="")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
     resume_session: bool = Field(
         default=True,
         description="是否在有历史 session_id 时优先续聊",
+    )
+    engine: Optional[str] = Field(
+        default=None, description="可选：本次重跑前切换该阶段 AI 引擎（claude/agy/codex/mock）"
+    )
+    model: Optional[str] = Field(
+        default=None, description="可选：本次重跑前切换该阶段模型名"
     )
 
 
@@ -192,6 +233,10 @@ class SendProductInquiryRequest(BaseModel):
 class AbsorbProductReplyRequest(BaseModel):
     reply_ids: Optional[List[str]] = Field(default=None, description="可选：指定吸收哪些回复消息 ID，不传则吸收全部未消费回复")
     extra_note: str = Field(default="", description="附加给 AI 续聊方案的补充说明")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
 
 
 class MrWatchFixRequest(BaseModel):
@@ -199,6 +244,10 @@ class MrWatchFixRequest(BaseModel):
         default=None, description="可选：指定按哪些评审评论 note_id 修复，不传则按全部待处理评论修复"
     )
     extra_note: str = Field(default="", description="补充给修复代理的说明")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
     fresh_session: bool = Field(default=True, description="MR 评审修复默认开新会话（Fresh Context）")
     override_escalation: bool = Field(
         default=False,
@@ -221,6 +270,10 @@ class RaiseBudgetRequest(BaseModel):
     stage_tool_calls: Optional[Dict[str, int]] = Field(
         default=None,
         description="可选：按阶段覆盖工具调用轮次上限（0 表示不限）",
+    )
+    stage_engines: Optional[Dict[str, Dict[str, str]]] = Field(
+        default=None,
+        description="可选：按阶段覆盖 AI 引擎与模型名，如 {'implement': {'engine': 'codex', 'model': ''}}",
     )
 
 

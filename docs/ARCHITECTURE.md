@@ -1,0 +1,221 @@
+# mt-pipeline 系统架构与运行模型
+
+本文档说明 `mt-pipeline` 当前的整体架构、状态机流转、进程/线程执行模型、持久化布局与核心安全护栏，便于快速理解系统运行方式与后续演进方向。
+
+---
+
+## 1. 总体系统架构
+
+```mermaid
+flowchart TB
+  subgraph UI["交互入口层（双端等效控制）"]
+    WEB["Web 控制台 (web/index.html + app.js)\nSSE 实时轨迹 · 双闸门审批 · 贴图回复"]
+    READER["极简全文阅读页\nGET /api/tasks/{id}/docs/{kind}"]
+    DT_GRP["钉钉专属控制群\n左侧自定义机器人 Webhook 回复\n右侧用户指令/引用/贴图"]
+  end
+
+  subgraph CTRL["控制面（单进程 FastAPI / uvicorn :18900）"]
+    API["REST API + SSE 推流\nmt_pipeline/app.py"]
+    BUS["内存事件总线 TaskEventBus\n实时广播 progress / state"]
+    DB[("SQLite 数据库\ndata/mt_pipeline.db\n6 张核心表")]
+    POLLERS["0 AI 额度后台常驻轮询线程\n• DingTalkControlPoller (15s)\n• ProductQAPoller (5m)\n• MrWatchPoller (5m)"]
+    QUOTA["AI 套餐额度缓存\nQuotaService (只读)"]
+  end
+
+  subgraph EXEC["编排与执行层（进程内后台线程 + 无头子进程）"]
+    RUNNER["PipelineRunner\n每任务 1 个 daemon 线程 mt-task-{id}"]
+    ENG["多引擎无头执行器 engines.py\nsubprocess.Popen(stdout=PIPE)\nclaude / agy / codex / mock"]
+    GATES["确定性门禁 gates.py\nbuild-queue 构建锁 · PoW · 范围漂移 · 冲突预警"]
+    POOL["独立仓库池 RepoPoolManager\n多槽位锁 · 脏仓保护 · 分支准备"]
+    WS["任务产物工作区 TaskWorkspace\ndocs/ · sql/pending/ · evidence/"]
+  end
+
+  subgraph EXT["外部工具与平台"]
+    ZT["禅道 API\n拉单 / 待办池 / 写备注"]
+    GL["GitLab / mr-create.sh\n干跑预检 / 提 MR / 拉评审评论"]
+    DWS["钉钉 dws-wrapper + Webhook\n群消息拉取 / 截图下载 / 产品群沟通"]
+    CLIS["本地 AI CLI\nclaude · agy · codex"]
+  end
+
+  WEB <-->|HTTP / SSE| API
+  READER -->|HTTP| API
+  DT_GRP <-->|Webhook 发 / dws 拉| POLLERS
+  POLLERS --> RUNNER
+  API --> DB
+  API --> RUNNER
+  API --> QUOTA
+  API --> BUS
+  BUS --> WEB
+
+  RUNNER --> DB
+  RUNNER --> POOL
+  RUNNER --> WS
+  RUNNER --> GATES
+  RUNNER --> ENG
+  RUNNER -->|状态通知 & 增量回复| DWS
+
+  ENG --> CLIS
+  POOL --> GL
+  RUNNER --> ZT
+  POLLERS --> GL
+  POLLERS --> DWS
+```
+
+---
+
+## 2. 八阶段状态机与双人工闸门
+
+系统围绕 **8 个阶段** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道）严格受闸门 B 人工二次确认把关。
+
+```mermaid
+flowchart LR
+  S0(["录单 / 禅道待办池"]) --> S1["1. INTAKE\n拉禅道 · 锁干净槽位 · 建工作区"]
+  S1 --> S2["2. ANALYZE\n只读扫库写 plan.md\n拆分技术/业务问题"]
+  S2 --> GA{{"🛑 闸门 A\nWAIT_PLAN_APPROVAL"}}
+
+  GA -->|"续聊 / 贴图 / 新会话 / 吸收产品回复"| S2
+  GA -->|"批准方案 (可切编码引擎/自测模式)"| S3["3. IMPLEMENT\n切分支 · 编码写单测"]
+
+  S3 --> S4["4. BUILD_TEST\n全局 BUILD 锁编译与单测\n失败自动修最多 2 轮"]
+  S4 -->|"第1轮续聊 / 第2轮起新会话"| S3
+  S4 --> S5["5. SELFTEST\nunit_only / auto_local / manual_local"]
+
+  S5 -->|"manual_local 模式"| GM{{"🧪 人工自测\nWAIT_MANUAL_SELFTEST"}}
+  GM -->|"打回修复 (Fresh Context)"| S3
+  GM -->|"确认通过"| S6
+
+  S5 -->|"unit_only / auto_local 通过"| S6["6. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
+  S6 -->|"命中 P0 / 需求缺失 / 越界阻断"| GR{{"🔍 审查决策\nWAIT_REVIEW_DECISION"}}
+  GR -->|"按审查修复 (Fresh Context)"| S3
+  GR -->|"确认忽略"| S7
+
+  S6 -->|"审查通过 (PASS)"| S7["7. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
+  S7 --> GB{{"🛑 闸门 B\nWAIT_MR_APPROVAL\n交付证明 PoW + 逐文件勾选"}}
+
+  GB -->|"批准交付"| S8["8. DELIVER\n执行 mr-create.sh\npush + 建 MR + 写禅道"]
+  S8 --> DONE(["DELIVERED 已交付"])
+
+  DONE -.->|"MR Watch 0 额度轮询\nchanges-requested 批量打包"| S3
+```
+
+---
+
+## 3. 进程与线程运行模型（为什么重启 `./run.sh` 会中断运行中的任务？）
+
+> **核心结论**：当前 `mt-pipeline` 采用 **单进程内嵌编排模型**（`uvicorn` 主进程直接持有执行线程与子进程管道），而不是「独立常驻 Worker + Web 控制面解耦」架构。
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as 用户 (网页 / 钉钉群)
+  participant UV as uvicorn 主进程 (app.py)
+  participant TH as 编排线程 mt-task-{id} (daemon=True)
+  participant SUB as AI 子进程 (claude/agy/codex)
+  participant DB as SQLite & 磁盘日志
+
+  U->>UV: 触发执行 (如 #10001 修复 / 批准)
+  UV->>TH: PipelineRunner._spawn() 启动守护线程
+  TH->>DB: 写入 step_runs (status=RUNNING)
+  TH->>SUB: subprocess.Popen(cmd, stdout=PIPE, stderr=PIPE)
+
+  loop 实时流式消费
+    SUB-->>TH: stream-json 逐行输出 (stdout PIPE)
+    TH->>DB: 写 events.jsonl / 更新 session_id & 增量费用
+    TH-->>UV: EventBus 推送 SSE 进度
+    TH->>TH: 检查工具调用轮次 / 费用硬熔断 / 取消信号
+  end
+
+  Note over UV,SUB: ⚠️ 若此时重启 ./run.sh 杀死 uvicorn 主进程：
+  Note over TH: 1) daemon 线程立即销毁，_active_tasks 内存表清空
+  Note over SUB: 2) stdout/stderr PIPE 断开，AI 子进程中断或失联
+  Note over DB: 3) 即使 AI 曾写完半截代码，推进下一阶段 (BUILD_TEST→REVIEW) 与发通知的编排线程已死
+  Note over UV: 4) 新 uvicorn 重启后只能看到 DB 里残留 RUNNING，但无句柄可接回，标记「进程已失联」
+```
+
+### 3.1 当前单进程模型的构成
+1. **主进程（`uvicorn mt_pipeline.app:app`）**：提供 HTTP API、静态控制台、极简阅读页与 SSE 推流。
+2. **3 个后台 0 额度轮询守护线程**（随 FastAPI `lifespan` 启停，纯只读外部状态）：
+   - `mt-dingtalk-control-poller`：每 15 秒轮询钉钉控制群新消息并路由指令；
+   - `mt-product-qa-poller`：每 5 分钟轮询产品专项群/私聊回复并自动吸收；
+   - `mt-mr-watch-poller`：每 5 分钟轮询已交付任务的 GitLab MR 评审意见。
+3. **每任务编排线程（`mt-task-{id}`，`daemon=True`）**：
+   - 由 `PipelineRunner._spawn()` 在 `uvicorn` 进程内创建并登记到内存字典 `self._active_tasks`；
+   - 通过 `subprocess.Popen(..., stdout=subprocess.PIPE)` 同步读取 AI CLI 的 `stream-json` 输出，负责：落盘轨迹、提取 `session_id`、实时费用/工具调用次数熔断、串联后续阶段与发送钉钉通知。
+
+### 3.2 为什么重启会中断 & 未来如何演进为“热重启不断任务”
+- **当前边界**：重启 `./run.sh` 前必须确认所有任务处于空闲/等待人工决策状态（`is_running == false`）；一旦在执行中途重启，内存中的 `_active_tasks` 与管道会断开，重启后页面显示「进程已失联，点右侧复位」。
+- **后续演进方向（控制面 / 执行面解耦）**：
+  - 将 `run_engine` 拆为独立进程组（`start_new_session=True`）或独立 `mt-worker` 守护进程；
+  - AI CLI 的 `stdout` 直接重定向到磁盘 `raw.jsonl`，由轻量 wrapper 进程写 `pid` / `exit_code` 状态文件并负责阶段推进；
+  - Web 控制面（`uvicorn`）仅 `tail` 磁盘文件与读 SQLite 状态——重启 Web/钉钉接入层代码时，正在运行的 AI 编码子进程零中断，重启后自动重新挂载展示实时轨迹。
+
+---
+
+## 4. 代码模块地图
+
+| 模块 | 职责 |
+|---|---|
+| `mt_pipeline/app.py` | FastAPI 应用入口、生命周期管理、全部 REST/SSE API、图片附件上传/读取、极简全文阅读页 `GET /api/tasks/{id}/docs/{kind}`、会话轮次统计 |
+| `mt_pipeline/runner.py` | 8 阶段流水线核心状态机编排器、跨阶段 Fresh Context 切换、预算熔断校验、节点摘要通知 |
+| `mt_pipeline/engines.py` | 多引擎（`claude` / `agy` / `codex` / `mock`）无头命令行构造、流式输出解析、`--resume` 增量费用水位去重、熔断与取消控制 |
+| `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁、Maven/Gradle 命令推断、Surefire 解析、交付证明（PoW）、范围漂移预检、跨单改同文件冲突预警 |
+| `mt_pipeline/db.py` | SQLite 持久化层与在线列迁移（`tasks`, `repo_slots`, `step_runs`, `task_events`, `task_messages`, `product_inquiries`） |
+| `mt_pipeline/models.py` | 状态枚举 `TaskStatus` 与全部 API Pydantic 请求契约 |
+| `mt_pipeline/config.py` | YAML 配置模型（`projects` 契约、`engines`、`pipeline`、`dingtalk_control`、`product_qa`、`mr_watch`、`quotas`、`repo_pool`） |
+| `mt_pipeline/prompts.py` | 各阶段提示词模板（防失忆历史注入、项目契约注入、审查需求覆盖对照、跨阶段 Fresh Context 修复包） |
+| `mt_pipeline/repo_pool.py` | 独立克隆仓库池管理、空闲干净槽位分配、忽略工具文件列表、分支创建与脏仓保护 |
+| `mt_pipeline/workspace.py` | 任务产物目录（`docs/`、`sql/pending/`、`evidence/`、`handoff/`）初始化与快照读取 |
+| `mt_pipeline/dingtalk_bot.py` | 钉钉专属控制群 0 额度轮询引擎、指令解析、`@机器人` 前缀剥离、按章节分段发送全文、全维度调预算/切引擎/选产品/吸收回复 |
+| `mt_pipeline/notifier.py` | 通知投递适配器：自定义群机器人 Webhook（含 HMAC-SHA256 加签）、`dws-wrapper` 群消息/文件、兼容通知脚本 |
+| `mt_pipeline/product_qa.py` | 方案技术/业务问题自动拆分、钉钉项目表查产品/测试、建专项群/私聊发送与 5 分钟轮询防串单回读 |
+| `mt_pipeline/mr_watch.py` | GitLab MR 评审意见（`changes-requested`）0 额度轮询、多评论批量打包、静默防抖与 `max_retries`/`escalateAfter` 熔断升级 |
+| `mt_pipeline/mr_deliver.py` | `mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
+| `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
+| `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI 套餐额度只读缓存查询 |
+| `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播 |
+| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify`、折叠预览栏、全回复框贴图组件、引擎/预算一体弹窗） |
+
+---
+
+## 5. 数据持久化与目录布局
+
+```text
+mt/
+├── config.yaml                      # 本机私有配置（已 gitignore）
+├── config.example.yaml              # 脱敏配置模板
+├── data/
+│   ├── mt_pipeline.db               # SQLite 主库（6 张表）
+│   ├── dingtalk_control_state.json  # 控制群轮询游标与已消费 msg_id 去重集
+│   ├── server.log                   # uvicorn 运行日志
+│   └── logs/
+│       ├── task-{id}-{stage}-{run}.log           # 引擎原始 stdout/stderr 日志
+│       └── task-{id}-{stage}-{run}.events.jsonl  # 结构化实时轨迹事件
+└── ~/agent-workspace/tasks/{zentao_id}-{slug}/   # 任务业务产物（独立于业务代码仓）
+    ├── docs/
+    │   ├── zentao.md                # 工单原文与补充说明
+    │   ├── plan.md                  # 实施方案（闸门 A 审批对象）
+    │   ├── implement-report.md      # 编码实现报告
+    │   ├── build-test-report.md     # 编译与单测硬门禁报告
+    │   ├── selftest-report.md       # 自测报告
+    │   ├── code-review.md           # 独立代码审查与需求覆盖对照
+    │   └── mr-draft.json            # Commit/MR/禅道备注草稿与建议文件清单
+    ├── sql/pending/                 # 待人工审核/执行的 DDL/DML 脚本
+    └── evidence/                    # 截图证据与聊天/钉钉上传的图片附件
+```
+
+---
+
+## 6. 核心工程护栏设计
+
+1. **会话与上下文治理**：
+   - 同阶段小微调（闸门 A 续聊、第 1 轮构建失败）走 `--resume` 省额度；
+   - 跨阶段打回（审查 P0 阻断、人工自测打回、MR 评审修复、第 2 轮构建失败）默认切 **Fresh Context**，避免长会话上下文腐化；
+   - 方案讨论按 `step_runs` 真实 `session_id` 精确统计「第 X 次会话 · 第 Y 轮」，开启新会话后腐化提示立即清零；
+   - 按任务/阶段动态切换不同 AI 引擎（如 `claude` → `codex`/`agy`）时，自动清理该阶段旧 `session_id` 防止跨 CLI 恢复冲突。
+2. **多层成本与行为熔断**：
+   - 单任务累计总预算上限 + 单阶段单轮费用上限（`--max-budget-usd`）+ 单阶段工具调用轮次上限；
+   - `--resume` 续聊通过会话成本水位做增量差值计费，避免重复累加历史会话费用；
+   - 网页与钉钉群均支持随时微调预算、设为不限或切换引擎。
+3. **钉钉群控双向分离**：
+   - **发消息**：优先走群自定义机器人 Webhook，全部显示在群左侧机器人气泡，且续聊完成时直接推送 AI 本轮增量回复（不重复刷方案开头静态摘要）；长文档由左侧机器人按章节分段发送并附极简排版阅读页链接；
+   - **收指令**：通过 `dws-wrapper` 只读轮询群主本人消息，自动跳过机器人前缀、已发送消息 ID 与文件消息，并自动剥离引用机器人时钉钉附带的 `@机器人名` 前缀。

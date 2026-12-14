@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +41,7 @@ class EngineResult:
     tool_calls: int = 0
     budget_exceeded: bool = False
     fuse_reason: str = ""
+    assistant_chunks: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -46,6 +49,29 @@ class TupleCommand:
     cmd: List[str]
     display: str
     engine: str
+
+
+_QUOTA_ERROR_PATTERNS = (
+    re.compile(r"you['’]?ve hit your [^\n]{0,40}limit", re.IGNORECASE),
+    re.compile(r"hit your (?:usage |5-hour |weekly |daily )?limit", re.IGNORECASE),
+    re.compile(r"credit balance is too low", re.IGNORECASE),
+    re.compile(r"\b(?:insufficient_quota|rate_limit_error|overloaded_error)\b", re.IGNORECASE),
+    re.compile(r"quota exceeded|too many requests|resource_exhausted", re.IGNORECASE),
+)
+
+
+def detect_quota_or_rate_limit_error(text: str) -> str:
+    """检测 AI CLI 在退出码为 0 时直接输出的限额/限流报错短文本，防止误覆盖已有方案/报告。"""
+    s = (text or "").strip()
+    if not s or len(s) > 600:
+        return ""
+    # 正经 Markdown 文档包含章节标题时不做误杀
+    if re.search(r"(?m)^#{1,3}\s+", s):
+        return ""
+    for pat in _QUOTA_ERROR_PATTERNS:
+        if pat.search(s):
+            return s[:240]
+    return ""
 
 
 def _ts() -> str:
@@ -99,7 +125,16 @@ def build_engine_command(
             cmd.extend(["--max-budget-usd", f"{cli_budget:.4g}"])
         if engine_cfg.readonly:
             tools = engine_cfg.allowed_tools or DEFAULT_CLAUDE_READONLY_TOOLS
-            cmd.extend(["--permission-mode", "plan", "--allowedTools", tools])
+            cmd.extend(
+                [
+                    "--permission-mode",
+                    "plan",
+                    "--allowedTools",
+                    tools,
+                    "--disallowedTools",
+                    "ExitPlanMode,EnterPlanMode",
+                ]
+            )
         else:
             tools = engine_cfg.allowed_tools or DEFAULT_CLAUDE_WRITE_TOOLS
             cmd.extend(["--permission-mode", "acceptEdits", "--allowedTools", tools])
@@ -119,7 +154,7 @@ def build_engine_command(
         cmd.append("--dangerously-skip-permissions")
         for d in extra_dirs:
             cmd.extend(["--add-dir", d])
-        cmd.extend(["--output-format", "json"])
+        cmd.extend(["--output-format", "stream-json"])
         cmd.extend(extra)
         cmd.extend(["--print", prompt])
         display = _redact_prompt_in_cmd(cmd, prompt_idx=len(cmd) - 1)
@@ -160,10 +195,75 @@ def _redact_prompt_in_cmd(cmd: List[str], prompt_idx: int) -> str:
     return " ".join(shlex.quote(x) for x in shown)
 
 
+def _shorten_path_for_log(raw: str) -> str:
+    s = str(raw or "").strip()
+    if len(s) <= 55:
+        return s
+    parts = [p for p in s.replace("\\", "/").split("/") if p]
+    if len(parts) >= 4:
+        return "…/" + "/".join(parts[-3:])
+    return s[:90]
+
+
+def _detect_command_context_tag(cmd_text: str) -> str:
+    """根据命令特征自动识别当前测试/操作场景标签（通用关键词，不含敏感硬编码）。"""
+    low = (cmd_text or "").lower()
+    if any(k in low for k in ("adb ", "/adb", "adb\t", "screencap", "uiautomator", "am start", "pm install", "logcat")):
+        if "dt50" in low:
+            return "[PDA真机 · DT50] "
+        if "dt40" in low:
+            return "[PDA真机 · DT40] "
+        return "[PDA真机] "
+    if any(k in low for k in ("playwright", "chromium", "chrome", "puppeteer", "selenium")):
+        return "[PC浏览器] "
+    if any(k in low for k in ("trade-cloud-local", "systemctl --user", "127.0.0.1:", "localhost:", "curl ")):
+        return "[本地服务/接口] "
+    if any(k in low for k in ("gradlew", "mvn ", "pytest", "npm run", "pnpm ")):
+        return "[构建/单测] "
+    return ""
+
+
 def _summarize_tool_input(inp: Any) -> str:
     if not isinstance(inp, dict):
         return str(inp)[:90]
-    for k in ("file_path", "path", "command", "pattern", "query", "symbol", "url"):
+    # 1. update_focus：直接提炼当前焦点
+    if inp.get("focus") and isinstance(inp.get("focus"), str):
+        return f"🎯 {inp['focus'].strip()[:110]}"
+    # 2. update_steps：统计完成进度并提取正在执行的步骤（避免截断在已完成的旧步骤上）
+    steps = inp.get("steps")
+    if isinstance(steps, list) and steps:
+        total = len(steps)
+        done = sum(1 for s in steps if isinstance(s, dict) and s.get("status") == "done")
+        active = [
+            str(s.get("title") or "").strip()
+            for s in steps
+            if isinstance(s, dict) and s.get("status") == "in_progress" and s.get("title")
+        ]
+        if active:
+            return f"进度 {done}/{total} · 正在：{' / '.join(active)[:95]}"
+        if done == total:
+            return f"进度 {done}/{total} · 全部完成"
+        pending = [
+            str(s.get("title") or "").strip()
+            for s in steps
+            if isinstance(s, dict) and s.get("status") == "pending" and s.get("title")
+        ]
+        if pending:
+            return f"进度 {done}/{total} · 下一步：{pending[0][:85]}"
+    # 3. 命令类工具：优先 toolSummary / description，再拼命令场景标签与首行简摘
+    cmd_val = str(inp.get("CommandLine") or inp.get("command") or "").strip()
+    summary_val = str(inp.get("toolSummary") or inp.get("description") or "").strip()
+    if summary_val or cmd_val:
+        tag = _detect_command_context_tag(f"{summary_val}\n{cmd_val}")
+        if summary_val:
+            return f"{tag}{summary_val[:100]}"
+        first_cmd = " ".join(cmd_val.splitlines()[:2]).strip()
+        return f"{tag}command={first_cmd[:90]}" if "command" in inp else f"{tag}CommandLine={first_cmd[:90]}"
+    # 4. 文件路径类工具：超长路径自动压缩至末尾 3 段
+    for k in ("file_path", "Path", "path", "TargetFile", "SearchPath"):
+        if inp.get(k):
+            return f"{k}={_shorten_path_for_log(str(inp[k]))}"
+    for k in ("pattern", "Pattern", "query", "Query", "symbol", "url", "Url"):
         if inp.get(k):
             return f"{k}={str(inp[k])[:90]}"
     raw = json.dumps(inp, ensure_ascii=False)
@@ -207,7 +307,17 @@ def parse_stream_line(engine: str, line: str) -> Dict[str, Any]:
 
         ev_type = str(obj.get("type") or obj.get("event") or "").lower()
         denials = _format_denials(obj)
-        session_id = str(obj.get("session_id") or obj.get("conversation_id") or "")
+        nested_res = obj.get("result") if isinstance(obj.get("result"), dict) else None
+        nested_step = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else None
+        if nested_res and not denials:
+            denials = _format_denials(nested_res)
+        session_id = str(
+            obj.get("session_id")
+            or obj.get("conversation_id")
+            or (nested_res.get("conversation_id") if nested_res else "")
+            or (nested_step.get("conversation_id") if nested_step else "")
+            or ""
+        )
         cost_usd = float(obj.get("total_cost_usd") or 0.0)
         base_meta: Dict[str, Any] = {}
         if session_id:
@@ -216,6 +326,135 @@ def parse_stream_line(engine: str, line: str) -> Dict[str, Any]:
             base_meta["cost_usd"] = cost_usd
         if denials:
             base_meta["denials"] = denials
+
+        # AGY stream-json: {"event":"init", "conversation_id":..., "init":{...}}
+        if ev_type == "init" and isinstance(obj.get("init"), dict):
+            init_obj = obj["init"]
+            mode_tag = init_obj.get("permission_mode") or ""
+            note = f"agy 会话已就绪{f' ({mode_tag})' if mode_tag else ''}"
+            return {
+                **base_meta,
+                "progress": note,
+                "log_line": f"[系统] {note}",
+                "trace_kind": "system",
+            }
+
+        # AGY stream-json: {"event":"step_update", "step_update":{...}}
+        if ev_type == "step_update" and nested_step is not None:
+            st_type = str(nested_step.get("step_type") or "").strip()
+            st_state = str(nested_step.get("state") or "").upper()
+            st_low = st_type.lower()
+            if st_low in ("user_input", "system_message", ""):
+                return base_meta
+            if st_low == "agent_response":
+                delta = str(nested_step.get("text_delta") or "")
+                if st_state == "DONE":
+                    dur = nested_step.get("duration_seconds")
+                    usage = nested_step.get("usage") if isinstance(nested_step.get("usage"), dict) else {}
+                    out_tok = int(usage.get("output_tokens") or 0)
+                    meta_parts = []
+                    if dur:
+                        meta_parts.append(f"{float(dur):.1f}s")
+                    if out_tok > 0:
+                        meta_parts.append(f"out={out_tok} tok")
+                    meta_txt = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                    # 不覆盖顶部「当前动态」，保留最近一条有意义的焦点/步骤/工具动作
+                    return {
+                        **base_meta,
+                        "log_line": f"[AI] agy 完成本轮思考/决策{meta_txt}",
+                        "trace_kind": "ai_text",
+                    }
+                if delta.strip():
+                    return {
+                        **base_meta,
+                        "progress": f"agy 输出中: {delta.strip()[:90]}",
+                    }
+                return base_meta
+            # 其余 step_type（主要是 step_type="tool"，附带 tool_name + tool_info.parameters / output）
+            t_info = nested_step.get("tool_info") if isinstance(nested_step.get("tool_info"), dict) else {}
+            t_name = str(
+                nested_step.get("tool_name")
+                or t_info.get("name")
+                or st_type
+            ).strip()
+            t_params = t_info.get("parameters") or t_info.get("input") or t_info.get("args")
+            if t_params:
+                param_summary = _summarize_tool_input(t_params)
+            else:
+                fallback_detail = (
+                    nested_step.get("summary")
+                    or nested_step.get("command")
+                    or nested_step.get("path")
+                    or nested_step.get("file_path")
+                    or nested_step.get("query")
+                    or ""
+                )
+                param_summary = str(fallback_detail)[:90]
+            # 对 update_focus / update_steps 给出高亮人话展示，不包在冗长的函数名括号里
+            if t_name == "update_focus" and param_summary:
+                if st_state == "DONE":
+                    return base_meta
+                return {
+                    **base_meta,
+                    "progress": param_summary[:120],
+                    "log_line": f"[进度] {param_summary[:280]}",
+                    "trace_kind": "system",
+                }
+            if t_name == "update_steps" and param_summary:
+                if st_state == "DONE":
+                    return base_meta
+                return {
+                    **base_meta,
+                    "progress": f"📋 {param_summary[:115]}",
+                    "log_line": f"[进度] 📋 {param_summary[:280]}",
+                    "trace_kind": "system",
+                }
+            label = f"{t_name}({param_summary})" if param_summary else t_name
+            if st_state == "DONE":
+                dur = nested_step.get("duration_seconds")
+                dur_txt = f" ({float(dur):.1f}s)" if dur else ""
+                out_brief = str(t_info.get("output") or "").strip().splitlines()[0][:100] if t_info.get("output") else ""
+                ret_text = f"{t_name} → {out_brief}{dur_txt}" if out_brief else f"{label}{dur_txt}"
+                return {
+                    **base_meta,
+                    "log_line": f"[工具返回] {ret_text[:280]}",
+                    "trace_kind": "tool_result",
+                }
+            return {
+                **base_meta,
+                "progress": param_summary[:120] if t_name in ("run_command", "Bash") and param_summary else f"调用工具: {label[:120]}",
+                "log_line": f"[工具] {label[:300]}",
+                "trace_kind": "tool_use",
+            }
+
+        # AGY stream-json final result: {"event":"result", "result":{"status":"SUCCESS","response":...}}
+        if ev_type == "result" and nested_res is not None:
+            if nested_res.get("error"):
+                err = str(nested_res["error"])
+                return {
+                    **base_meta,
+                    "log_line": f"[错误] {err[:300]}",
+                    "progress": f"错误: {err[:100]}",
+                    "is_eof_err": "loadCodeAssist" in err,
+                    "trace_kind": "error",
+                }
+            text = str(nested_res.get("response") or "")
+            dur = nested_res.get("duration_seconds")
+            note = f"收到 agy 回复（{len(text)} 字符"
+            if dur:
+                note += f"，{float(dur):.1f}s"
+            note += "）"
+            if denials:
+                note += f" ⚠️ 存在 {len(denials)} 项权限被拒"
+            return {
+                **base_meta,
+                "final_text": text,
+                "progress": (
+                    f"⚠️ 有 {len(denials)} 项权限被拦截" if denials else "agy 输出已完成"
+                ),
+                "log_line": f"[完成] {note}",
+                "trace_kind": "denial" if denials else "result",
+            }
 
         # Claude result
         if ev_type == "result" and "result" in obj:
@@ -351,6 +590,12 @@ def _extract_engine_text(engine: str, stdout: str) -> str:
                 obj = json.loads(candidate)
                 if isinstance(obj, dict):
                     if engine == "agy":
+                        if isinstance(obj.get("result"), dict):
+                            r_obj = obj["result"]
+                            if r_obj.get("status") == "SUCCESS" and "response" in r_obj:
+                                return str(r_obj["response"])
+                            if "error" in r_obj:
+                                return str(r_obj["error"])
                         if obj.get("status") == "SUCCESS" and "response" in obj:
                             return str(obj["response"])
                         if "error" in obj:
@@ -381,7 +626,7 @@ def _run_mock_stage(
     zentao_id = task["zentao_id"]
     title = task["title"] or f"禅道 {zentao_id}"
     branch = task.get("branch_name") or f"feature/dev/task-{zentao_id}"
-    mock_sid = resume_session_id or f"mock-sid-{stage}-{task['id']}"
+    mock_sid = resume_session_id or f"mock-sid-{stage}-{task['id']}-{uuid.uuid4().hex[:6]}"
 
     if trace_writer:
         trace_writer.emit(
@@ -814,18 +1059,30 @@ def run_engine(
                 break
 
             combined_err = "\n".join(stderr_lines)
+            combined_low = f"{combined_err}\n{final_text}".lower()
+            is_transient_agy_eof = saw_eof_err or any(
+                k in combined_low
+                for k in (
+                    "loadcodeassist",
+                    "eligibility check failed",
+                    ": eof",
+                    "unexpected eof",
+                    "connection reset by peer",
+                    "tls handshake timeout",
+                )
+            )
             if (
                 cmd_info.engine == "agy"
                 and last_rc != 0
-                and (saw_eof_err or "loadCodeAssist" in combined_err)
+                and is_transient_agy_eof
                 and attempt < max_attempts
             ):
-                lf.write(f"[{_ts()}] 检测到 agy loadCodeAssist EOF，10 秒后重试...\n")
+                lf.write(f"[{_ts()}] 检测到 agy 偶发网络/EOF 异常，10 秒后重试...\n")
                 lf.flush()
                 if trace_writer:
-                    trace_writer.emit("system", f"agy 偶发 EOF，10 秒后第 {attempt + 1} 次重试")
+                    trace_writer.emit("system", f"agy 偶发网络/EOF，10 秒后第 {attempt + 1} 次重试")
                 if on_progress:
-                    on_progress(f"agy 偶发 EOF，10 秒后进行第 {attempt + 1} 次重试...")
+                    on_progress(f"agy 偶发网络/EOF，10 秒后进行第 {attempt + 1} 次重试...")
                 time.sleep(10)
                 continue
             break
@@ -837,12 +1094,32 @@ def run_engine(
             if cmd_info.engine in ("claude", "agy")
             else "\n".join(assistant_chunks)
         )
+    # 兜底：Claude 在 plan 模式下若末尾因 ExitPlanMode 不可用仅回了一段短说明，自动取前序实质内容块
+    if (
+        cmd_info.engine == "claude"
+        and assistant_chunks
+        and len(output_text) < 400
+        and re.search(r"ExitPlanMode|上一条消息|最终输出", output_text, re.IGNORECASE)
+    ):
+        for chunk in reversed(assistant_chunks):
+            c_str = chunk.strip()
+            if c_str and c_str != output_text and len(c_str) > len(output_text):
+                output_text = c_str
+                break
+
+    quota_err = detect_quota_or_rate_limit_error(output_text) if last_rc == 0 else ""
+    if quota_err:
+        last_rc = 1
 
     err_summary = ""
     if fuse_reason:
         err_summary = fuse_reason
     elif cancelled:
         err_summary = "已被人工中止"
+    elif quota_err:
+        err_summary = (
+            f"AI 引擎触发额度/限流限制（已保护现有产物不被覆盖，建议切换其他引擎后重跑）：{quota_err}"
+        )
     elif last_rc == 124:
         err_summary = f"引擎执行超时（>{engine_cfg.timeout_sec}s）"
     elif last_rc != 0:
@@ -876,4 +1153,5 @@ def run_engine(
         tool_calls=tool_calls_count,
         budget_exceeded=bool(fuse_reason),
         fuse_reason=fuse_reason,
+        assistant_chunks=list(assistant_chunks),
     )
