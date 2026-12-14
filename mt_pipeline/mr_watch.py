@@ -315,10 +315,11 @@ def evaluate_mr_watch_escalation(
                 )
 
     extra = task.get("extra_context") or {}
+    override_limit = extra.get("max_task_cost_usd_override")
     budget_limit = float(
-        extra.get("max_task_cost_usd_override")
-        or config.pipeline.max_task_cost_usd
-        or 0.0
+        override_limit
+        if override_limit is not None
+        else (config.pipeline.max_task_cost_usd or 0.0)
     )
     spent = float(task.get("total_cost_usd") or 0.0)
     if budget_limit > 0 and spent >= budget_limit:

@@ -94,6 +94,35 @@ def test_parse_review_verdict() -> None:
     assert any("[越界-阻断]" in x and "TestActivity.java" in x for x in v3.issues)
     assert any("[P1]" in x and "提交范围必须收窄" in x for x in v3.issues)
 
+    # 回归：带括号说明的「无（...）」不误计为 P1；缩进二级子项不拆成独立 P2；文末「建议的后续步骤」不吃进 P2
+    nested_md = """PASS_WITH_NOTES
+
+## 代码审查问题清单
+
+**[P0 阻断]**：无
+
+**[P1 高风险]**：无（后端配合改动见上文"缺失-本仓不可验"，需要单独审查）
+
+**[P2 建议]**
+
+1. 英文无 TTS 时 Toast 可能盖住业务提示：`i18n/SystemTtsHelper.java:598-605`
+   - 现象：讯飞和 Google 都不可用时弹 Toast。
+   - 影响：可能延后业务提示。
+   - 建议：降级只响提示音。
+2. Google TTS 初始化失败后不再重试：`i18n/SystemTtsHelper.java:625`
+   - 现象：初始化失败后一直是 true。
+
+建议的后续步骤，每一步都需要你单独确认，我目前都没有执行：
+1. 提交时排除 TestActivity.java。
+2. 单独审查 trade_cloud 分支。
+"""
+    v4 = parse_review_verdict(nested_md)
+    assert v4.p0_count == 0
+    assert v4.p1_count == 0
+    assert v4.p2_count == 2
+    assert len(v4.issues) == 2
+    assert all("现象：" not in x and "后续步骤" not in x and "提交时排除" not in x for x in v4.issues)
+
 
 def test_normalize_gradle_tokens_without_exec_bit(tmp_path: Path) -> None:
     gradlew = tmp_path / "gradlew"

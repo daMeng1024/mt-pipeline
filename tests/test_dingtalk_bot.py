@@ -708,4 +708,19 @@ def test_dingtalk_next_action_hints_review_reply_and_space_tolerance(
     assert res_user == {"username": "mengtian"}
     assert captured_cmds == [["glab", "api", "--hostname", "gitlab.epean.cn", "user"]]
 
+    # 9. max_task_cost_usd_override=0.0（不限）绝不回退为全局默认上限，也不触发 MR 费用熔断
+    from mt_pipeline.mr_watch import evaluate_mr_watch_escalation
+
+    ctx.db.update_task(
+        t_mr["id"],
+        total_cost_usd=15.657,
+        extra_context={"max_task_cost_usd_override": 0.0, "mr_watch": {"enabled": True}},
+    )
+    t_unlim = ctx.db.get_task(t_mr["id"])
+    assert t_unlim is not None
+    esc, esc_reason = evaluate_mr_watch_escalation(cfg, t_unlim, {"fix_rounds": 0})
+    assert esc is False and esc_reason == ""
+    rep_st_unlim = bot.handle_command(text="#18813 状态")
+    assert "/ 不限" in rep_st_unlim
+
     bot.stop()

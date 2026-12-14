@@ -1081,7 +1081,13 @@ class DingTalkControlPoller:
         st_zh = _task_status_label(task)
         running = "是" if self.runner.is_running(tid) else "否"
         extra = task.get("extra_context") or {}
-        lim = float(extra.get("max_task_cost_usd_override") or self.config.pipeline.max_task_cost_usd or 0)
+        override_lim = extra.get("max_task_cost_usd_override")
+        lim = float(
+            override_lim
+            if override_lim is not None
+            else (self.config.pipeline.max_task_cost_usd or 0.0)
+        )
+        lim_text = "不限" if lim <= 0 else f"${lim:.2f}"
         spent = float(task.get("total_cost_usd") or 0)
         events = self.db.list_events(tid, limit=5)
         ev_lines = "\n".join(
@@ -1100,7 +1106,7 @@ class DingTalkControlPoller:
             f"- 项目/仓库：`{task['project']}` / `{task.get('repo_slot') or '-'}`\n"
             f"- 分支：`{task.get('branch_name') or '-'}`\n"
             f"- 引擎：{eng_summary}\n"
-            f"- 费用：${spent:.3f} / ${lim:.2f}{err_part}\n\n"
+            f"- 费用：${spent:.3f} / {lim_text}{err_part}\n\n"
             f"最近事件：\n{ev_lines or '- 暂无'}\n\n"
             f"{format_next_actions_menu(task['status'], task['zentao_id'])}"
         )

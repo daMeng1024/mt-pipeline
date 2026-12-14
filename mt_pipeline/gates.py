@@ -968,7 +968,8 @@ def collect_review_diff_bundle(
 
 
 _EMPTY_ISSUE_RE = re.compile(
-    r"^[：:\-\s*]*[（(]?(?:无|暂无|没有|none|n/a|0\s*项|无阻断|无高风险|无问题|无建议)[）)]?[。.;；\s]*$",
+    r"^[：:\-\s*]*[（(]?(?:无|暂无|没有|none|n/a|0\s*项|无阻断|无高风险|无问题|无建议)"
+    r"(?:[）)]?\s*(?:[（(][^）)]*[）)])?)[。.;；\s]*$",
     re.IGNORECASE,
 )
 
@@ -994,6 +995,7 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
     drift_items: List[str] = []
 
     current_bucket: Optional[str] = None
+    bucket_base_indent: Optional[int] = None
     in_code_block = False
 
     def _bucket_list(bucket: str) -> List[str]:
@@ -1004,6 +1006,8 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
         return p2_items
 
     for raw_ln in txt.splitlines():
+        expanded_ln = raw_ln.expandtabs(2)
+        indent = len(expanded_ln) - len(expanded_ln.lstrip(" "))
         s = raw_ln.strip()
         if s.startswith("```"):
             in_code_block = not in_code_block
@@ -1030,26 +1034,38 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
             lvl = m_tag.group(1).upper()
             after = s[m_tag.end() :].lstrip("*_：: \t-").strip()
             if not after:
-                # 纯分组标题（如 `**[P1 高风险]**`），后续列表项归入该分级
+                # 纯分组标题（如 `**[P1 高风险]**`），后续顶层列表项归入该分级
                 current_bucket = lvl
+                bucket_base_indent = None
             elif _EMPTY_ISSUE_RE.match(after):
-                # 明确写明“无”（如 `**[P0 阻断]** 无。`），计数为 0
+                # 明确写明“无”或“无（补充说明）”，计数为 0
                 current_bucket = None
+                bucket_base_indent = None
             else:
                 # 同一行里直接写了具体问题描述（如 `- [P0 阻断] 空指针风险`）
                 _bucket_list(lvl).append(f"[{lvl}] {_clean_md_line(after)[:180]}")
                 current_bucket = None
+                bucket_base_indent = None
             continue
 
-        # 遇到新的 Markdown 标题或独立粗体小节（如 **补充说明**），结束当前分级分组
-        if s.startswith("#") or (s.startswith("**") and ("说明" in s or "结论" in s or "总结" in s)):
+        # 遇到新的 Markdown 标题、分隔线或独立粗体小节，结束当前分级分组
+        if (
+            s.startswith("#")
+            or re.match(r"^[-*_]{3,}$", s)
+            or (s.startswith("**") and ("说明" in s or "结论" in s or "总结" in s or "步骤" in s))
+        ):
             current_bucket = None
+            bucket_base_indent = None
             continue
 
-        # 3. 处于分级标题分组下时，提取编号列表或无序列表条目
+        # 3. 处于分级标题分组下时，仅提取顶层编号/无序列表条目（跳过缩进二级子项如 现象/影响/建议）
         if current_bucket:
             m_item = re.match(r"^(?:\d+[.)、]|[-*•])\s+(.+)$", s)
             if m_item:
+                if bucket_base_indent is None:
+                    bucket_base_indent = indent
+                if indent > bucket_base_indent:
+                    continue
                 body = m_item.group(1).strip()
                 if body and not _EMPTY_ISSUE_RE.match(body):
                     _bucket_list(current_bucket).append(
@@ -1057,6 +1073,13 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
                     )
             elif _EMPTY_ISSUE_RE.match(s):
                 current_bucket = None
+                bucket_base_indent = None
+            elif indent == 0 and (
+                _bucket_list(current_bucket) or s.endswith(("：", ":"))
+            ):
+                # 顶格普通过渡段落（如「建议的后续步骤，...：」），结束当前分级，避免把后续列表吃进 P2
+                current_bucket = None
+                bucket_base_indent = None
 
     p0 = len(p0_items)
     p1 = len(p1_items)
