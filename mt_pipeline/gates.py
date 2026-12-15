@@ -32,6 +32,34 @@ class BuildTestGateResult:
     summary: str = ""
     output_tail: str = ""
     report_markdown: str = ""
+    resource_blocked: bool = False
+    holder_task_id: str = ""
+    holder_services: str = ""
+
+
+_RESOURCE_BLOCKED_LINE_RE = re.compile(
+    r"task-resource:\s*blocked\b([^\n]*)",
+    re.IGNORECASE,
+)
+
+
+def parse_build_queue_resource_block(
+    output: str, exit_code: int
+) -> Optional[Tuple[str, str]]:
+    """识别 build-queue.sh 因全局 RUN 租约互斥返回的 EXIT=3 锁占用冲突（非代码编译失败）。"""
+    txt = output or ""
+    m = _RESOURCE_BLOCKED_LINE_RE.search(txt)
+    if m:
+        rest = m.group(1) or ""
+        m_holder = re.search(r"\bholder_task=([^\s]+)", rest)
+        m_svcs = re.search(r"\bservices=([^\s]+)", rest)
+        return (
+            (m_holder.group(1).strip() if m_holder else ""),
+            (m_svcs.group(1).strip() if m_svcs else ""),
+        )
+    if exit_code == 3 and "task-resource:" in txt:
+        return "", ""
+    return None
 
 
 @dataclass
@@ -245,11 +273,7 @@ def evaluate_proof_of_work(task: Dict[str, Any], workspace: Any) -> Dict[str, An
     # 2. 自测实证证据
     mode = (task.get("selftest_mode") or "auto_local").lower()
     selftest_md = workspace.read_text(workspace.selftest_report_path)
-    ev_files = (
-        [p.name for p in workspace.evidence_dir.iterdir() if p.is_file()]
-        if (workspace.dir / "evidence").exists()
-        else []
-    )
+    ev_files = [p.name for p in workspace.list_real_evidence_files()]
     if mode == "unit_only":
         items.append(
             {
@@ -844,15 +868,47 @@ def run_build_and_test_gate(
             lf.write(f"\nEXIT={rc}\n")
 
     full_out = "\n".join(collected_lines)
-    tail_out = "\n".join(collected_lines[-60:])
+    tail_slice = collected_lines[-70:]
+    tail_set = set(tail_slice)
+    earlier_err_lines = [
+        ln
+        for ln in collected_lines[:-70]
+        if (
+            "[ERROR]" in ln
+            or "FAILURE" in ln
+            or "error:" in ln
+            or "Failed tests:" in ln
+        )
+        and ln not in tail_set
+    ][:40]
+    tail_out = (
+        "=== 关键编译/单测错误摘录 ===\n"
+        + "\n".join(earlier_err_lines)
+        + "\n\n=== 构建输出尾段 ===\n"
+        + "\n".join(tail_slice)
+        if earlier_err_lines
+        else "\n".join(tail_slice)
+    )
     dur_ms = int((time.monotonic() - t0) * 1000)
     t_run, t_fail, t_err = parse_surefire_counts(full_out)
     if t_run == 0 and is_gradle:
         t_run, t_fail, t_err = parse_gradle_junit_counts(repo_path)
 
+    block_info = parse_build_queue_resource_block(full_out, rc) if rc != 0 else None
+    resource_blocked = block_info is not None
+    holder_task_id = block_info[0] if block_info else ""
+    holder_services = block_info[1] if block_info else ""
+
     passed = rc == 0
     reason = ""
-    if rc != 0:
+    if resource_blocked:
+        holder_desc = f"任务 #{holder_task_id}" if holder_task_id else "其他任务"
+        svc_desc = f"（{holder_services}）" if holder_services else ""
+        reason = (
+            f"全局构建锁冲突：{holder_desc} 的本地服务{svc_desc}正在占用 RUN 租约（RUN 与 BUILD 互斥），"
+            "本次未执行编译且不消耗自动修复轮次；请先停止占用的本地服务后再重跑构建单测"
+        )
+    elif rc != 0:
         reason = f"构建/单测退出码 {rc}"
     elif expect_tests and t_run == 0:
         passed = False
@@ -869,6 +925,8 @@ def run_build_and_test_gate(
             if expect_tests
             else f"编译通过（test-compile, 耗时 {dur_ms // 1000}s）"
         )
+    elif resource_blocked:
+        summary = reason
     else:
         summary = f"构建/单测未通过：{reason}"
 
@@ -877,7 +935,7 @@ def run_build_and_test_gate(
 
     report = (
         "# 编译与单测硬门禁报告（BUILD_TEST）\n\n"
-        f"- 结论：**{'PASS 通过' if passed else 'FAILED 未通过'}**\n"
+        f"- 结论：**{'PASS 通过' if passed else ('BLOCKED 资源锁占用' if resource_blocked else 'FAILED 未通过')}**\n"
         f"- 摘要：{summary}\n"
         f"- 退出码：`{rc}` | 耗时：`{dur_ms / 1000:.1f}s`\n"
         f"- 执行命令：\n\n```bash\n{cmd_display}\n```\n\n"
@@ -896,6 +954,9 @@ def run_build_and_test_gate(
         summary=summary,
         output_tail=tail_out,
         report_markdown=report,
+        resource_blocked=resource_blocked,
+        holder_task_id=holder_task_id,
+        holder_services=holder_services,
     )
 
 

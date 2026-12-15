@@ -20,6 +20,7 @@ from mt_pipeline.dingtalk_bot import format_next_actions_menu
 from mt_pipeline.engines import (
     EngineResult,
     detect_quota_or_rate_limit_error,
+    is_missing_session_error,
     run_engine,
 )
 from mt_pipeline.gates import (
@@ -40,18 +41,25 @@ from mt_pipeline.mr_deliver import (
     run_mr_dry_run,
 )
 from mt_pipeline.mr_watch import (
+    apply_triage_to_comments,
     detect_gitlab_hostname,
     discover_open_mrs,
+    extract_mr_product_questions,
     init_mr_watch_state,
+    mark_watch_fixing_delivered,
+    parse_mr_triage_markdown,
+    strip_triage_json_block,
 )
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.product_qa import (
+    build_mr_product_draft,
     build_product_draft,
     extract_questions_from_plan,
     resolve_product_and_tester,
 )
 from mt_pipeline.prompts import (
     build_analyze_prompt,
+    build_clarify_prompt,
     build_draft_mr_prompt,
     build_fix_build_failure_resume_prompt,
     build_fix_fresh_prompt,
@@ -186,7 +194,23 @@ class PipelineRunner:
     def resolve_stage_engine(
         self, task: Dict[str, Any], stage: str
     ) -> StageEngineConfig:
-        base = self.config.engines.get(stage) or StageEngineConfig()
+        base = self.config.engines.get(stage)
+        if base is None and stage == "clarify":
+            an = self.config.engines.get("analyze")
+            if an is not None:
+                base = an.model_copy(
+                    update={
+                        "readonly": True,
+                        "timeout_sec": min(int(an.timeout_sec or 600), 600),
+                        "max_tool_calls": (
+                            min(int(an.max_tool_calls), 25)
+                            if an.max_tool_calls
+                            else 0
+                        ),
+                    }
+                )
+        if base is None:
+            base = StageEngineConfig()
         overrides = (task.get("engine_overrides") or {}).get(stage)
         if not overrides or not isinstance(overrides, dict):
             return base.model_copy(deep=True)
@@ -238,6 +262,31 @@ class PipelineRunner:
             self._run_to_plan_gate(task_id)
         else:
             self._spawn(task_id, self._run_to_plan_gate)
+
+    def clarify_requirement(
+        self,
+        task_id: int,
+        *,
+        feedback: str = "",
+        also_reanalyze: bool = False,
+        fresh_session: bool = False,
+        sync: bool = False,
+    ) -> None:
+        if sync:
+            self._run_clarify_action(
+                task_id,
+                feedback=feedback,
+                also_reanalyze=also_reanalyze,
+                fresh_session=fresh_session,
+            )
+        else:
+            self._spawn(
+                task_id,
+                self._run_clarify_action,
+                feedback=feedback,
+                also_reanalyze=also_reanalyze,
+                fresh_session=fresh_session,
+            )
 
     def chat_plan(
         self,
@@ -455,10 +504,73 @@ class PipelineRunner:
     def _run_to_plan_gate(self, task_id: int) -> None:
         try:
             self._stage_intake(task_id)
+            self._stage_clarify(task_id, feedback="", resume=False)
             self._stage_analyze(task_id, feedback="", resume=False)
         except Exception as exc:
             task = self.db.get_task(task_id)
             stage = task["current_stage"] if task else "intake"
+            self._fail_task(task_id, stage, str(exc))
+
+    def _run_clarify_action(
+        self,
+        task_id: int,
+        *,
+        feedback: str = "",
+        also_reanalyze: bool = False,
+        fresh_session: bool = False,
+    ) -> None:
+        prev_task = self.db.get_task(task_id)
+        if not prev_task:
+            return
+        prev_status = prev_task.get("status") or TaskStatus.QUEUED.value
+        prev_stage = prev_task.get("current_stage") or "intake"
+        prev_err = prev_task.get("error_message") or ""
+        try:
+            if not prev_task.get("workspace_dir"):
+                self._stage_intake(task_id)
+            self._stage_clarify(
+                task_id, feedback=feedback, resume=(not fresh_session)
+            )
+            if also_reanalyze or prev_status in (
+                TaskStatus.QUEUED.value,
+                TaskStatus.INTAKE.value,
+                TaskStatus.CLARIFYING.value,
+            ) or (prev_status == TaskStatus.FAILED.value and prev_stage in ("intake", "clarify")):
+                self._stage_analyze(
+                    task_id, feedback=feedback, resume=(not fresh_session)
+                )
+            else:
+                # 存量/后续阶段任务仅补跑或刷新需求解读时，不冲掉当前阶段与审批状态
+                self.db.update_task(
+                    task_id,
+                    status=prev_status,
+                    current_stage=prev_stage,
+                    error_message=prev_err,
+                )
+                self._publish_state(task_id)
+        except Exception as exc:
+            if not also_reanalyze and prev_status not in (
+                TaskStatus.QUEUED.value,
+                TaskStatus.INTAKE.value,
+                TaskStatus.CLARIFYING.value,
+                TaskStatus.FAILED.value,
+            ):
+                # 补跑失败不破坏已进入方案/编码/MR草稿/已交付的原状态，仅记事件提示
+                self.db.update_task(
+                    task_id,
+                    status=prev_status,
+                    current_stage=prev_stage,
+                    error_message=prev_err,
+                )
+                self.db.add_event(
+                    task_id,
+                    "CLARIFY_REFRESH_FAILED",
+                    f"刷新需求解读失败（已保留原阶段状态 {prev_status}）：{str(exc)[:300]}",
+                )
+                self._publish_state(task_id)
+                return
+            cur = self.db.get_task(task_id)
+            stage = cur["current_stage"] if cur else "clarify"
             self._fail_task(task_id, stage, str(exc))
 
     def _run_plan_chat(
@@ -545,6 +657,7 @@ class PipelineRunner:
                     resume_prompt=fix_prompt,
                     fresh_session=fresh_session,
                     skip_branch_prepare=True,
+                    retry_reason_label="人工本地自测打回修复",
                 )
                 self._continue_from_build_test(task_id)
                 return
@@ -615,6 +728,7 @@ class PipelineRunner:
                 resume_prompt=fix_prompt,
                 fresh_session=fresh_session,
                 skip_branch_prepare=True,
+                retry_reason_label="独立代码审查打回修复",
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -709,23 +823,51 @@ class PipelineRunner:
                 cost_usd=result.cost_usd,
                 duration_ms=result.duration_ms,
             )
+
+            # 自动解析结构化分流结论回填到 pending_comments（要改 / 不改 / 需问产品）
+            triage_stats_hint = ""
+            try:
+                refreshed_t = self.db.get_task(task_id) or task
+                extra_t = dict(refreshed_t.get("extra_context") or {})
+                watch_t = dict(extra_t.get("mr_watch") or {})
+                pending_t = list(watch_t.get("pending_comments") or [])
+                triage_map = parse_mr_triage_markdown(triage_md, pending_t)
+                if triage_map:
+                    new_pending_t, matched_t = apply_triage_to_comments(pending_t, triage_map)
+                    watch_t["pending_comments"] = new_pending_t
+                    extra_t["mr_watch"] = watch_t
+                    self.db.update_task(task_id, extra_context=extra_t)
+                    cnt_fix = sum(1 for v in triage_map.values() if v.get("decision") == "fix")
+                    cnt_wont = sum(1 for v in triage_map.values() if v.get("decision") == "wontfix")
+                    cnt_ask = sum(
+                        1
+                        for v in triage_map.values()
+                        if v.get("decision") in ("ask_product", "partial_ask")
+                    )
+                    triage_stats_hint = (
+                        f"（结构化分流 {matched_t} 条：建议改 {cnt_fix} · 不改 {cnt_wont} · 需问产品 {cnt_ask}）"
+                    )
+            except Exception:
+                triage_stats_hint = ""
+
             self.db.add_event(
                 task_id,
                 "MR_TRIAGE_DONE",
-                f"已完成 {len(note_ids)} 条 MR 评审意见只读核实（未修改任何代码），等待你确认改哪几条",
+                f"已完成 {len(note_ids)} 条 MR 评审意见只读核实（未修改任何代码）{triage_stats_hint}",
                 {"note_ids": note_ids},
             )
             self._publish_state(task_id)
 
-            preview = triage_md[:2200]
-            if len(triage_md) > 2200:
+            clean_triage = strip_triage_json_block(triage_md) or triage_md
+            preview = clean_triage[:2200]
+            if len(clean_triage) > 2200:
                 preview += "\n\n...(完整依据请回复「看核实」分段阅读或点下方阅读页)"
             self._notify(
                 task_id,
                 f"【MR 评审核实结论（只读）】#{task['zentao_id']} {task['title']}\n"
-                f"已核实 {len(note_ids)} 条评审意见（未修改代码）：\n\n"
+                f"已核实 {len(note_ids)} 条评审意见（未修改代码）{triage_stats_hint}：\n\n"
                 f"{preview}\n\n"
-                f"👉 直接引用本条回复要改的序号或意见（如：`只改 2、3、4、6，1 和 8 不改`），或回复 `3` 全部合并修复\n"
+                f"👉 可前往控制台一键给「不改项」回复并 Resolve、把「需问产品项」发钉钉确认，口径齐后一次性合并修复；或直接引用回复要改的序号\n"
                 f"📄 完整核实报告阅读页：{self._doc_url(task_id, 'mr_triage')}\n"
                 f"控制台：{self._task_url(task_id)}",
             )
@@ -768,6 +910,9 @@ class PipelineRunner:
                 f"开始按 {len(note_ids)} 条 GitLab MR 评审意见合并修复（{mode_tag}，修完将停在闸门 B）",
                 {"note_ids": note_ids},
             )
+            triage_summary = strip_triage_json_block(ws.read_text(ws.mr_triage_path))
+            watch_now = (task.get("extra_context") or {}).get("mr_watch") or {}
+            product_answers = str(watch_now.get("product_answers") or "").strip()
             if fresh_session:
                 fix_prompt = build_fix_fresh_prompt(
                     config=self.config,
@@ -778,18 +923,31 @@ class PipelineRunner:
                     issue_details=comments_text,
                     diff_bundle=diff_bundle,
                     user_note=extra_note,
+                    triage_summary=triage_summary,
+                    product_answers=product_answers,
                 )
             else:
+                triage_part = (
+                    f"\n先前只读核实结论参考：\n{triage_summary[:3500]}\n"
+                    if triage_summary.strip()
+                    else ""
+                )
+                ans_part = (
+                    f"\n产品最新确认口径（必须严格遵守）：\n{product_answers[:3500]}\n"
+                    if product_answers
+                    else ""
+                )
                 note_part = f"\n补充说明：{extra_note.strip()}\n" if extra_note.strip() else ""
                 fix_prompt = (
                     "GitLab MR 收到以下评审意见，请逐条核实并做最小定点修复（不提交、不 push）：\n\n"
-                    f"{comments_text}\n{note_part}"
+                    f"{comments_text}\n{triage_part}{ans_part}{note_part}"
                 )
             self._stage_implement(
                 task_id,
                 resume_prompt=fix_prompt,
                 fresh_session=fresh_session,
                 skip_branch_prepare=True,
+                retry_reason_label=f"GitLab MR 评审意见修复（{len(note_ids)} 条）",
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -812,18 +970,122 @@ class PipelineRunner:
         try:
             if start_stage == "intake":
                 self._stage_intake(task_id)
+                self._stage_clarify(task_id, feedback=feedback, resume=False)
                 self._stage_analyze(task_id, feedback=feedback, resume=False)
+            elif start_stage == "clarify":
+                self._stage_clarify(
+                    task_id, feedback=feedback, resume=resume_session
+                )
+                self._stage_analyze(
+                    task_id, feedback=feedback, resume=resume_session
+                )
             elif start_stage == "analyze":
                 self._stage_analyze(
                     task_id, feedback=feedback, resume=resume_session
                 )
             elif start_stage == "implement":
-                resume_prompt = feedback.strip() if (resume_session and feedback.strip()) else None
-                self._stage_implement(
-                    task_id,
-                    extra_instructions="" if resume_prompt else feedback,
-                    resume_prompt=resume_prompt,
+                extra_ctx = task.get("extra_context") or {}
+                saved_retry = extra_ctx.get("pending_implement_retry")
+                saved_prompt = (
+                    str(saved_retry.get("prompt") or "").strip()
+                    if isinstance(saved_retry, dict)
+                    else ""
                 )
+                fb_clean = feedback.strip()
+                if saved_prompt and (not fb_clean or resume_session):
+                    merged_prompt = (
+                        f"{saved_prompt}\n\n## 本次重跑补充说明\n{fb_clean}\n"
+                        if fb_clean
+                        else saved_prompt
+                    )
+                    label = str(saved_retry.get("reason_label") or "上次定向修复").strip()
+                    self.db.add_event(
+                        task_id,
+                        "IMPLEMENT_RETRY_RESTORED",
+                        f"检测到上次未完成的「{label}」上下文，已自动沿用该修复任务继续重跑",
+                    )
+                    self._stage_implement(
+                        task_id,
+                        resume_prompt=merged_prompt,
+                        fresh_session=bool(saved_retry.get("fresh_session", True)),
+                        skip_branch_prepare=bool(
+                            saved_retry.get("skip_branch_prepare", True)
+                        ),
+                        retry_reason_label=label,
+                    )
+                else:
+                    if saved_prompt:
+                        self._clear_pending_implement_retry(task_id)
+                    ws_cur = self._load_workspace(task)
+                    build_rep = (
+                        ws_cur.read_text(ws_cur.build_test_report_path)
+                        if ws_cur.build_test_report_path.exists()
+                        else ""
+                    )
+                    has_unfixed_build_fail = (
+                        task.get("status") == TaskStatus.FAILED.value
+                        and task.get("current_stage") == "build_test"
+                        and "FAILED 未通过" in build_rep
+                    )
+                    if has_unfixed_build_fail:
+                        repo_p = Path(task["repo_path"])
+                        eng_now = self.resolve_stage_engine(task, "implement")
+                        usable_sid = (
+                            self._resolve_reusable_session_id(
+                                task_id,
+                                stage="implement",
+                                target_engine=eng_now.engine,
+                                raw_sid=(task.get("session_map") or {}).get("implement"),
+                            )
+                            if resume_session
+                            else None
+                        )
+                        if usable_sid:
+                            note_block = (
+                                f"\n\n## 用户补充修复指令（最高优先级）\n{fb_clean}\n"
+                                if fb_clean
+                                else ""
+                            )
+                            fix_p = (
+                                "最新一轮确定性构建/单测门禁（BUILD_TEST）未通过，请基于下方真实构建报告定位并做最小修复（不提交、不 push）：\n\n"
+                                f"{build_rep[-4000:]}{note_block}\n\n"
+                                f"修复完成后请更新 `{ws_cur.implement_report_path}`，流水台将自动重跑 BUILD_TEST。"
+                            )
+                            self._stage_implement(
+                                task_id,
+                                resume_prompt=fix_p,
+                                fresh_session=False,
+                                skip_branch_prepare=True,
+                                retry_reason_label="带构建报错续聊回编码修复",
+                            )
+                        else:
+                            _, diff_b = collect_review_diff_bundle(
+                                repo_p, self.config.git.ignored_untracked, max_chars=12000
+                            )
+                            fix_p = build_fix_fresh_prompt(
+                                config=self.config,
+                                task=task,
+                                workspace=ws_cur,
+                                repo_path=repo_p,
+                                reason_label="构建/单测门禁未通过（回到编码阶段定点修复）",
+                                issue_details=build_rep[-4500:],
+                                diff_bundle=diff_b,
+                                user_note=fb_clean,
+                            )
+                            self._stage_implement(
+                                task_id,
+                                resume_prompt=fix_p,
+                                fresh_session=True,
+                                skip_branch_prepare=True,
+                                retry_reason_label="带构建报错开新会话定点修复",
+                            )
+                    else:
+                        resume_prompt = fb_clean if (resume_session and fb_clean) else None
+                        self._stage_implement(
+                            task_id,
+                            extra_instructions="" if resume_prompt else feedback,
+                            resume_prompt=resume_prompt,
+                        )
                 self._continue_from_build_test(task_id)
             elif start_stage == "build_test":
                 self._continue_from_build_test(task_id)
@@ -946,6 +1208,85 @@ class PipelineRunner:
             )
         return conflicts
 
+    def _clear_stage_session(self, task_id: int, stage: str) -> None:
+        task = self.db.get_task(task_id)
+        if not task:
+            return
+        smap = dict(task.get("session_map") or {})
+        if stage in smap:
+            smap.pop(stage, None)
+            self.db.update_task(task_id, session_map=smap)
+
+    def _resolve_reusable_session_id(
+        self,
+        task_id: int,
+        *,
+        stage: str,
+        target_engine: str,
+        raw_sid: Optional[str],
+    ) -> Optional[str]:
+        """校验 session_map 中的会话 ID 是否属于当前引擎，避免运行中切引擎导致跨引擎续聊报错。"""
+        sid = str(raw_sid or "").strip()
+        if not sid:
+            return None
+        runs = self.db.list_step_runs(task_id)
+        matched = [r for r in runs if str(r.get("session_id") or "").strip() == sid]
+        if not matched:
+            return sid
+        success_runs = [r for r in matched if r.get("status") == "SUCCESS"]
+        owner_run = (
+            min(success_runs, key=lambda r: int(r.get("id") or 0))
+            if success_runs
+            else min(matched, key=lambda r: int(r.get("id") or 0))
+        )
+        owner_engine = str(owner_run.get("engine") or "").strip().lower()
+        target_norm = (target_engine or "").strip().lower()
+        if owner_engine and target_norm and owner_engine != target_norm:
+            self._clear_stage_session(task_id, stage)
+            self.db.add_event(
+                task_id,
+                "SESSION_ENGINE_MISMATCH",
+                f"[{stage}] 检测到旧会话 {sid[:12]} 属于引擎 {owner_engine}，与当前引擎 {target_norm} 不兼容，已自动清理并改用全新会话",
+                {
+                    "stage": stage,
+                    "session_id": sid,
+                    "owner_engine": owner_engine,
+                    "target_engine": target_norm,
+                },
+            )
+            return None
+        return sid
+
+    def _save_pending_implement_retry(
+        self,
+        task_id: int,
+        *,
+        prompt: str,
+        fresh_session: bool,
+        skip_branch_prepare: bool,
+        reason_label: str = "",
+    ) -> None:
+        task = self.db.get_task(task_id)
+        if not task or not prompt.strip():
+            return
+        extra = dict(task.get("extra_context") or {})
+        extra["pending_implement_retry"] = {
+            "prompt": prompt,
+            "fresh_session": bool(fresh_session),
+            "skip_branch_prepare": bool(skip_branch_prepare),
+            "reason_label": reason_label.strip() or "定向修复",
+        }
+        self.db.update_task(task_id, extra_context=extra)
+
+    def _clear_pending_implement_retry(self, task_id: int) -> None:
+        task = self.db.get_task(task_id)
+        if not task:
+            return
+        extra = dict(task.get("extra_context") or {})
+        if "pending_implement_retry" in extra:
+            extra.pop("pending_implement_retry", None)
+            self.db.update_task(task_id, extra_context=extra)
+
     def _execute_ai_step(
         self,
         *,
@@ -992,9 +1333,20 @@ class PipelineRunner:
                 task_id, "progress", {"run_id": run_id, "stage": stage, "summary": msg[:240]}
             )
 
+        def _save_session_if_engine_matches(sid: str) -> None:
+            if not sid:
+                return
+            latest = self.db.get_task(task_id)
+            if not latest:
+                return
+            cur_engine = self.resolve_stage_engine(latest, stage).engine
+            if cur_engine != eng_cfg.engine:
+                return
+            self.db.save_stage_session(task_id, stage, sid)
+
         def _on_session(sid: str) -> None:
             self.db.update_step_run(run_id, session_id=sid)
-            self.db.save_stage_session(task_id, stage, sid)
+            _save_session_if_engine_matches(sid)
 
         prior_session_cost = self._get_session_cost_watermark(
             task_id, resume_session_id
@@ -1021,7 +1373,7 @@ class PipelineRunner:
             prior_session_cost_usd=prior_session_cost,
         )
         if result.session_id:
-            self.db.save_stage_session(task_id, stage, result.session_id)
+            _save_session_if_engine_matches(result.session_id)
             if result.raw_session_cost_usd > 0:
                 self._save_session_cost_watermark(
                     task_id, result.session_id, result.raw_session_cost_usd
@@ -1190,6 +1542,177 @@ class PipelineRunner:
             )
             raise
 
+    def _stage_clarify(
+        self, task_id: int, *, feedback: str = "", resume: bool = False
+    ) -> None:
+        """阶段 2：用几句大白话 + Mermaid 流程图重写产品需求（只读，允许轻查代码术语，自动往下进方案分析）。"""
+        task = self.db.get_task(task_id)
+        assert task is not None
+        ws = self._load_workspace(task)
+        has_git_repo = bool(
+            task.get("repo_path") and (Path(task["repo_path"]) / ".git").exists()
+        )
+        repo_path = (
+            Path(task["repo_path"])
+            if (task.get("repo_path") and Path(task["repo_path"]).exists())
+            else ws.dir
+        )
+
+        self.db.update_task(
+            task_id,
+            status=TaskStatus.CLARIFYING.value,
+            current_stage="clarify",
+            error_message="",
+        )
+        eng_cfg = self.resolve_stage_engine(task, "clarify")
+        eng_cfg.readonly = True
+
+        raw_prev_sid = (task.get("session_map") or {}).get("clarify") if resume else None
+        prev_sid = self._resolve_reusable_session_id(
+            task_id,
+            stage="clarify",
+            target_engine=eng_cfg.engine,
+            raw_sid=raw_prev_sid,
+        )
+        effective_feedback = feedback.strip()
+        if not effective_feedback:
+            prev_sid = None
+
+        prompt = build_clarify_prompt(
+            config=self.config,
+            task=task,
+            workspace=ws,
+            repo_path=repo_path,
+            feedback=effective_feedback,
+        )
+
+        before_dirty = (
+            snapshot_dirty_fingerprint(repo_path, self.config.git.ignored_untracked)
+            if has_git_repo
+            else ""
+        )
+        prev_req_backup = (
+            ws.read_text(ws.requirement_path) if ws.requirement_path.exists() else ""
+        )
+        before_mtime = (
+            ws.requirement_path.stat().st_mtime if ws.requirement_path.exists() else 0.0
+        )
+
+        run_id, result = self._execute_ai_step(
+            task_id=task_id,
+            stage="clarify",
+            eng_cfg=eng_cfg,
+            prompt=prompt,
+            repo_path=repo_path,
+            task=task,
+            workspace=ws,
+            resume_session_id=prev_sid,
+        )
+        if prev_sid and result.exit_code != 0 and is_missing_session_error(
+            f"{result.error_summary}\n{result.output_text}"
+        ):
+            self.db.finish_step_run(
+                run_id,
+                status="FAILED",
+                exit_code=result.exit_code,
+                summary="原需求解读会话不存在或已失效，已自动清理旧会话 ID 并改用全新会话重跑",
+                command=result.command_display,
+                session_id="",
+                cost_usd=result.cost_usd,
+                duration_ms=result.duration_ms,
+            )
+            self._clear_stage_session(task_id, "clarify")
+            self.db.add_event(
+                task_id,
+                "SESSION_RESET_FALLBACK",
+                f"[clarify] 原会话 {prev_sid[:12]} 不存在或已失效，已自动清理并改用全新会话继续",
+            )
+            prev_sid = None
+            run_id, result = self._execute_ai_step(
+                task_id=task_id,
+                stage="clarify",
+                eng_cfg=eng_cfg,
+                prompt=prompt,
+                repo_path=repo_path,
+                task=task,
+                workspace=ws,
+                resume_session_id=None,
+            )
+
+        clean_req = (result.output_text or "").strip()
+        after_mtime = (
+            ws.requirement_path.stat().st_mtime if ws.requirement_path.exists() else 0.0
+        )
+        quota_in_req = detect_quota_or_rate_limit_error(
+            clean_req
+        ) or detect_quota_or_rate_limit_error(
+            ws.read_text(ws.requirement_path) if after_mtime > before_mtime else ""
+        )
+        if result.exit_code != 0 or quota_in_req:
+            if after_mtime > before_mtime and prev_req_backup.strip():
+                ws.write_text(ws.requirement_path, prev_req_backup)
+            if quota_in_req and result.exit_code == 0:
+                result.exit_code = 1
+                result.error_summary = (
+                    f"AI 引擎触发额度/限流限制（已保留原需求解读不被覆盖）：{quota_in_req}"
+                )
+            self._assert_ai_stage_ok(
+                stage="clarify",
+                run_id=run_id,
+                result=result,
+                report_text="",
+                require_non_empty=True,
+            )
+
+        if after_mtime <= before_mtime and clean_req:
+            if (
+                len(prev_req_backup.strip()) >= 150
+                and len(clean_req) < 60
+                and "#" not in clean_req
+            ):
+                result.exit_code = 1
+                result.error_summary = (
+                    f"AI 返回需求解读内容异常过短（{len(clean_req)}字），已保护原 docs/requirement.md 不被覆盖：{clean_req}"
+                )
+            else:
+                ws.write_text(ws.requirement_path, clean_req + "\n")
+
+        req_final = ws.read_text(ws.requirement_path)
+        self._assert_ai_stage_ok(
+            stage="clarify",
+            run_id=run_id,
+            result=result,
+            report_text=req_final,
+            require_non_empty=True,
+        )
+
+        after_dirty = (
+            snapshot_dirty_fingerprint(repo_path, self.config.git.ignored_untracked)
+            if has_git_repo
+            else ""
+        )
+        if has_git_repo and after_dirty != before_dirty:
+            self.db.add_event(
+                task_id,
+                "READONLY_WARN",
+                "检测到只读需求解读阶段工作区文件列表出现变化，请核实仓库状态",
+            )
+
+        cost_tag = f"（${result.cost_usd:.3f}）" if result.cost_usd > 0 else ""
+        summary = f"大白话需求解读与流程图已写入 {ws.requirement_path}{cost_tag}"
+        self.db.finish_step_run(
+            run_id,
+            status="SUCCESS",
+            exit_code=0,
+            summary=summary,
+            command=result.command_display,
+            session_id=result.session_id,
+            cost_usd=result.cost_usd,
+            duration_ms=result.duration_ms,
+        )
+        self.db.add_event(task_id, "CLARIFY_DONE", summary)
+        self._publish_state(task_id)
+
     def _stage_analyze(
         self, task_id: int, *, feedback: str = "", resume: bool = False
     ) -> None:
@@ -1209,7 +1732,13 @@ class PipelineRunner:
         eng_cfg = self.resolve_stage_engine(task, "analyze")
         eng_cfg.readonly = True
 
-        prev_sid = (task.get("session_map") or {}).get("analyze") if resume else None
+        raw_prev_sid = (task.get("session_map") or {}).get("analyze") if resume else None
+        prev_sid = self._resolve_reusable_session_id(
+            task_id,
+            stage="analyze",
+            target_engine=eng_cfg.engine,
+            raw_sid=raw_prev_sid,
+        )
         history_messages = [
             m for m in self.db.list_messages(task_id) if m.get("stage") == "analyze"
         ]
@@ -1267,6 +1796,44 @@ class PipelineRunner:
             workspace=ws,
             resume_session_id=prev_sid,
         )
+        if prev_sid and result.exit_code != 0 and is_missing_session_error(
+            f"{result.error_summary}\n{result.output_text}"
+        ):
+            self.db.finish_step_run(
+                run_id,
+                status="FAILED",
+                exit_code=result.exit_code,
+                summary="原会话不存在或已失效，已自动清理旧会话 ID 并改用全新会话重跑",
+                command=result.command_display,
+                session_id="",
+                cost_usd=result.cost_usd,
+                duration_ms=result.duration_ms,
+            )
+            self._clear_stage_session(task_id, "analyze")
+            self.db.add_event(
+                task_id,
+                "SESSION_RESET_FALLBACK",
+                f"[analyze] 原会话 {prev_sid[:12]} 不存在或已失效，已自动清理并改用全新会话继续",
+            )
+            prev_sid = None
+            prompt = build_analyze_prompt(
+                config=self.config,
+                task=task,
+                workspace=ws,
+                repo_path=repo_path,
+                feedback=effective_feedback,
+                history_messages=history_messages,
+            )
+            run_id, result = self._execute_ai_step(
+                task_id=task_id,
+                stage="analyze",
+                eng_cfg=eng_cfg,
+                prompt=prompt,
+                repo_path=repo_path,
+                task=task,
+                workspace=ws,
+                resume_session_id=None,
+            )
         chat_reply, clean_plan = split_chat_reply_and_plan(result.output_text)
         after_mtime = ws.plan_path.stat().st_mtime if ws.plan_path.exists() else 0.0
 
@@ -1417,12 +1984,18 @@ class PipelineRunner:
             if q_parts:
                 body_text = f"{body_text}\n\n" + "\n\n".join(q_parts)
 
+        req_doc_line = (
+            f"📖 需求解读+流程图：{self._doc_url(task_id, 'requirement')}\n"
+            if ws.requirement_path.exists() and ws.read_text(ws.requirement_path).strip()
+            else ""
+        )
         self._notify(
             task_id,
             f"{card_title}\n"
             f"仓库：{task['repo_slot']} | 引擎：{eng_cfg.engine} | {qa_summary}{conflict_line}\n\n"
             f"{body_text}\n\n"
             f"{format_next_actions_menu(TaskStatus.WAIT_PLAN_APPROVAL.value, task['zentao_id'])}\n"
+            f"{req_doc_line}"
             f"📄 完整方案阅读页：{self._doc_url(task_id, 'plan')}\n"
             f"控制台：{self._task_url(task_id)}",
         )
@@ -1517,6 +2090,111 @@ class PipelineRunner:
             status="DRAFT",
         )
 
+    def prepare_mr_product_inquiry(
+        self,
+        task_id: int,
+        *,
+        note_ids: Optional[List[int]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """为 MR 评审阶段的「需问产品」条目准备产品确认沟通单，优先复用已有产品/测试人与任务专项群。"""
+        task = self.db.get_task(task_id)
+        if not task:
+            return None
+        extra = dict(task.get("extra_context") or {})
+        watch = dict(extra.get("mr_watch") or {})
+        pending = list(watch.get("pending_comments") or [])
+        questions = extract_mr_product_questions(pending, note_ids=note_ids)
+
+        prev_inq = self.db.get_latest_inquiry(task_id)
+        mr_inq_id = watch.get("product_qa_inquiry_id")
+        mr_inq = self.db.get_inquiry(int(mr_inq_id)) if mr_inq_id else None
+
+        # 复用已有人员和专项群；未匹配到产品同事时再查钉钉项目表
+        base_people = mr_inq or prev_inq or {}
+        people: Dict[str, Any] = {
+            "product_source": base_people.get("product_source") or "",
+            "product_name": base_people.get("product_name") or "",
+            "product_user_id": base_people.get("product_user_id") or "",
+            "product_open_id": base_people.get("product_open_id") or "",
+            "product_title": base_people.get("product_title") or "",
+            "tester_name": base_people.get("tester_name") or "",
+            "tester_user_id": base_people.get("tester_user_id") or "",
+        }
+        if not people["product_user_id"] and self.config.product_qa.enabled:
+            resolved = resolve_product_and_tester(self.config, task=task)
+            for k, v in resolved.items():
+                if v and not people.get(k):
+                    people[k] = v
+
+        reused_group_id = str(base_people.get("group_id") or "")
+        reused_group_name = str(base_people.get("group_name") or "")
+        default_channel = (
+            "group"
+            if reused_group_id
+            else (base_people.get("channel") or ("group" if len(questions) >= 2 else "dm"))
+        )
+        draft_title, draft_content, auto_group_name = build_mr_product_draft(
+            zentao_id=task["zentao_id"],
+            title=task.get("title") or "",
+            zentao_url=task.get("zentao_url") or "",
+            questions=questions,
+            channel=default_channel,
+        )
+        final_group_name = reused_group_name or auto_group_name
+
+        if mr_inq and mr_inq.get("status") == "DRAFT":
+            inq = self.db.update_inquiry(
+                mr_inq["id"],
+                channel=mr_inq.get("channel") or default_channel,
+                product_source=people["product_source"],
+                product_name=people["product_name"],
+                product_user_id=people["product_user_id"],
+                product_open_id=people["product_open_id"],
+                product_title=people["product_title"],
+                tester_name=people["tester_name"],
+                tester_user_id=people["tester_user_id"],
+                group_id=mr_inq.get("group_id") or reused_group_id,
+                group_name=mr_inq.get("group_name") or final_group_name,
+                biz_questions=questions,
+                draft_title=draft_title,
+                draft_content=draft_content,
+            )
+        else:
+            # 继承旧沟通单已看过的消息 ID，避免把闸门 A 阶段群内旧回复当成 MR 评审新回复
+            inherited_seen = list((prev_inq or {}).get("seen_msg_ids") or [])
+            inq = self.db.create_inquiry(
+                task_id=task_id,
+                channel=default_channel,
+                product_source=people["product_source"],
+                product_name=people["product_name"],
+                product_user_id=people["product_user_id"],
+                product_open_id=people["product_open_id"],
+                product_title=people["product_title"],
+                tester_name=people["tester_name"],
+                tester_user_id=people["tester_user_id"],
+                group_name=final_group_name,
+                tech_questions=[],
+                biz_questions=questions,
+                draft_title=draft_title,
+                draft_content=draft_content,
+                status="DRAFT",
+            )
+            extra_patch: Dict[str, Any] = {}
+            if reused_group_id:
+                extra_patch["group_id"] = reused_group_id
+            extra_members = list(base_people.get("extra_member_ids") or [])
+            if extra_members:
+                extra_patch["extra_member_ids"] = extra_members
+            if inherited_seen:
+                extra_patch["seen_msg_ids"] = inherited_seen
+            if extra_patch:
+                inq = self.db.update_inquiry(inq["id"], **extra_patch)
+
+        watch["product_qa_inquiry_id"] = inq["id"]
+        extra["mr_watch"] = watch
+        self.db.update_task(task_id, extra_context=extra)
+        return inq
+
     def _stage_implement(
         self,
         task_id: int,
@@ -1525,6 +2203,7 @@ class PipelineRunner:
         resume_prompt: Optional[str] = None,
         fresh_session: bool = False,
         skip_branch_prepare: bool = False,
+        retry_reason_label: str = "",
     ) -> None:
         task = self.db.get_task(task_id)
         assert task is not None
@@ -1560,14 +2239,28 @@ class PipelineRunner:
         eng_cfg.readonly = False
 
         # fresh_session=True 时强制开启全新上下文（不传 --resume）
-        prev_sid = (
+        raw_prev_sid = (
             None
             if fresh_session
             else ((task.get("session_map") or {}).get("implement") if resume_prompt else None)
         )
+        prev_sid = self._resolve_reusable_session_id(
+            task_id,
+            stage="implement",
+            target_engine=eng_cfg.engine,
+            raw_sid=raw_prev_sid,
+        )
         if resume_prompt:
             prompt = resume_prompt
+            self._save_pending_implement_retry(
+                task_id,
+                prompt=resume_prompt,
+                fresh_session=fresh_session,
+                skip_branch_prepare=skip_branch_prepare,
+                reason_label=retry_reason_label,
+            )
         else:
+            self._clear_pending_implement_retry(task_id)
             prompt = build_implement_prompt(
                 config=self.config,
                 task=task,
@@ -1591,6 +2284,35 @@ class PipelineRunner:
             workspace=ws,
             resume_session_id=prev_sid,
         )
+        if prev_sid and result.exit_code != 0 and is_missing_session_error(
+            f"{result.error_summary}\n{result.output_text}"
+        ):
+            self.db.finish_step_run(
+                run_id,
+                status="FAILED",
+                exit_code=result.exit_code,
+                summary="原会话不存在或已失效，已自动清理旧会话 ID 并改用全新会话重跑",
+                command=result.command_display,
+                session_id="",
+                cost_usd=result.cost_usd,
+                duration_ms=result.duration_ms,
+            )
+            self._clear_stage_session(task_id, "implement")
+            self.db.add_event(
+                task_id,
+                "SESSION_RESET_FALLBACK",
+                f"[implement] 原会话 {prev_sid[:12]} 不存在或已失效，已自动清理并改用全新会话继续",
+            )
+            run_id, result = self._execute_ai_step(
+                task_id=task_id,
+                stage="implement",
+                eng_cfg=eng_cfg,
+                prompt=prompt,
+                repo_path=repo_path,
+                task=task,
+                workspace=ws,
+                resume_session_id=None,
+            )
         after_mtime = (
             ws.implement_report_path.stat().st_mtime
             if ws.implement_report_path.exists()
@@ -1606,6 +2328,7 @@ class PipelineRunner:
             report_text=ws.read_text(ws.implement_report_path),
             require_non_empty=True,
         )
+        self._clear_pending_implement_retry(task_id)
 
         touched_files = collect_branch_changed_files(
             repo_path, self.config.git.ignored_untracked
@@ -1693,6 +2416,18 @@ class PipelineRunner:
                 self.db.add_event(task_id, "BUILD_TEST_PASSED", gate_res.summary)
                 return
 
+            if gate_res.resource_blocked:
+                self.db.add_event(
+                    task_id,
+                    "BUILD_TEST_RESOURCE_BLOCKED",
+                    gate_res.summary,
+                    {
+                        "holder_task_id": gate_res.holder_task_id,
+                        "holder_services": gate_res.holder_services,
+                    },
+                )
+                raise RuntimeError(f"[build_test] {gate_res.summary}")
+
             if round_idx < max_fixes:
                 # 第 1 轮失败沿用原编码会话续聊省额度；第 2 轮起自动切换全新上下文跳出思维定式
                 use_fresh = round_idx >= 1
@@ -1731,6 +2466,7 @@ class PipelineRunner:
                     resume_prompt=fix_prompt,
                     fresh_session=use_fresh,
                     skip_branch_prepare=True,
+                    retry_reason_label=f"构建/单测失败修复（第 {round_idx + 1} 轮）",
                 )
                 continue
 
@@ -2219,7 +2955,50 @@ class PipelineRunner:
                 status=TaskStatus.DELIVERED.value,
                 current_stage="deliver",
             )
-            # 交付完成后自动登记 GitLab MR 评审意见 0 额度监听（失败不阻断交付状态）
+            # 交付完成后：将本轮 fixing 状态的已修评论推进为待回复，并自动登记 GitLab MR 评审意见监听
+            delivered_fixed_cnt = 0
+            commit_sha = ""
+            commit_title = ""
+            if task.get("repo_path") and Path(task["repo_path"]).exists():
+                try:
+                    import subprocess as _sp
+
+                    _sha_p = _sp.run(
+                        ["git", "-C", task["repo_path"], "rev-parse", "--short", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                    if _sha_p.returncode == 0:
+                        commit_sha = (_sha_p.stdout or "").strip()
+                    _msg_p = _sp.run(
+                        ["git", "-C", task["repo_path"], "log", "-1", "--pretty=%s"],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                    if _msg_p.returncode == 0:
+                        commit_title = (_msg_p.stdout or "").strip()
+                except Exception:
+                    pass
+
+            refreshed_deliv = self.db.get_task(task_id) or task
+            extra_deliv = dict(refreshed_deliv.get("extra_context") or {})
+            if extra_deliv.get("mr_watch"):
+                updated_w, delivered_fixed_cnt = mark_watch_fixing_delivered(
+                    extra_deliv["mr_watch"],
+                    commit_sha=commit_sha,
+                    commit_title=commit_title,
+                )
+                if delivered_fixed_cnt > 0:
+                    extra_deliv["mr_watch"] = updated_w
+                    self.db.update_task(task_id, extra_context=extra_deliv)
+                    self.db.add_event(
+                        task_id,
+                        "MR_FIX_READY_TO_REPLY",
+                        f"本轮修复已推送（{commit_sha or '最新提交'}），有 {delivered_fixed_cnt} 条已修复评论可在控制台一键批量回复并 Resolve",
+                    )
+
             if self.config.mr_watch.enabled and task.get("repo_path") and task.get("branch_name"):
                 try:
                     proj_path, open_mrs = discover_open_mrs(

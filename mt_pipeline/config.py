@@ -175,6 +175,13 @@ class AppConfig(BaseModel):
     git: GitConfig = Field(default_factory=GitConfig)
     engines: Dict[str, StageEngineConfig] = Field(
         default_factory=lambda: {
+            "clarify": StageEngineConfig(
+                engine="claude",
+                timeout_sec=600,
+                readonly=True,
+                allowed_tools=DEFAULT_CLAUDE_READONLY_TOOLS,
+                max_tool_calls=25,
+            ),
             "analyze": StageEngineConfig(
                 engine="claude",
                 timeout_sec=900,

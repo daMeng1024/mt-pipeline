@@ -59,10 +59,25 @@ def _run_glab_api(
     timeout: int = 25,
     config: Optional[AppConfig] = None,
     hostname: str = "",
+    *,
+    method: str = "GET",
+    raw_fields: Optional[Dict[str, str]] = None,
+    fields: Optional[Dict[str, Any]] = None,
 ) -> Any:
     cmd = ["glab", "api"]
     if hostname:
         cmd.extend(["--hostname", hostname])
+    m = (method or "GET").upper()
+    if m != "GET":
+        cmd.extend(["--method", m])
+    for k, v in (raw_fields or {}).items():
+        cmd.extend(["--raw-field", f"{k}={v}"])
+    for k, v in (fields or {}).items():
+        if isinstance(v, bool):
+            val_str = "true" if v else "false"
+        else:
+            val_str = str(v)
+        cmd.extend(["--field", f"{k}={val_str}"])
     cmd.append(endpoint)
     try:
         proc = subprocess.run(
@@ -73,7 +88,7 @@ def _run_glab_api(
             timeout=timeout,
         )
     except FileNotFoundError as exc:
-        raise MrWatchError("未找到 glab 命令，无法轮询 GitLab MR 评审意见") from exc
+        raise MrWatchError("未找到 glab 命令，无法访问 GitLab MR API") from exc
     except subprocess.TimeoutExpired as exc:
         raise MrWatchError(f"调用 glab api 超时: {endpoint}") from exc
 
@@ -87,6 +102,67 @@ def _run_glab_api(
         return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise MrWatchError(f"glab api 返回非 JSON: {raw[:200]}") from exc
+
+
+def reply_mr_discussion(
+    project_path: str,
+    mr_iid: int,
+    discussion_id: str,
+    body: str,
+    *,
+    resolve: bool = False,
+    config: Optional[AppConfig] = None,
+    hostname: str = "",
+) -> Dict[str, Any]:
+    """向 GitLab MR 指定讨论串回复说明，并可选标记为 Resolved。"""
+    enc_proj = urllib.parse.quote(project_path, safe="")
+    disc_id = (discussion_id or "").strip()
+    reply_text = (body or "").strip()
+    reply_note_id: Optional[int] = None
+    resolved_ok = False
+    resolve_warn = ""
+
+    if reply_text:
+        if disc_id:
+            endpoint = f"projects/{enc_proj}/merge_requests/{int(mr_iid)}/discussions/{disc_id}/notes"
+        else:
+            endpoint = f"projects/{enc_proj}/merge_requests/{int(mr_iid)}/notes"
+        res = _run_glab_api(
+            endpoint,
+            method="POST",
+            raw_fields={"body": reply_text},
+            config=config,
+            hostname=hostname,
+        )
+        if isinstance(res, dict) and res.get("id") is not None:
+            try:
+                reply_note_id = int(res["id"])
+            except (TypeError, ValueError):
+                reply_note_id = None
+
+    if resolve:
+        if disc_id:
+            try:
+                _run_glab_api(
+                    f"projects/{enc_proj}/merge_requests/{int(mr_iid)}/discussions/{disc_id}",
+                    method="PUT",
+                    fields={"resolved": True},
+                    config=config,
+                    hostname=hostname,
+                )
+                resolved_ok = True
+            except MrWatchError as exc:
+                # 普通非可解决讨论（non-resolvable note）在 GitLab 会返回 400，降级为提示不阻断回复结果
+                resolve_warn = f"已回复但标记解决失败（可能为非可解决讨论）：{str(exc)[:160]}"
+        else:
+            resolve_warn = "缺少 discussion_id，仅发送回复未标记解决"
+
+    return {
+        "replied": bool(reply_text),
+        "reply_note_id": reply_note_id,
+        "resolved": resolved_ok,
+        "resolve_warn": resolve_warn,
+    }
 
 
 def get_self_gitlab_username(
@@ -246,6 +322,7 @@ def fetch_mr_review_comments(
                     {
                         "note_id": nid_int,
                         "discussion_id": disc_id,
+                        "resolvable": bool(note.get("resolvable", True)),
                         "mr_iid": iid,
                         "mr_target": target,
                         "mr_url": web_url,
@@ -368,10 +445,232 @@ def format_mr_comments_brief(
     return "\n".join(lines)
 
 
-def format_mr_comments_for_fix(comments: List[Dict[str, Any]]) -> str:
-    """把同一批多条 MR 评审评论按 MR/文件整理成结构化修复清单，一次合并修完。"""
+VALID_TRIAGE_DECISIONS = ("fix", "wontfix", "ask_product", "partial_ask")
+
+
+def _normalize_triage_decision(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if s in VALID_TRIAGE_DECISIONS:
+        return s
+    if any(k in s for k in ("partial", "部分", "交期部分需确认")):
+        return "partial_ask"
+    if any(k in s for k in ("ask", "product", "问产品", "需确认", "等产品")):
+        return "ask_product"
+    if any(k in s for k in ("wontfix", "skip", "不改", "跳过", "误报", "维持现状")):
+        return "wontfix"
+    if any(k in s for k in ("fix", "必改", "建议改", "修改")):
+        return "fix"
+    return "fix"
+
+
+def parse_mr_triage_markdown(
+    triage_md: str,
+    comments: List[Dict[str, Any]],
+) -> Dict[int, Dict[str, Any]]:
+    """从 mr-triage.md 解析结构化核实结论，映射为 {note_id: triage_dict}。
+
+    优先解析末尾 `mr-triage-json` / `json` 代码块；若旧报告不含 JSON 块，则自动降级按编号总览兜底解析。
+    """
+    text = (triage_md or "").strip()
+    if not text or not comments:
+        return {}
+
+    idx_to_nid = {idx: int(c["note_id"]) for idx, c in enumerate(comments, 1) if c.get("note_id") is not None}
+    valid_nids = set(idx_to_nid.values())
+    result: Dict[int, Dict[str, Any]] = {}
+
+    # 1. 优先解析 JSON 块（优先 mr-triage-json，再兼容包含 items 的 json 块）
+    json_blocks = re.findall(r"```(?:mr-triage-json|json)\s*\n([\s\S]*?)```", text, flags=re.IGNORECASE)
+    for block in reversed(json_blocks):
+        try:
+            payload = json.loads(block.strip())
+        except json.JSONDecodeError:
+            continue
+        items = payload.get("items") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
+        if not isinstance(items, list):
+            continue
+        matched_any = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            nid: Optional[int] = None
+            raw_nid = item.get("note_id")
+            if raw_nid is not None:
+                try:
+                    cand = int(raw_nid)
+                    if cand in valid_nids:
+                        nid = cand
+                except (TypeError, ValueError):
+                    nid = None
+            if nid is None and item.get("index") is not None:
+                try:
+                    nid = idx_to_nid.get(int(item["index"]))
+                except (TypeError, ValueError):
+                    nid = None
+            if nid is None:
+                continue
+            matched_any = True
+            decision = _normalize_triage_decision(str(item.get("decision") or ""))
+            dup_raw = item.get("duplicate_of")
+            dup_str = str(dup_raw).strip() if dup_raw not in (None, "", False) else ""
+            result[nid] = {
+                "decision": decision,
+                "summary": str(item.get("summary") or "").strip()[:300],
+                "duplicate_of": dup_str,
+                "reply_draft": str(item.get("reply_draft") or "").strip()[:1000],
+                "product_question": str(item.get("product_question") or "").strip()[:600],
+            }
+        if matched_any:
+            return result
+
+    # 2. 兜底解析旧格式 Markdown 总览（如 `1. [建议不改] ...` / `7. [CLOSED 部分建议不改，CANCELLED 需确认] ...`）
+    overview_lines = text.splitlines()
+    detail_reply_by_idx: Dict[int, str] = {}
+    cur_sec_idx: Optional[int] = None
+    for ln in overview_lines:
+        m_sec = re.match(r"^\s*(?:#{2,4}\s*)?(\d+)[.、)）]\s+\S", ln)
+        if m_sec and "[" not in ln[:20]:
+            cur_sec_idx = int(m_sec.group(1))
+            continue
+        if cur_sec_idx is not None:
+            m_rep = re.search(r'(?:可以这样回复|建议回复|回复审核人)[：:]\s*[“"]([^”"]+)[”"]', ln)
+            if m_rep and cur_sec_idx not in detail_reply_by_idx:
+                detail_reply_by_idx[cur_sec_idx] = m_rep.group(1).strip()
+
+    for ln in overview_lines:
+        m = re.match(r"^\s*(?:[-*]\s*)?(?:\*\*)?(\d+)[.、)）]\s*(?:\*\*)?`?\[([^\]]+)\]`?(?:\*\*)?\s*(.+)$", ln)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        nid = idx_to_nid.get(idx)
+        if nid is None or nid in result:
+            continue
+        tag = m.group(2).strip()
+        summary = re.sub(r"\*\*(.+?)\*\*", r"\1", m.group(3)).strip()
+        has_ask = any(k in tag for k in ("需确认", "问产品", "待确认")) or any(
+            k in summary for k in ("要问产品", "需问产品", "等产品确认", "待产品确认")
+        )
+        has_fix = any(k in tag for k in ("必改", "建议改"))
+        has_wontfix = any(k in tag for k in ("不改", "跳过", "误报"))
+        if has_ask and (has_fix or has_wontfix):
+            decision = "partial_ask"
+        elif has_ask:
+            decision = "ask_product"
+        elif has_wontfix:
+            decision = "wontfix"
+        else:
+            decision = "fix"
+
+        reply_draft = detail_reply_by_idx.get(idx, "")
+        if not reply_draft and decision == "wontfix":
+            reply_draft = f"核实说明：{summary}"
+        prod_q = summary if decision in ("ask_product", "partial_ask") else ""
+        result[nid] = {
+            "decision": decision,
+            "summary": summary[:300],
+            "duplicate_of": "",
+            "reply_draft": reply_draft[:1000],
+            "product_question": prod_q[:600],
+        }
+    return result
+
+
+def strip_triage_json_block(triage_md: str) -> str:
+    """去掉仅供机器解析的 mr-triage-json 代码块，让钉钉预览和阅读更干净。"""
+    cleaned = re.sub(r"\n*```mr-triage-json[\s\S]*?```\s*", "\n", triage_md or "", flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def apply_triage_to_comments(
+    comments: List[Dict[str, Any]],
+    triage_map: Dict[int, Dict[str, Any]],
+    *,
+    triaged_at: str = "",
+) -> Tuple[List[Dict[str, Any]], int]:
+    """将解析出的结构化核实结论回填到对应评论的 `triage` 字段。"""
+    ts = triaged_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    updated: List[Dict[str, Any]] = []
+    matched = 0
+    for c in comments:
+        nc = dict(c)
+        nid = nc.get("note_id")
+        if nid is not None and int(nid) in triage_map:
+            t_info = dict(triage_map[int(nid)])
+            t_info["triaged_at"] = ts
+            nc["triage"] = t_info
+            matched += 1
+        updated.append(nc)
+    return updated, matched
+
+
+def extract_mr_product_questions(
+    comments: List[Dict[str, Any]],
+    *,
+    note_ids: Optional[List[int]] = None,
+) -> List[str]:
+    """从待处理 MR 评论中提取需要向产品确认的问题清单。"""
+    wanted = {int(x) for x in note_ids} if note_ids else None
+    questions: List[str] = []
+    for idx, c in enumerate(comments, 1):
+        nid = c.get("note_id")
+        if wanted is not None and (nid is None or int(nid) not in wanted):
+            continue
+        tr = c.get("triage") if isinstance(c.get("triage"), dict) else {}
+        dec = str(tr.get("decision") or "")
+        if wanted is None and dec not in ("ask_product", "partial_ask"):
+            continue
+        q = str(tr.get("product_question") or tr.get("summary") or "").strip()
+        if not q:
+            body_first = (str(c.get("body") or "").strip().splitlines() or [""])[0][:140]
+            q = f"MR 评审意见（{c.get('author') or '审核人'}）：{body_first}"
+        questions.append(f"[评论 #{idx}] {q}")
+    return questions
+
+
+def mark_watch_fixing_delivered(
+    watch: Dict[str, Any],
+    *,
+    commit_sha: str = "",
+    commit_title: str = "",
+) -> Tuple[Dict[str, Any], int]:
+    """交付推送 MR 后，把本轮 fixing 状态的评论升级为 fixed_pending_reply 并预填回复草稿。"""
+    new_watch = dict(watch or {})
+    handled = [dict(c) for c in (new_watch.get("handled_comments") or [])]
+    sha_part = f"在提交 `{commit_sha}` 中" if commit_sha else ""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    updated_cnt = 0
+    for c in handled:
+        if c.get("resolution_status") != "fixing":
+            continue
+        c["resolution_status"] = "fixed_pending_reply"
+        c["delivered_at"] = now_str
+        if commit_sha:
+            c["fix_commit_sha"] = commit_sha
+        if not str(c.get("reply_draft") or "").strip():
+            tr = c.get("triage") if isinstance(c.get("triage"), dict) else {}
+            tr_reply = str(tr.get("reply_draft") or "").strip()
+            tr_summary = str(tr.get("summary") or "").strip()
+            if tr_reply and str(tr.get("decision") or "") == "fix":
+                c["reply_draft"] = f"已{sha_part}修复：{tr_reply}"
+            elif tr_summary:
+                c["reply_draft"] = f"已{sha_part}按评审意见修复（{tr_summary[:120]}），请复核。"
+            elif commit_title:
+                c["reply_draft"] = f"已{sha_part}修复（{commit_title[:80]}），请复核。"
+            else:
+                c["reply_draft"] = f"已{sha_part}按评审意见修复，请复核。"
+        updated_cnt += 1
+    new_watch["handled_comments"] = handled
+    return new_watch, updated_cnt
+
+
+def format_mr_comments_for_fix(
+    comments: List[Dict[str, Any]],
+    *,
+    include_triage: bool = True,
+) -> str:
+    """把同一批多条 MR 评审评论按 MR/文件整理成结构化清单（带 note_id 与已有核实结论）。"""
     lines: List[str] = [
-        f"本次共聚合 {len(comments)} 条 GitLab MR 评审意见，请一次性核实并合并修复：",
+        f"本次共聚合 {len(comments)} 条 GitLab MR 评审意见，请一次性核实并合并处理：",
         "",
     ]
     for idx, c in enumerate(comments, 1):
@@ -379,10 +678,17 @@ def format_mr_comments_for_fix(comments: List[Dict[str, Any]]) -> str:
         if c.get("file_path"):
             loc = f" `{c['file_path']}" + (f":{c['line']}" if c.get("line") else "") + "`"
         mr_tag = f"!{c.get('mr_iid', '')}({c.get('mr_target', '')})"
+        nid_tag = f" [note_id:{c['note_id']}]" if c.get("note_id") is not None else ""
         lines.append(
-            f"{idx}. [{mr_tag}]{loc} **{c.get('author', '审核人')}** ({c.get('created_at', '')}):\n"
+            f"{idx}. [{mr_tag}]{nid_tag}{loc} **{c.get('author', '审核人')}** ({c.get('created_at', '')}):\n"
             f"   {c.get('body', '').strip()}"
         )
+        if include_triage and isinstance(c.get("triage"), dict):
+            tr = c["triage"]
+            dec = tr.get("decision") or ""
+            summ = str(tr.get("summary") or "").strip()
+            if dec or summ:
+                lines.append(f"   > [只读核实结论: {dec}] {summ}")
     return "\n".join(lines)
 
 
@@ -409,6 +715,8 @@ def init_mr_watch_state(
         "escalate_reason": str(prev.get("escalate_reason") or ""),
         "waiting_quiet_sec": 0,
         "error_message": "",
+        "product_qa_inquiry_id": prev.get("product_qa_inquiry_id"),
+        "product_answers": str(prev.get("product_answers") or ""),
     }
 
 
@@ -648,7 +956,7 @@ class MrReviewPoller:
         if not chosen:
             raise MrWatchError("未匹配到指定的评审评论")
 
-        comments_text = format_mr_comments_for_fix(chosen)
+        comments_text = format_mr_comments_for_fix(chosen, include_triage=False)
         self.runner.triage_mr_comments(
             task_id,
             comments_text=comments_text,
@@ -660,6 +968,171 @@ class MrReviewPoller:
             "ok": True,
             "triage_count": len(chosen),
             "pending_count": len(pending),
+        }
+
+    def sync_triage_from_md(self, task_id: int, triage_md: str) -> Dict[str, Any]:
+        """将 mr-triage.md 解析结果回填到当前待处理评审评论的 triage 字段（零 AI 额度）。"""
+        task = self.db.get_task(task_id)
+        if not task:
+            raise MrWatchError(f"任务 #{task_id} 不存在")
+        extra = dict(task.get("extra_context") or {})
+        watch = dict(extra.get("mr_watch") or {})
+        pending = list(watch.get("pending_comments") or [])
+        triage_map = parse_mr_triage_markdown(triage_md, pending)
+        if not triage_map:
+            return {"ok": True, "matched_count": 0, "mr_watch": watch}
+        new_pending, matched = apply_triage_to_comments(pending, triage_map)
+        watch["pending_comments"] = new_pending
+        extra["mr_watch"] = watch
+        self.db.update_task(task_id, extra_context=extra)
+        return {"ok": True, "matched_count": matched, "mr_watch": watch}
+
+    def reply_and_resolve_comments(
+        self,
+        task_id: int,
+        items: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """人工确认后，单条或批量向 GitLab MR 讨论回复说明并可选标记 Resolved。
+
+        同时支持：
+        - 待处理列表中的「不改/仅解释」评论（回复后按 mark_handled 移入 handled_comments）；
+        - 已修复列表中的「fixed_pending_reply」评论（回复后更新为 fixed_replied）。
+        - 仅本地归档（reply_body 为空且 resolve=False 且 mark_handled=True），不调用 GitLab。
+        """
+        task = self.db.get_task(task_id)
+        if not task:
+            raise MrWatchError(f"任务 #{task_id} 不存在")
+        if not items:
+            raise MrWatchError("请至少选择 1 条评论")
+
+        extra = dict(task.get("extra_context") or {})
+        watch = dict(extra.get("mr_watch") or {})
+        project_path = str(watch.get("project_path") or "").strip()
+        hostname = str(watch.get("hostname") or "").strip() or (
+            detect_gitlab_hostname(task["repo_path"]) if task.get("repo_path") else ""
+        )
+        if not project_path and task.get("repo_path"):
+            project_path = detect_gitlab_project_path(task["repo_path"])
+            watch["project_path"] = project_path
+        if hostname and not watch.get("hostname"):
+            watch["hostname"] = hostname
+
+        pending = [dict(c) for c in (watch.get("pending_comments") or [])]
+        handled = [dict(c) for c in (watch.get("handled_comments") or [])]
+        pending_by_id = {int(c["note_id"]): c for c in pending if c.get("note_id") is not None}
+        handled_by_id = {int(c["note_id"]): c for c in handled if c.get("note_id") is not None}
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        results: List[Dict[str, Any]] = []
+        moved_from_pending: set[int] = set()
+        replied_count = 0
+        resolved_count = 0
+        archived_count = 0
+
+        for req_item in items:
+            nid = int(req_item["note_id"])
+            reply_body = str(req_item.get("reply_body") or "").strip()
+            do_resolve = bool(req_item.get("resolve", True))
+            mark_handled = bool(req_item.get("mark_handled", True))
+
+            in_pending = nid in pending_by_id
+            comment = pending_by_id.get(nid) if in_pending else handled_by_id.get(nid)
+            if not comment:
+                results.append(
+                    {"note_id": nid, "ok": False, "error": f"未找到评论 note_id={nid}"}
+                )
+                continue
+
+            api_res = {"replied": False, "reply_note_id": None, "resolved": False, "resolve_warn": ""}
+            if reply_body or do_resolve:
+                if not project_path or not comment.get("mr_iid"):
+                    results.append(
+                        {
+                            "note_id": nid,
+                            "ok": False,
+                            "error": "缺少 GitLab project_path 或 mr_iid，无法回复",
+                        }
+                    )
+                    continue
+                try:
+                    api_res = reply_mr_discussion(
+                        project_path,
+                        int(comment["mr_iid"]),
+                        str(comment.get("discussion_id") or ""),
+                        reply_body,
+                        resolve=do_resolve,
+                        config=self.config,
+                        hostname=hostname,
+                    )
+                except MrWatchError as exc:
+                    results.append({"note_id": nid, "ok": False, "error": str(exc)})
+                    continue
+
+            if api_res["replied"]:
+                replied_count += 1
+                comment["replied_at"] = now_str
+                comment["reply_body"] = reply_body
+                if api_res.get("reply_note_id") is not None:
+                    comment["reply_note_id"] = api_res["reply_note_id"]
+            if api_res["resolved"]:
+                resolved_count += 1
+                comment["resolved"] = True
+            if api_res.get("resolve_warn"):
+                comment["resolve_warn"] = api_res["resolve_warn"]
+
+            if in_pending:
+                if mark_handled:
+                    comment["resolution_status"] = (
+                        "wontfix_replied" if (api_res["replied"] or api_res["resolved"]) else "dismissed"
+                    )
+                    comment["handled_at"] = now_str
+                    moved_from_pending.add(nid)
+                    handled.append(comment)
+                    handled_by_id[nid] = comment
+                    archived_count += 1
+            else:
+                if api_res["replied"] or api_res["resolved"]:
+                    comment["resolution_status"] = "fixed_replied"
+                elif mark_handled and comment.get("resolution_status") == "fixed_pending_reply":
+                    comment["resolution_status"] = "fixed_replied"
+
+            results.append(
+                {
+                    "note_id": nid,
+                    "ok": True,
+                    "replied": api_res["replied"],
+                    "resolved": api_res["resolved"],
+                    "resolve_warn": api_res.get("resolve_warn") or "",
+                }
+            )
+
+        if moved_from_pending:
+            pending = [c for c in pending if int(c["note_id"]) not in moved_from_pending]
+
+        watch["pending_comments"] = pending
+        watch["handled_comments"] = handled[-100:]
+        extra["mr_watch"] = watch
+        self.db.update_task(task_id, extra_context=extra)
+
+        ok_cnt = sum(1 for r in results if r.get("ok"))
+        fail_cnt = len(results) - ok_cnt
+        if ok_cnt:
+            self.db.add_event(
+                task_id,
+                "MR_COMMENT_REPLIED",
+                f"已处理 {ok_cnt} 条 MR 评审评论（GitLab 回复 {replied_count} 条，Resolve {resolved_count} 条，本地归档 {archived_count} 条"
+                + (f"，失败 {fail_cnt} 条" if fail_cnt else "")
+                + "）",
+                {"results": results},
+            )
+        return {
+            "ok": fail_cnt == 0,
+            "ok_count": ok_cnt,
+            "fail_count": fail_cnt,
+            "replied_count": replied_count,
+            "resolved_count": resolved_count,
+            "results": results,
+            "mr_watch": watch,
         }
 
     def trigger_batch_fix(
@@ -698,18 +1171,23 @@ class MrReviewPoller:
         remaining: List[Dict[str, Any]] = []
         for c in pending:
             if wanted is None or int(c["note_id"]) in wanted:
-                chosen.append(c)
+                chosen.append(dict(c))
             else:
                 remaining.append(c)
         if not chosen:
             raise MrWatchError("未匹配到指定的评审评论")
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        next_round = int(watch.get("fix_rounds") or 0) + 1
+        for c in chosen:
+            c["resolution_status"] = "fixing"
+            c["fix_round"] = next_round
+            c["fixed_at"] = now_str
         handled = list(watch.get("handled_comments") or [])
         handled.extend(chosen)
         watch["pending_comments"] = remaining
         watch["handled_comments"] = handled[-100:]
-        watch["fix_rounds"] = int(watch.get("fix_rounds") or 0) + 1
+        watch["fix_rounds"] = next_round
         if not watch.get("first_triggered_at"):
             watch["first_triggered_at"] = now_str
         watch["escalated"] = False
@@ -718,7 +1196,7 @@ class MrReviewPoller:
         extra["mr_watch"] = watch
         self.db.update_task(task_id, extra_context=extra)
 
-        comments_text = format_mr_comments_for_fix(chosen)
+        comments_text = format_mr_comments_for_fix(chosen, include_triage=True)
         self.runner.fix_mr_comments(
             task_id,
             comments_text=comments_text,

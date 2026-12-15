@@ -58,6 +58,7 @@ WAIT_HUMAN_STATUSES = {
 STATUS_ZH = {
     "QUEUED": "排队中",
     "INTAKE": "接单中",
+    "CLARIFYING": "需求解读中",
     "ANALYZING": "方案分析中",
     "WAIT_PLAN_APPROVAL": "待审方案(闸门A)",
     "IMPLEMENTING": "编码实现中",
@@ -636,6 +637,8 @@ class DingTalkControlPoller:
         # 只读查看类
         if low in ("状态", "详情", "status"):
             return self._cmd_task_status(task)
+        if low in ("看需求", "需求解读", "需求", "requirement", "clarify"):
+            return self._cmd_view_doc(task, "requirement", "需求解读与流程图 (requirement.md)")
         if low in ("看方案", "方案", "plan"):
             return self._cmd_view_doc(task, "plan", "实施方案 (plan.md)")
         if low in ("看审查", "审查", "review"):
@@ -676,7 +679,7 @@ class DingTalkControlPoller:
             return self._cmd_cancel(task)
 
         m_retry = re.match(
-            r"^(?:重跑\s*|retry\s+)(intake|analyze|implement|build_test|selftest|review|draft_mr)(?:\s+([\s\S]+))?$",
+            r"^(?:重跑\s*|retry\s+)(intake|clarify|analyze|implement|build_test|selftest|review|draft_mr)(?:\s+([\s\S]+))?$",
             cmd_body,
             re.IGNORECASE,
         )
@@ -693,7 +696,7 @@ class DingTalkControlPoller:
         m_continue = re.match(r"^(?:继续|重试|重跑|continue|resume)(?:\s+([\s\S]+))?$", cmd_body, re.IGNORECASE)
         if m_continue and st == TaskStatus.FAILED.value:
             cur_stage = str(task.get("current_stage") or "implement")
-            if cur_stage not in ("intake", "analyze", "implement", "build_test", "selftest", "review", "draft_mr"):
+            if cur_stage not in ("intake", "clarify", "analyze", "implement", "build_test", "selftest", "review", "draft_mr"):
                 cur_stage = "implement"
             return self._cmd_retry(
                 task,
@@ -1136,7 +1139,7 @@ class DingTalkControlPoller:
             for e in events
         )
         err_part = f"\n阻塞原因：{task['error_message'][:300]}" if task.get("error_message") else ""
-        stage_labels = [("analyze", "方案"), ("implement", "编码"), ("selftest", "自测"), ("review", "审查")]
+        stage_labels = [("clarify", "解读"), ("analyze", "方案"), ("implement", "编码"), ("selftest", "自测"), ("review", "审查")]
         eng_summary = " / ".join(
             f"{lbl}={self.runner.resolve_stage_engine(task, sk).engine}"
             for sk, lbl in stage_labels
@@ -1216,7 +1219,7 @@ class DingTalkControlPoller:
     def _cmd_budget(self, task: Dict[str, Any], arg_str: str) -> str:
         tid = int(task["id"])
         zid = task["zentao_id"]
-        valid_stages = ("analyze", "implement", "selftest", "review", "draft_mr")
+        valid_stages = ("clarify", "analyze", "implement", "selftest", "review", "draft_mr")
         tokens = arg_str.strip().split()
         if not tokens:
             return "用法：`调预算 15` | `调预算 不限` | `调预算 analyze 5` | `调预算 implement 不限`"
@@ -1286,9 +1289,10 @@ class DingTalkControlPoller:
     def _cmd_switch_engine(self, task: Dict[str, Any], arg_str: str) -> str:
         tid = int(task["id"])
         zid = task["zentao_id"]
-        valid_stages = ("analyze", "implement", "selftest", "review", "draft_mr")
+        valid_stages = ("clarify", "analyze", "implement", "selftest", "review", "draft_mr")
         valid_engines = ("claude", "agy", "codex", "mock")
         stage_alias = {
+            "clarify": "clarify", "需求解读": "clarify", "需求": "clarify", "解读": "clarify",
             "analyze": "analyze", "方案": "analyze", "分析": "analyze",
             "implement": "implement", "编码": "implement", "实现": "implement", "代码": "implement",
             "selftest": "selftest", "自测": "selftest",
@@ -1553,7 +1557,7 @@ class DingTalkControlPoller:
                     group_id=self.config.dingtalk_control.group_id,
                     message_id=message_id,
                     media_id=mid,
-                    dest_dir=ws.evidence_dir,
+                    dest_dir=ws.chat_uploads_dir,
                 )
                 if saved:
                     downloaded_blocks.append(

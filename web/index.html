@@ -4,14 +4,20 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261214-4" />
+  <link rel="stylesheet" href="/static/style.css?v=20261215-4" />
 </head>
 <body>
   <header>
-    <h1>
-      mt-pipeline 研发自动化流水台
-      <span class="badge-ver">v0.2 · SSE 轨迹 · Session 续聊 · 硬门禁</span>
-    </h1>
+    <div class="row" style="gap:16px;">
+      <h1>
+        mt-pipeline 研发自动化流水台
+        <span class="badge-ver">v0.4 · 9阶段流水线 · 流程图 · 硬门禁</span>
+      </h1>
+      <nav class="top-page-tabs" id="topPageTabs">
+        <button type="button" class="top-tab-btn active" data-page="workbench" onclick="switchMainPage('workbench')">📋 任务工作台</button>
+        <button type="button" class="top-tab-btn" data-page="flowmap" onclick="switchMainPage('flowmap')">🗺️ 任务流程流转图</button>
+      </nav>
+    </div>
     <div class="header-actions">
       <button class="warn" id="btnZentaoInbox" onclick="openInboxModal()">📥 禅道待办 <span class="inbox-badge" id="inboxBadge">-</span></button>
       <button class="ghost" onclick="openRepoModal()">仓库池详情</button>
@@ -73,7 +79,7 @@
     <div class="repo-groups" id="repoOverviewBody" style="display:none;"></div>
   </div>
 
-  <div class="main-grid">
+  <div class="main-grid" id="workbenchGrid">
     <div class="panel">
       <div class="panel-head">
         <span>任务队列</span>
@@ -102,6 +108,9 @@
       </div>
     </div>
   </div>
+
+  <!-- 项目级页签：任务全生命周期流程流转图 -->
+  <div class="flowmap-page" id="flowmapPage" style="display:none;"></div>
 
   <!-- 录单弹窗 -->
   <div class="modal-mask" id="createModal">
@@ -340,6 +349,7 @@
 
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
-  <script src="/static/app.js?v=20261214-6"></script>
+  <script src="/static/vendor/mermaid.min.js"></script>
+  <script src="/static/app.js?v=20261215-5"></script>
 </body>
 </html>

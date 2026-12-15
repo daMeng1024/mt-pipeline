@@ -490,3 +490,114 @@ def test_zentao_inbox_scan_and_enqueue(tmp_path: Path, monkeypatch) -> None:
     )
     assert len(r_dup.json()["created"]) == 0
     assert len(r_dup.json()["skipped"]) == 1
+
+
+def test_clarify_requirement_stage_auto_flow_and_non_destructive_refresh(
+    tmp_path: Path,
+) -> None:
+    """覆盖：接单后自动跑『2.需求解读（大白话+Mermaid流程图）』-> 注入方案分析 -> 阅读页渲染 -> 后续阶段只读刷新解读不回退状态。"""
+    from mt_pipeline.models import STAGE_ORDER
+    from mt_pipeline.prompts import build_analyze_prompt
+    from mt_pipeline.workspace import TaskWorkspace
+
+    assert STAGE_ORDER[:3] == ["intake", "clarify", "analyze"]
+    assert len(STAGE_ORDER) == 9
+
+    repo = tmp_path / "trade_cloud_mock"
+    _init_temp_git_repo(repo)
+    ws_root = tmp_path / "agent-workspace"
+
+    # 故意在 engines 中不显式声明 clarify，验证其平滑继承 analyze 的 mock 引擎与只读约束
+    cfg = AppConfig(
+        paths=PathsConfig(
+            db_path=str(tmp_path / "pipeline.db"),
+            log_dir=str(tmp_path / "logs"),
+            agent_workspace_root=str(ws_root),
+            templates_dir=str(tmp_path / "no-templates"),
+        ),
+        notifications=NotificationsConfig(enabled=False),
+        engines={
+            k: StageEngineConfig(
+                engine="mock", readonly=(k in ("analyze", "review", "draft_mr"))
+            )
+            for k in ("analyze", "implement", "selftest", "review", "draft_mr")
+        },
+        repo_pool=[
+            RepoPoolEntry(
+                name="trade_cloud_mock", project="trade_cloud", path=str(repo)
+            )
+        ],
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    runner = app.state.ctx.runner
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-18813",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "【自拍图】新增视频制作的功能和FBA交期的展示",
+            "manual_desc": "在自拍图列表增加发起视频制作按钮，并展示对应 FBA 交期信息",
+            "auto_start": True,
+        },
+    )
+    assert resp.status_code == 200
+    task_id = resp.json()["task"]["id"]
+    runner.wait_for_idle(task_id, timeout=10)
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["task"]["status"] == "WAIT_PLAN_APPROVAL"
+    stages_ran = [r["stage"] for r in reversed(detail["step_runs"])]
+    assert stages_ran[:3] == ["intake", "clarify", "analyze"]
+
+    req_md = detail["artifacts"]["requirement_md"]
+    assert "几句大白话讲透" in req_md
+    assert "```mermaid" in req_md
+    assert "flowchart TD" in req_md
+    assert "clarify" in detail["budget"]["stage_budgets"]
+
+    # 验证需求解读内容会自动带入下一阶段 build_analyze_prompt
+    task_row = app.state.ctx.db.get_task(task_id)
+    assert task_row is not None
+    ws = TaskWorkspace(ws_root, task_row["workspace_dir"])
+    an_prompt = build_analyze_prompt(
+        config=cfg, task=task_row, workspace=ws, repo_path=repo
+    )
+    assert "前置需求解读与业务流程图" in an_prompt
+    assert "flowchart TD" in an_prompt
+
+    # 验证独立阅读页 /api/tasks/{id}/docs/requirement 包含 Mermaid 渲染器与原文
+    r_doc = client.get(f"/api/tasks/{task_id}/docs/requirement")
+    assert r_doc.status_code == 200
+    assert "mermaid.min.js" in r_doc.text
+    assert "需求解读" in r_doc.text
+
+    # 推进到闸门 B（WAIT_MR_APPROVAL）后，测试只读刷新 clarify 不会冲掉 WAIT_MR_APPROVAL 状态
+    r_app = client.post(
+        f"/api/tasks/{task_id}/approve-plan", json={"selftest_mode": "unit_only"}
+    )
+    assert r_app.status_code == 200
+    runner.wait_for_idle(task_id, timeout=10)
+    assert client.get(f"/api/tasks/{task_id}").json()["task"]["status"] == "WAIT_MR_APPROVAL"
+
+    # 手工编辑保存 requirement.md
+    r_save = client.put(
+        f"/api/tasks/{task_id}/requirement",
+        json={"content": "# 手工微调版需求解读\n\n```mermaid\nflowchart LR\n  A[\"开始\"] --> B[\"结束\"]\n```"},
+    )
+    assert r_save.status_code == 200
+    assert "手工微调版需求解读" in client.get(f"/api/tasks/{task_id}").json()["artifacts"]["requirement_md"]
+
+    # 在闸门 B 触发只读重生成 clarify（also_reanalyze=False），完成后任务仍停在 WAIT_MR_APPROVAL
+    r_clar = client.post(
+        f"/api/tasks/{task_id}/clarify",
+        json={"feedback": "补充说明 FBA 交期为空时显示横杠", "also_reanalyze": False},
+    )
+    assert r_clar.status_code == 200
+    runner.wait_for_idle(task_id, timeout=10)
+    detail_after = client.get(f"/api/tasks/{task_id}").json()
+    assert detail_after["task"]["status"] == "WAIT_MR_APPROVAL"
+    assert detail_after["task"]["current_stage"] == "draft_mr"
+    assert "几句大白话讲透" in detail_after["artifacts"]["requirement_md"]

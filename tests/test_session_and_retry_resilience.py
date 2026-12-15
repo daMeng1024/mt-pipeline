@@ -1,0 +1,482 @@
+"""针对跨引擎会话串用防护、MR 定向修复重跑保上下文与 agy 退避重试的单元测试。"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+
+from mt_pipeline import engines as engines_mod
+from mt_pipeline import runner as runner_mod
+from mt_pipeline.config import (
+    AppConfig,
+    MrWatchConfig,
+    NotificationsConfig,
+    PathsConfig,
+    PipelineBehaviorConfig,
+    ProductQAConfig,
+    RepoPoolEntry,
+    StageEngineConfig,
+)
+from mt_pipeline.db import Database
+from mt_pipeline.engines import EngineResult, is_missing_session_error, run_engine
+from mt_pipeline.notifier import ShaniuNotifier
+from mt_pipeline.repo_pool import RepoPoolManager
+from mt_pipeline.runner import PipelineRunner
+from mt_pipeline.trace import TaskEventBus
+from mt_pipeline.workspace import TaskWorkspace
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "master"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@e.cn"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "t"], check=True)
+    (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
+
+
+def _make_runner(tmp_path: Path, repo_dir: Path) -> tuple[Database, PipelineRunner, TaskWorkspace, Dict[str, Any]]:
+    _init_git_repo(repo_dir)
+    cfg = AppConfig(
+        paths=PathsConfig(
+            db_path=str(tmp_path / "mt.db"),
+            log_dir=str(tmp_path / "logs"),
+            agent_workspace_root=str(tmp_path / "ws"),
+            mr_create_script=str(tmp_path / "fake-mr.sh"),
+        ),
+        notifications=NotificationsConfig(enabled=False),
+        product_qa=ProductQAConfig(enabled=False),
+        mr_watch=MrWatchConfig(enabled=False),
+        pipeline=PipelineBehaviorConfig(max_task_cost_usd=20.0),
+        engines={
+            k: StageEngineConfig(engine="claude", readonly=(k in ("analyze", "review", "draft_mr")))
+            for k in ("analyze", "implement", "selftest", "review", "draft_mr")
+        },
+        repo_pool=[RepoPoolEntry(name="slot1", project="trade_cloud", path=str(repo_dir))],
+    )
+    db = Database(cfg.paths.db_path)
+    repo_pool = RepoPoolManager(cfg, db)
+    bus = TaskEventBus()
+    notifier = ShaniuNotifier(cfg)
+    runner = PipelineRunner(cfg, db, repo_pool, notifier, bus)
+
+    ws = TaskWorkspace(cfg.paths.agent_workspace_root, tmp_path / "ws" / "tasks" / "18972-test-task")
+    ws.docs_dir.mkdir(parents=True, exist_ok=True)
+    ws.write_text(ws.plan_path, "# 初始方案\n\n- 修改 Foo.java\n")
+    ws.write_text(ws.mr_triage_path, "# 核实结论\n\n- 评论 #101 确认需改\n")
+
+    task = db.create_task(
+        zentao_id="18972",
+        item_type="task",
+        zentao_url="https://zentao.example.com/task-view-18972.html",
+        title="测试任务",
+        project="trade_cloud",
+        branch_name="master",
+    )
+    task = db.update_task(
+        task["id"],
+        repo_slot="slot1",
+        repo_path=str(repo_dir),
+        workspace_dir=str(ws.dir),
+    )
+    return db, runner, ws, task
+
+
+class _FakePopen:
+    def __init__(self, stdout_lines: List[str], stderr_lines: List[str], returncode: int) -> None:
+        self.pid = 43210
+        self.stdout = io.StringIO("\n".join(stdout_lines) + ("\n" if stdout_lines else ""))
+        self.stderr = io.StringIO("\n".join(stderr_lines) + ("\n" if stderr_lines else ""))
+        self.returncode: Optional[int] = returncode
+        self._done = True
+
+    def poll(self) -> Optional[int]:
+        return self.returncode if self._done else None
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        self._done = True
+        return int(self.returncode or 0)
+
+    def terminate(self) -> None:
+        self._done = True
+
+    def kill(self) -> None:
+        self._done = True
+
+
+def test_agy_transient_eof_uses_backoff_and_recovers_on_5th_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = TaskWorkspace(tmp_path / "ws", tmp_path / "ws" / "tasks" / "18813-eof")
+    ws.docs_dir.mkdir(parents=True, exist_ok=True)
+    attempts = {"n": 0}
+    slept: List[int] = []
+
+    def fake_popen(*args: Any, **kwargs: Any) -> _FakePopen:
+        attempts["n"] += 1
+        if attempts["n"] < 5:
+            return _FakePopen(
+                stdout_lines=[
+                    json.dumps(
+                        {
+                            "event": "result",
+                            "result": {
+                                "error": 'Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF'
+                            },
+                        }
+                    )
+                ],
+                stderr_lines=[
+                    'error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF'
+                ],
+                returncode=1,
+            )
+        return _FakePopen(
+            stdout_lines=[
+                json.dumps({"event": "init", "conversation_id": "agy-ok-1", "init": {"permission_mode": "auto"}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "完成修复"}}),
+            ],
+            stderr_lines=[],
+            returncode=0,
+        )
+
+    monkeypatch.setattr(engines_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        engines_mod.time,
+        "sleep",
+        lambda sec: slept.append(int(sec)) if sec >= 1 else None,
+    )
+
+    res = run_engine(
+        StageEngineConfig(engine="agy", readonly=False, timeout_sec=60),
+        stage="implement",
+        prompt="fix bug",
+        cwd=tmp_path,
+        log_file=tmp_path / "agy.log",
+        task={"zentao_id": "18813", "title": "t"},
+        workspace=ws,
+    )
+    assert res.exit_code == 0
+    assert res.output_text == "完成修复"
+    assert attempts["n"] == 5
+    assert slept == [5, 10, 20, 30]
+
+
+def test_agy_backoff_wait_aborts_immediately_on_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = TaskWorkspace(tmp_path / "ws", tmp_path / "ws" / "tasks" / "18813-cancel")
+    ws.docs_dir.mkdir(parents=True, exist_ok=True)
+    cancel_ev = threading.Event()
+    attempts = {"n": 0}
+
+    def fake_popen(*args: Any, **kwargs: Any) -> _FakePopen:
+        attempts["n"] += 1
+        cancel_ev.set()
+        return _FakePopen(
+            stdout_lines=[],
+            stderr_lines=['error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF'],
+            returncode=1,
+        )
+
+    monkeypatch.setattr(engines_mod.subprocess, "Popen", fake_popen)
+    res = run_engine(
+        StageEngineConfig(engine="agy", readonly=False, timeout_sec=60),
+        stage="implement",
+        prompt="fix bug",
+        cwd=tmp_path,
+        log_file=tmp_path / "agy-cancel.log",
+        task={"zentao_id": "18813", "title": "t"},
+        workspace=ws,
+        cancel_event=cancel_ev,
+    )
+    assert attempts["n"] == 1
+    assert res.cancelled is True
+    assert res.exit_code == 130
+
+
+def test_cross_engine_switch_mid_run_does_not_pollute_session_map_and_self_heals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, runner, ws, task = _make_runner(tmp_path, tmp_path / "repo")
+    tid = task["id"]
+
+    # 场景 1：analyze 以 claude 启动，运行期间人工切为 agy，旧进程退出不得把 claude session_id 写回 session_map
+    def fake_claude_run(*args: Any, **kwargs: Any) -> EngineResult:
+        on_session = kwargs.get("on_session")
+        if on_session:
+            on_session("claude-sid-001")
+        # 模拟用户在执行中途把 analyze 切到了 agy，同时清掉了 session_map["analyze"]
+        db.update_task(
+            tid,
+            engine_overrides={"analyze": {"engine": "agy", "model": ""}},
+            session_map={},
+        )
+        return EngineResult(
+            exit_code=0,
+            output_text="# 新方案\n\n- 调整逻辑\n",
+            command_display="claude ...",
+            log_path="",
+            session_id="claude-sid-001",
+        )
+
+    monkeypatch.setattr(runner_mod, "run_engine", fake_claude_run)
+    runner._stage_analyze(tid, feedback="", resume=False)
+
+    after_mid_switch = db.get_task(tid)
+    assert after_mid_switch is not None
+    assert "analyze" not in (after_mid_switch.get("session_map") or {})
+
+    # 场景 2：复现历史脏数据（像 #18972）：step_runs 有 claude SUCCESS + agy FAILED 共用旧 sid，session_map 仍指向旧 claude sid
+    bad_run_id = db.create_step_run(task_id=tid, stage="analyze", engine="agy", model="")
+    db.finish_step_run(
+        bad_run_id,
+        status="FAILED",
+        exit_code=1,
+        summary='error: conversation "claude-sid-001" not found',
+        session_id="claude-sid-001",
+    )
+    db.save_stage_session(tid, "analyze", "claude-sid-001")
+
+    seen_calls: List[Dict[str, Any]] = []
+
+    def fake_agy_chat(*args: Any, **kwargs: Any) -> EngineResult:
+        seen_calls.append(
+            {
+                "engine": args[0].engine,
+                "resume_session_id": kwargs.get("resume_session_id"),
+                "prompt": kwargs.get("prompt", ""),
+            }
+        )
+        return EngineResult(
+            exit_code=0,
+            output_text="# 更新方案\n\n- 已按意见调整\n",
+            command_display="agy ...",
+            log_path="",
+            session_id="agy-sid-new-999",
+        )
+
+    monkeypatch.setattr(runner_mod, "run_engine", fake_agy_chat)
+    runner._stage_analyze(tid, feedback="请说人话并重排问题", resume=True)
+
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["engine"] == "agy"
+    assert seen_calls[0]["resume_session_id"] is None
+    assert "请说人话并重排问题" in seen_calls[0]["prompt"]
+    updated = db.get_task(tid)
+    assert updated is not None
+    assert (updated.get("session_map") or {}).get("analyze") == "agy-sid-new-999"
+
+
+def test_missing_session_error_triggers_automatic_fresh_session_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, runner, ws, task = _make_runner(tmp_path, tmp_path / "repo")
+    tid = task["id"]
+    db.update_task(tid, engine_overrides={"analyze": {"engine": "agy", "model": ""}})
+    # 模拟同引擎但本地会话文件已被删的情况
+    ok_run = db.create_step_run(task_id=tid, stage="analyze", engine="agy", model="")
+    db.finish_step_run(ok_run, status="SUCCESS", exit_code=0, session_id="agy-gone-123")
+    db.save_stage_session(tid, "analyze", "agy-gone-123")
+
+    calls: List[Optional[str]] = []
+
+    def fake_run(*args: Any, **kwargs: Any) -> EngineResult:
+        rsid = kwargs.get("resume_session_id")
+        calls.append(rsid)
+        if rsid == "agy-gone-123":
+            return EngineResult(
+                exit_code=1,
+                output_text="",
+                command_display="agy --conversation agy-gone-123 ...",
+                log_path="",
+                error_summary='error: conversation "agy-gone-123" not found',
+            )
+        return EngineResult(
+            exit_code=0,
+            output_text="# 兜底恢复方案\n\n- 已重建会话\n",
+            command_display="agy ...",
+            log_path="",
+            session_id="agy-fresh-456",
+        )
+
+    monkeypatch.setattr(runner_mod, "run_engine", fake_run)
+    assert is_missing_session_error('error: conversation "agy-gone-123" not found')
+    runner._stage_analyze(tid, feedback="补充确认项", resume=True)
+
+    assert calls == ["agy-gone-123", None]
+    runs = db.list_step_runs(tid)
+    assert all(r["status"] != "RUNNING" for r in runs)
+    assert (db.get_task(tid) or {}).get("session_map", {}).get("analyze") == "agy-fresh-456"
+
+
+def test_mr_fix_failure_preserves_fix_prompt_on_stage_retry_and_clears_after_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, runner, ws, task = _make_runner(tmp_path, tmp_path / "repo")
+    tid = task["id"]
+    seen_prompts: List[str] = []
+    call_count = {"n": 0}
+
+    def fake_implement_run(*args: Any, **kwargs: Any) -> EngineResult:
+        call_count["n"] += 1
+        seen_prompts.append(str(kwargs.get("prompt") or ""))
+        if call_count["n"] == 1:
+            return EngineResult(
+                exit_code=1,
+                output_text="",
+                command_display="agy ...",
+                log_path="",
+                error_summary='error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF',
+            )
+        ws.write_text(ws.implement_report_path, "# 修复报告\n\n- 已修复 MR 评审意见 #101\n")
+        return EngineResult(
+            exit_code=0,
+            output_text="已修复 MR 评审意见 #101",
+            command_display="agy ...",
+            log_path="",
+            session_id="agy-impl-ok",
+        )
+
+    monkeypatch.setattr(runner_mod, "run_engine", fake_implement_run)
+    monkeypatch.setattr(runner, "_continue_from_build_test", lambda _tid: None)
+
+    # 第 1 次：MR 定向修复因网络 EOF 失败
+    runner._run_mr_comments_fix(
+        tid,
+        comments_text="1. [note#101] 请修复已完成环节仍计入超期的判断",
+        note_ids=[101],
+        extra_note="只修这一条",
+        fresh_session=True,
+    )
+    t_failed = db.get_task(tid)
+    assert t_failed is not None
+    assert t_failed["status"] == "FAILED"
+    pending_retry = (t_failed.get("extra_context") or {}).get("pending_implement_retry")
+    assert isinstance(pending_retry, dict)
+    assert "请修复已完成环节仍计入超期的判断" in pending_retry["prompt"]
+
+    # 第 2 次：用户手动点击「重跑 implement」（不填 feedback），必须沿用 MR 定向修复上下文
+    runner.retry_from_stage(tid, stage="implement", feedback="", resume_session=True, sync=True)
+    assert len(seen_prompts) == 2
+    assert "请修复已完成环节仍计入超期的判断" in seen_prompts[1]
+    assert "GitLab MR 审核人评审意见" in seen_prompts[1]
+
+    # 成功后应自动清空 pending_implement_retry，不污染后续操作
+    t_ok = db.get_task(tid)
+    assert t_ok is not None
+    assert "pending_implement_retry" not in (t_ok.get("extra_context") or {})
+
+
+def test_build_queue_resource_block_fast_fails_without_burning_autofix_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """复现 #18972 根因：build-queue.sh 因 RUN 租约互斥返回 EXIT=3 时，必须零额度快速失败且不消耗任何 AI 自动修复轮次。"""
+    from mt_pipeline.gates import BuildTestGateResult, parse_build_queue_resource_block
+
+    raw_out = (
+        "task-resource: blocked request_task=task-18972 mode=run "
+        "holder_task=18906 services=trade-task-18906-gateway.service,trade-task-18906-lms.service"
+    )
+    parsed = parse_build_queue_resource_block(raw_out, 3)
+    assert parsed == (
+        "18906",
+        "trade-task-18906-gateway.service,trade-task-18906-lms.service",
+    )
+
+    db, runner, _ws, task = _make_runner(tmp_path, tmp_path / "repo")
+    tid = task["id"]
+    ai_fix_calls = {"n": 0}
+
+    def fake_gate(*args: Any, **kwargs: Any) -> BuildTestGateResult:
+        return BuildTestGateResult(
+            passed=False,
+            skipped=False,
+            command_display="build-queue.sh run ...",
+            exit_code=3,
+            summary="全局构建锁冲突：任务 #18906 的本地服务正在占用 RUN 租约",
+            output_tail=raw_out,
+            report_markdown="# 编译与单测硬门禁报告\n\n- 结论：**BLOCKED 资源锁占用**\n",
+            resource_blocked=True,
+            holder_task_id="18906",
+            holder_services="trade-task-18906-gateway.service",
+        )
+
+    def forbidden_ai_run(*args: Any, **kwargs: Any) -> EngineResult:
+        ai_fix_calls["n"] += 1
+        raise AssertionError("环境锁冲突禁止调用编码 AI 消耗回炉轮次！")
+
+    monkeypatch.setattr(runner_mod, "run_build_and_test_gate", fake_gate)
+    monkeypatch.setattr(runner_mod, "run_engine", forbidden_ai_run)
+
+    with pytest.raises(RuntimeError, match="全局构建锁冲突"):
+        runner._stage_build_test_with_autofix(tid)
+
+    assert ai_fix_calls["n"] == 0
+    events = db.list_events(tid)
+    assert any(e["event_type"] == "BUILD_TEST_RESOURCE_BLOCKED" for e in events)
+
+
+def test_retry_implement_after_build_test_failure_auto_attaches_build_error_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """当 build_test 真实编译失败中断后，点击回 implement 重跑（即使不填文字或刚切了引擎）也自动带上最新报错尾段。"""
+    repo_dir = tmp_path / "repo_git"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    import subprocess as sp
+
+    sp.run(["git", "init", str(repo_dir)], check=True, capture_output=True)
+    db, runner, ws, task = _make_runner(tmp_path, repo_dir)
+    tid = task["id"]
+
+    err_line = "WinitExceptionServiceRefBizTest.java:[251,27] error: incompatible types: int cannot be converted to Long"
+    ws.write_text(
+        ws.build_test_report_path,
+        f"# 编译与单测硬门禁报告（BUILD_TEST）\n\n- 结论：**FAILED 未通过**\n\n```text\n[ERROR] {err_line}\n```\n",
+    )
+    db.update_task(
+        tid,
+        status="FAILED",
+        current_stage="build_test",
+        error_message="[build_test] 构建/单测未通过",
+    )
+
+    seen_calls: List[Tuple[Optional[str], str]] = []
+
+    def fake_impl_run(*args: Any, **kwargs: Any) -> EngineResult:
+        seen_calls.append((kwargs.get("resume_session_id"), str(kwargs.get("prompt") or "")))
+        ws.write_text(ws.implement_report_path, "# 编码修复报告\n- 已加 L 后缀修复 Long 类型\n")
+        return EngineResult(
+            exit_code=0,
+            output_text="已修复",
+            command_display="claude ...",
+            log_path="",
+            session_id="sid-fixed",
+        )
+
+    monkeypatch.setattr(runner_mod, "run_engine", fake_impl_run)
+    monkeypatch.setattr(runner, "_continue_from_build_test", lambda _tid: None)
+
+    # 场景 A：无可用同引擎旧会话（如刚从 agy 切到 claude），不填 feedback 直接重跑 implement -> 自动走 Fresh Context 带上报错
+    runner.retry_from_stage(tid, stage="implement", feedback="", resume_session=True, sync=True)
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] is None
+    assert err_line in seen_calls[0][1]
+
+    # 场景 B：有同引擎旧会话，不填 feedback 直接点「带此报错回 4.编码 修复」-> 自动续聊该会话并带上报错
+    run_prev = db.create_step_run(task_id=tid, stage="implement", engine="claude", model="")
+    db.finish_step_run(run_prev, status="SUCCESS", exit_code=0, session_id="claude-sid-1")
+    db.save_stage_session(tid, "implement", "claude-sid-1")
+    db.update_task(tid, status="FAILED", current_stage="build_test")
+
+    runner.retry_from_stage(tid, stage="implement", feedback="", resume_session=True, sync=True)
+    assert len(seen_calls) == 2
+    assert seen_calls[1][0] == "claude-sid-1"
+    assert err_line in seen_calls[1][1]

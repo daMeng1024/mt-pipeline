@@ -212,6 +212,59 @@ def build_product_draft(
     return draft_title, content, group_name
 
 
+def build_mr_product_draft(
+    *,
+    zentao_id: str,
+    title: str,
+    zentao_url: str,
+    questions: List[str],
+    channel: str = "group",
+) -> Tuple[str, str, str]:
+    """构造 MR 评审阶段向产品追问的 (draft_title, draft_content, group_name)。"""
+    clean_title = (title or f"禅道 #{zentao_id}").strip()
+    short_title = re.sub(r"\s+", " ", clean_title)[:28]
+    group_name = f"#{zentao_id} {short_title}"
+    draft_title = f"【MR评审确认】#{zentao_id} {short_title}"
+
+    if questions:
+        formatted_items: List[str] = []
+        for i, q in enumerate(questions, 1):
+            sub_lines = q.splitlines()
+            first = sub_lines[0].strip() if sub_lines else ""
+            rest = [f"   {ln.strip()}" for ln in sub_lines[1:] if ln.strip()]
+            formatted_items.append("\n".join([f"{i}. {first}", *rest]))
+        numbered = "\n".join(formatted_items)
+    else:
+        numbered = "1. （请补充需要产品确认的 MR 评审口径问题）"
+
+    tail_hint = GROUP_TAIL_HINT if channel == "group" else DM_TAIL_HINT
+    ref_link = f"[#{zentao_id}《{clean_title}》]({zentao_url})" if zentao_url else f"#{zentao_id}《{clean_title}》"
+    content = (
+        f"关于禅道 {ref_link}，代码评审（MR Review）时遇到以下业务口径细节，麻烦确认下，确认后我们一并修改：\n\n"
+        f"{numbered}\n\n"
+        f"{tail_hint}"
+    )
+    return draft_title, content, group_name
+
+
+def format_replies_for_mr_answers(
+    *, inquiry: Dict[str, Any], replies: List[Dict[str, Any]], extra_note: str = ""
+) -> str:
+    """把 MR 评审阶段的产品确认回复格式化为可追加到 mr_watch.product_answers 的文本。"""
+    source_label = (
+        f"任务专项群「{inquiry.get('group_name') or inquiry.get('group_id')}」"
+        if inquiry.get("channel") == "group"
+        else f"产品同事 {inquiry.get('product_name') or ''} 的钉钉私聊"
+    )
+    lines = [f"【来自{source_label}的确认回复】"]
+    for r in replies:
+        q_part = f"（引用：{r['quoted']}）" if r.get("quoted") else ""
+        lines.append(f"- [{r.get('time', '')}] {r.get('sender', '产品')}{q_part}：{r.get('content', '')}")
+    if extra_note.strip():
+        lines.append(f"- 开发补充说明：{extra_note.strip()}")
+    return "\n".join(lines)
+
+
 # ==================== 2. dws-wrapper 确定性调用封装 ====================
 
 def _run_dws(config: AppConfig, args: List[str], timeout: int = 30) -> Dict[str, Any]:
@@ -802,31 +855,66 @@ class ProductReplyPoller:
             "pending_replies": pending_replies,
             "error_message": "",
         }
+        task_id = inq["task_id"]
+        task = self.db.get_task(task_id)
+        extra_ctx = dict((task or {}).get("extra_context") or {})
+        mr_watch = dict(extra_ctx.get("mr_watch") or {})
+        is_mr_qa = (
+            mr_watch.get("product_qa_inquiry_id") == inquiry_id
+            or (
+                bool(task)
+                and task.get("status") in ("DELIVERED", "WAIT_MR_APPROVAL")
+                and str(inq.get("draft_title") or "").startswith("【MR评审确认】")
+            )
+        )
+
         if confirmed:
             updates["status"] = (
-                "REPLIED_UPDATING"
-                if self.config.product_qa.auto_resume_on_reply
-                else "REPLIED_DONE"
+                "REPLIED_DONE"
+                if is_mr_qa or not self.config.product_qa.auto_resume_on_reply
+                else "REPLIED_UPDATING"
             )
 
         updated = self.db.update_inquiry(inquiry_id, **updates)
-        task_id = inq["task_id"]
-        task = self.db.get_task(task_id)
 
         if confirmed:
             preview = "; ".join(f"{r['sender']}: {r['content'][:60]}" for r in confirmed)
-            self.db.add_event(
-                task_id,
-                "PRODUCT_REPLIED",
-                f"收到 {len(confirmed)} 条产品确认回复：{preview[:260]}",
-            )
-            if self.config.product_qa.auto_resume_on_reply and not self.runner.is_running(task_id):
-                resume_msg = format_replies_for_plan_resume(
+            if is_mr_qa:
+                answer_block = format_replies_for_mr_answers(
                     inquiry=updated, replies=confirmed
                 )
-                self.runner.chat_plan(task_id, message=resume_msg, fresh_session=False)
-                self.db.update_inquiry(inquiry_id, status="REPLIED_DONE")
-                updated = self.db.get_inquiry(inquiry_id) or updated
+                prev_ans = str(mr_watch.get("product_answers") or "").strip()
+                mr_watch["product_answers"] = (
+                    (prev_ans + "\n\n" + answer_block) if prev_ans else answer_block
+                )
+                extra_ctx["mr_watch"] = mr_watch
+                self.db.update_task(task_id, extra_context=extra_ctx)
+                self.db.add_event(
+                    task_id,
+                    "MR_PRODUCT_REPLIED",
+                    f"收到 {len(confirmed)} 条 MR 评审产品确认回复（已自动填入修复口径）：{preview[:260]}",
+                )
+                if task:
+                    url = f"{self.config.server.base_url.rstrip('/')}/#task-{task_id}"
+                    self.notifier.send(
+                        f"【MR 评审产品已回复 · 可合并修复】#{task['zentao_id']} {task['title']}\n"
+                        f"{preview[:300]}\n\n"
+                        f"👉 已自动写入 MR 评审「产品确认口径」，可前往控制台一次性勾选要改的评论合并修复：\n"
+                        f"控制台：{url}"
+                    )
+            else:
+                self.db.add_event(
+                    task_id,
+                    "PRODUCT_REPLIED",
+                    f"收到 {len(confirmed)} 条产品确认回复：{preview[:260]}",
+                )
+                if self.config.product_qa.auto_resume_on_reply and not self.runner.is_running(task_id):
+                    resume_msg = format_replies_for_plan_resume(
+                        inquiry=updated, replies=confirmed
+                    )
+                    self.runner.chat_plan(task_id, message=resume_msg, fresh_session=False)
+                    self.db.update_inquiry(inquiry_id, status="REPLIED_DONE")
+                    updated = self.db.get_inquiry(inquiry_id) or updated
         elif unconfirmed and task:
             # 私聊模式下收到未引用的新消息：防串单，发傻妞提醒人工点确认
             preview = "\n".join(f"- {r['sender']}: {r['content'][:100]}" for r in unconfirmed)
@@ -836,12 +924,20 @@ class ProductReplyPoller:
                 f"私聊收到 {len(unconfirmed)} 条未引用消息（防串单已挂起待你确认）：{preview[:200]}",
             )
             url = f"{self.config.server.base_url.rstrip('/')}/#task-{task_id}"
-            self.notifier.send(
-                f"【收到产品私聊·请确认是否本单】#{task['zentao_id']} {task['title']}\n"
-                f"{preview}\n\n"
-                f"👉 引用本条回复「吸收产品回复」即可直接吸收并续聊更新方案\n"
-                f"控制台：{url}"
-            )
+            if is_mr_qa:
+                self.notifier.send(
+                    f"【收到 MR 评审产品私聊·请确认】#{task['zentao_id']} {task['title']}\n"
+                    f"{preview}\n\n"
+                    f"👉 请前往控制台 MR 评审「问产品」面板确认吸收到产品口径，再一次性合并修复：\n"
+                    f"控制台：{url}"
+                )
+            else:
+                self.notifier.send(
+                    f"【收到产品私聊·请确认是否本单】#{task['zentao_id']} {task['title']}\n"
+                    f"{preview}\n\n"
+                    f"👉 引用本条回复「吸收产品回复」即可直接吸收并续聊更新方案\n"
+                    f"控制台：{url}"
+                )
 
         return {
             "new_confirmed": len(confirmed),

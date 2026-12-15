@@ -3,6 +3,7 @@
 const STATUS_LABEL = {
   QUEUED: '排队中',
   INTAKE: '接单中',
+  CLARIFYING: '需求解读中',
   ANALYZING: '方案分析中',
   WAIT_PLAN_APPROVAL: '待审方案 (闸门A)',
   IMPLEMENTING: '编码实现中',
@@ -28,6 +29,7 @@ const WAIT_STATUSES = [
 
 const RUN_STATUSES = [
   'INTAKE',
+  'CLARIFYING',
   'ANALYZING',
   'IMPLEMENTING',
   'BUILDING_TESTING',
@@ -47,16 +49,24 @@ const STEPS = [
     canRetry: true,
   },
   {
+    key: 'clarify',
+    label: '2.需求解读',
+    short: '几句大白话 + 流程图重写产品需求',
+    mode: '只读 · 自动衔接方案',
+    desc: '基于禅道图文与历史备注（遇到含糊黑话允许轻查代码枚举/文案），用几句通俗大白话 + Mermaid 业务流程图重写产品需求到 docs/requirement.md，便于一眼看懂业务全貌，完成后自动进入方案分析。',
+    canRetry: true,
+  },
+  {
     key: 'analyze',
-    label: '2.方案',
+    label: '3.方案',
     short: '只读扫库 · 写 plan.md · 拆分问题（停闸门A）',
     mode: '只读 · 停在闸门 A',
-    desc: '只读扫描仓库代码，输出大白话摘要、改动范围与「技术待你定 / 业务问产品」清单到 docs/plan.md，自动匹配钉钉项目表产品/测试同事，停在闸门 A 等你确认。',
+    desc: '结合需求解读只读扫描仓库代码，输出大白话摘要、改动范围与「技术待你定 / 业务问产品」清单到 docs/plan.md，自动匹配钉钉项目表产品/测试同事，停在闸门 A 等你确认。',
     canRetry: true,
   },
   {
     key: 'implement',
-    label: '3.编码',
+    label: '4.编码',
     short: '切开发分支 · 按方案编码写单测',
     mode: '修改代码 · 自动衔接构建单测',
     desc: '从最新 origin/master 切出规范开发分支（或沿用已有分支），严格按已批准的 docs/plan.md 修改代码、补充单元测试，并输出编码报告。',
@@ -64,7 +74,7 @@ const STEPS = [
   },
   {
     key: 'build_test',
-    label: '4.构建单测',
+    label: '5.构建单测',
     short: '串行 BUILD 锁编译与单测硬门禁',
     mode: '硬门禁 · 失败自动修最多2轮',
     desc: '通过全局 build-queue.sh 串行锁执行真实编译与单测，校验 Surefire 测试数 > 0；若失败会自动把报错喂回原编码会话修复（最多 2 轮）。',
@@ -72,7 +82,7 @@ const STEPS = [
   },
   {
     key: 'selftest',
-    label: '5.自测',
+    label: '6.自测',
     short: '按自测模式联调或人工核验',
     mode: '按自测模式执行',
     desc: '按设定模式执行验证：unit_only 仅靠编译单测放行；auto_local 受管启本地服务联调；manual_local 暂停等你人工本地验证并填证据后放行。',
@@ -80,7 +90,7 @@ const STEPS = [
   },
   {
     key: 'review',
-    label: '6.审查',
+    label: '7.审查',
     short: '独立引擎审 diff · 查 P0 风险',
     mode: '只读 · 独立引擎（默认 agy）',
     desc: '切换独立审查引擎基于真实 git diff 审查代码正确性、事务、SQL、并发与回归风险；若检出 P0 / NEEDS_FIX 阻断项则暂停等你决策。',
@@ -88,7 +98,7 @@ const STEPS = [
   },
   {
     key: 'draft_mr',
-    label: '7.MR草稿',
+    label: '8.MR草稿',
     short: '起草 Commit/MR/禅道备注 + dry-run（停闸门B）',
     mode: '只读预检 · 停在闸门 B',
     desc: '汇总编码、自测与审查结论，自动生成 Commit 信息、MR 标题/描述、禅道纯文本备注，并执行 mr-create.sh --dry-run 预检，停在闸门 B 等你批准。',
@@ -96,10 +106,10 @@ const STEPS = [
   },
   {
     key: 'deliver',
-    label: '8.交付',
-    short: '执行 mr-create.sh 提交建 MR 写禅道',
+    label: '9.交付',
+    short: '执行 mr-create.sh 提交建 MR 写禅道 + MR 评审闭环',
     mode: '外部写操作 · 仅闸门 B 确认触发',
-    desc: '仅在你于闸门 B 勾选要提交的文件并二次确认后，调用 mr-create.sh 完成 git add、commit、push、建 dev/master MR 与回写禅道备注。',
+    desc: '仅在你于闸门 B 勾选要提交的文件并二次确认后，调用 mr-create.sh 完成 git add、commit、push、建 dev/master MR 与回写禅道备注，并进入 GitLab MR 评审意见闭环。',
     canRetry: false,
   },
 ];
@@ -124,7 +134,14 @@ const state = {
   filter: 'all',
   selectedTaskId: null,
   selectedDetail: null,
-  activeTab: 'plan',
+  mainPage: 'workbench',
+  flowDir: 'TD',
+  flowZoom: 100,
+  flowBlueprintOnly: false,
+  activeTab: 'analyze',
+  userPinnedTab: false,
+  reqEditMode: false,
+  reqDraftText: null,
   planEditMode: false,
   planDraftText: null,
   mrDescEditMode: false,
@@ -152,8 +169,24 @@ const state = {
   pqaSearchRole: 'product',
   pqaSearchQuery: '',
   pqaShowComposer: false,
+  pqaForceComposer: false,
   pqaDraftEditMode: false,
   pqaLoading: false,
+  pqaTriage: { sig: '', tech: {}, biz: {} },
+  // MR 评审闭环前端缓存（防止 SSE 重绘打断输入）
+  mrCheckedNotes: {},
+  mrReplyDrafts: {},
+  mrReplyResolve: {},
+  mrReplyOpen: {},
+  mrAnswersDraft: null,
+  mrAnswersDirty: false,
+  mrPqaOpen: false,
+  mrPqaDraft: null,
+  mrPqaShowComposer: false,
+  mrPqaLoading: false,
+  mrPqaSearchHits: [],
+  mrPqaSearchQuery: '',
+  mrReplyBusy: false,
   retryTaskId: null,
   budgetTaskId: null,
   // 实景监控（最新证据图 + PDA 真机按需实时看屏）
@@ -195,6 +228,92 @@ function renderMarkdown(md) {
     return window.DOMPurify.sanitize(html);
   }
   return `<pre class="doc-view">${esc(text)}</pre>`;
+}
+
+let _mermaidInited = false;
+let _mermaidSeq = 0;
+const _mermaidSvgCache = new Map();
+
+function ensureMermaidInit() {
+  if (_mermaidInited || !window.mermaid) return Boolean(window.mermaid);
+  window.mermaid.initialize({
+    startOnLoad: false,
+    theme: 'default',
+    securityLevel: 'strict',
+    flowchart: { useMaxWidth: true, htmlLabels: true },
+  });
+  _mermaidInited = true;
+  return true;
+}
+
+function _buildMermaidCardEl(src, svgHtml) {
+  const card = document.createElement('div');
+  card.className = 'mermaid-card';
+  card.dataset.mmdRaw = src;
+  card.innerHTML = `
+    <div class="mermaid-card-head">
+      <span>📊 业务流程图（Mermaid）</span>
+      <div class="row" style="gap:5px;">
+        <button type="button" class="mini-btn" onclick="toggleMermaidRaw(this)">查看源码</button>
+        <button type="button" class="mini-btn" onclick="copyMermaidRaw(this)">复制源码</button>
+      </div>
+    </div>
+    <div class="mermaid-svg-box">${svgHtml}</div>
+    <pre class="doc-view mermaid-raw-box" style="display:none;"></pre>
+  `;
+  const pre = card.querySelector('.mermaid-raw-box');
+  if (pre) pre.textContent = src;
+  return card;
+}
+
+function toggleMermaidRaw(btn) {
+  const card = btn?.closest('.mermaid-card');
+  const pre = card?.querySelector('.mermaid-raw-box');
+  if (!pre) return;
+  const open = pre.style.display === 'none';
+  pre.style.display = open ? 'block' : 'none';
+  btn.textContent = open ? '收起源码' : '查看源码';
+}
+
+function copyMermaidRaw(btn) {
+  const src = btn?.closest('.mermaid-card')?.dataset?.mmdRaw || '';
+  if (src) copyText(src, '已复制 Mermaid 流程图源码');
+}
+
+function hydrateMermaidDiagrams(rootEl) {
+  if (!rootEl || !ensureMermaidInit()) return;
+  const blocks = Array.from(rootEl.querySelectorAll('.md-body pre > code.language-mermaid'));
+  blocks.forEach((codeEl) => {
+    const pre = codeEl.parentElement;
+    const src = String(codeEl.textContent || '').trim();
+    if (!pre || !src) return;
+    const cached = _mermaidSvgCache.get(src);
+    if (cached) {
+      pre.replaceWith(_buildMermaidCardEl(src, cached));
+      return;
+    }
+    const uid = `mt_mmd_${++_mermaidSeq}_${Date.now()}`;
+    window.mermaid.render(uid, src).then((res) => {
+      if (res && res.svg) {
+        if (_mermaidSvgCache.size > 120) _mermaidSvgCache.clear();
+        _mermaidSvgCache.set(src, res.svg);
+        if (pre.isConnected) {
+          pre.replaceWith(_buildMermaidCardEl(src, res.svg));
+        }
+      }
+    }).catch((err) => {
+      const stale = document.getElementById('d' + uid) || document.getElementById(uid);
+      if (stale) stale.remove();
+      if (pre.isConnected && !pre.dataset.mmdErr) {
+        pre.dataset.mmdErr = '1';
+        const note = document.createElement('div');
+        note.className = 'hint';
+        note.style.color = '#b45309';
+        note.textContent = `流程图语法含特殊字符未能渲染为图形，已保留源码供查看（${String(err?.message || err).slice(0, 120)}）`;
+        pre.parentNode?.insertBefore(note, pre);
+      }
+    });
+  });
 }
 
 function fmtElapsed(sec) {
@@ -787,6 +906,34 @@ function renderTaskList() {
   `).join('');
 }
 
+function normalizeStageTab(tab) {
+  const legacyMap = {
+    plan: 'analyze',
+    zentao: 'intake',
+    mr: 'draft_mr',
+    verify: 'build_test',
+  };
+  const mapped = legacyMap[tab] || tab;
+  if (mapped === 'logs' || mapped === 'flow' || STEP_MAP[mapped]) return mapped;
+  return 'analyze';
+}
+
+function defaultStageForTask(task) {
+  if (!task) return 'analyze';
+  const st = task.status;
+  if (st === 'QUEUED' || st === 'INTAKE') return 'intake';
+  if (st === 'CLARIFYING') return 'clarify';
+  if (st === 'ANALYZING' || st === 'WAIT_PLAN_APPROVAL') return 'analyze';
+  if (st === 'IMPLEMENTING') return 'implement';
+  if (st === 'BUILDING_TESTING') return 'build_test';
+  if (st === 'SELFTESTING' || st === 'WAIT_MANUAL_SELFTEST') return 'selftest';
+  if (st === 'REVIEWING' || st === 'WAIT_REVIEW_DECISION') return 'review';
+  if (st === 'DRAFTING_MR' || st === 'WAIT_MR_APPROVAL') return 'draft_mr';
+  if (st === 'DELIVERING' || st === 'DELIVERED') return 'deliver';
+  if (task.current_stage && STEP_MAP[task.current_stage]) return task.current_stage;
+  return 'analyze';
+}
+
 async function reloadSelectedDetail(preserveTab = true) {
   if (!state.selectedTaskId) return;
   const detail = await api(`/api/tasks/${state.selectedTaskId}`);
@@ -808,12 +955,17 @@ async function reloadSelectedDetail(preserveTab = true) {
     }
   }
   if (!preserveTab) {
-    const st = detail.task.status;
-    if (st === 'WAIT_MR_APPROVAL' || st === 'DELIVERED') state.activeTab = 'mr';
-    else if (['BUILDING_TESTING', 'SELFTESTING', 'WAIT_MANUAL_SELFTEST', 'REVIEWING', 'WAIT_REVIEW_DECISION'].includes(st)) state.activeTab = 'verify';
-    else state.activeTab = 'plan';
+    state.userPinnedTab = false;
+    state.activeTab = defaultStageForTask(detail.task);
+  } else if (!state.userPinnedTab && state.activeTab !== 'logs' && state.activeTab !== 'flow') {
+    state.activeTab = defaultStageForTask(detail.task);
+  } else {
+    state.activeTab = normalizeStageTab(state.activeTab);
   }
   renderDetail();
+  if (state.mainPage === 'flowmap') {
+    renderFlowmapPage();
+  }
 }
 
 async function selectTask(taskId, preserveTab = false) {
@@ -821,6 +973,9 @@ async function selectTask(taskId, preserveTab = false) {
   state.selectedTaskId = taskId;
   if (switching) {
     stopLiveVisualTimers();
+    state.userPinnedTab = false;
+    state.reqEditMode = false;
+    state.reqDraftText = null;
     state.planEditMode = false;
     state.planDraftText = null;
     state.mrDescEditMode = false;
@@ -832,7 +987,22 @@ async function selectTask(taskId, preserveTab = false) {
     state.pqaSearchHits = [];
     state.pqaSearchQuery = '';
     state.pqaShowComposer = false;
+    state.pqaForceComposer = false;
     state.pqaDraftEditMode = false;
+    state.pqaTriage = { sig: '', tech: {}, biz: {} };
+    state.mrCheckedNotes = {};
+    state.mrReplyDrafts = {};
+    state.mrReplyResolve = {};
+    state.mrReplyOpen = {};
+    state.mrAnswersDraft = null;
+    state.mrAnswersDirty = false;
+    state.mrPqaOpen = false;
+    state.mrPqaDraft = null;
+    state.mrPqaShowComposer = false;
+    state.mrPqaLoading = false;
+    state.mrPqaSearchHits = [];
+    state.mrPqaSearchQuery = '';
+    state.mrReplyBusy = false;
     state.liveVisualOpen = null;
     state.evidenceItems = [];
     state.evidenceSelectedPath = '';
@@ -900,16 +1070,31 @@ function renderDetail() {
     ${!t.is_running && !['DELIVERED', 'CANCELLED'].includes(t.status) ? `<button class="danger" onclick="cancelTask(${t.id})">取消任务</button>` : ''}
   `;
 
-  const stepperHtml = `<div class="stepper">${STEPS.map(s =>
-    `<div class="step-box ${stepClass(t, s.key)}" title="${esc(s.label + '（' + s.key + '）：' + s.desc)}">
-       <span class="step-label">${esc(s.label)}</span>
-       <div class="step-tip">
-         <div class="step-tip-title">${esc(s.label)}（<code>${esc(s.key)}</code>）</div>
-         <div>${esc(s.desc)}</div>
-         <div class="step-tip-tag">${esc(s.mode)}</div>
-       </div>
-     </div>`
-  ).join('')}</div>`;
+  const activeStage = normalizeStageTab(state.activeTab);
+  const runs = d.step_runs || [];
+
+  const stepperHtml = `
+    <div class="stepper-wrap">
+      <div class="stepper">${STEPS.map(s => {
+        const cls = stepClass(t, s.key);
+        const selCls = activeStage === s.key ? ' selected' : '';
+        return `<div class="step-box ${cls}${selCls}" onclick="switchTab('${esc(s.key)}')" title="${esc('点击查看「' + s.label + '」做了什么 · ' + s.short)}">
+           <span class="step-label">${esc(s.label)}</span>
+           <div class="step-tip">
+             <div class="step-tip-title">${esc(s.label)}（<code>${esc(s.key)}</code>）· 点击查看本节点</div>
+             <div>${esc(s.desc)}</div>
+             <div class="step-tip-tag">${esc(s.mode)}</div>
+           </div>
+         </div>`;
+      }).join('')}</div>
+      <button type="button" class="step-logs-btn ${activeStage === 'flow' ? 'selected' : ''}" onclick="switchTab('flow')" title="查看本任务在 9 阶段双闸门全链路中的实时流转位置与回炉闭环图">
+        🗺️ 流转图
+      </button>
+      <button type="button" class="step-logs-btn ${activeStage === 'logs' ? 'selected' : ''}" onclick="switchTab('logs')" title="查看全流程阶段执行记录与审计事件流">
+        📜 全局轨迹 (${runs.length})
+      </button>
+    </div>
+  `;
 
   const metaHtml = `
     <div class="meta-grid">
@@ -920,11 +1105,14 @@ function renderDetail() {
     </div>
   `;
 
-  // 一键终端接管命令（取当前阶段或最近阶段的 session）
-  const activeTakeoverCmd = takeover[t.current_stage] || takeover.implement || takeover.analyze || '';
+  // 一键终端接管命令（取当前阶段或最近阶段的 session，并标明所属阶段防混淆）
+  const takeoverStageOrder = [t.current_stage, 'implement', 'analyze', 'selftest', 'review', 'draft_mr', 'clarify'].filter(Boolean);
+  const takeoverStageKey = takeoverStageOrder.find(k => takeover[k]) || '';
+  const activeTakeoverCmd = takeoverStageKey ? takeover[takeoverStageKey] : '';
+  const takeoverStageLabel = STEP_MAP[takeoverStageKey]?.label || takeoverStageKey;
   const takeoverHtml = activeTakeoverCmd ? `
     <div class="takeover-bar">
-      <div><strong>终端无缝接管：</strong><code>${esc(activeTakeoverCmd)}</code></div>
+      <div><strong>终端无缝接管${takeoverStageLabel ? `（${esc(takeoverStageLabel)}）` : ''}：</strong><code>${esc(activeTakeoverCmd)}</code></div>
       <button class="mini-btn" onclick="copyText(${JSON.stringify(activeTakeoverCmd)}, '已复制终端接管命令')">复制命令</button>
     </div>
   ` : '';
@@ -968,12 +1156,16 @@ function renderDetail() {
 
   // 中断告警横幅
   const isBudgetErr = /熔断|预算/.test(t.error_message || '');
+  const isResourceBlockedErr = /全局构建锁冲突|task-resource:\s*blocked|RUN 租约/.test(t.error_message || '');
+  const isRealBuildFail = t.current_stage === 'build_test' && !isResourceBlockedErr && !isBudgetErr;
   const errHtml = t.error_message ? `
     <div class="err-banner">
-      <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-        <strong>⚠️ 流水线已中断阻塞（阶段：${esc(t.current_stage)}）</strong>
+      <div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+        <strong>⚠️ 流水线已中断阻塞（阶段：${esc(t.current_stage)}${isResourceBlockedErr ? ' · 环境锁占用未扣回炉次数' : ''}）</strong>
         <div class="row" style="gap:6px;">
           ${isBudgetErr ? `<button class="mini-btn" onclick="openBudgetModal(${t.id})">调本阶段/总预算</button>` : ''}
+          ${!t.is_running && isRealBuildFail ? `<button class="primary mini-btn" onclick="quickRetryStage(${t.id}, 'implement')" title="自动携带最新 build-test-report.md 中的编译/单测报错回到 4.编码 定点修复，修完自动继续构建单测">🔧 带此报错回 4.编码 修复</button>` : ''}
+          ${!t.is_running && isRealBuildFail ? `<button class="mini-btn" onclick="openBuildFixInImplementModal(${t.id})" title="打开重跑弹窗，可切换编码引擎（如 claude/codex）或补充修复说明后带报错修复">换引擎回 4.编码 修</button>` : ''}
           ${!t.is_running ? `<button class="warn mini-btn" onclick="quickRetryStage(${t.id}, '${esc(t.current_stage)}')">重跑 [${esc(t.current_stage)}] 阶段</button>` : ''}
         </div>
       </div>
@@ -1047,19 +1239,56 @@ function renderDetail() {
     </div>
   ` : '';
 
-  const tabsHtml = `
-    <div class="tabs">
-      <button class="tab-btn ${state.activeTab==='plan'?'active':''}" onclick="switchTab('plan')">方案与续聊 (闸门A)</button>
-      <button class="tab-btn ${state.activeTab==='verify'?'active':''}" onclick="switchTab('verify')">构建 / 自测 / 审查</button>
-      <button class="tab-btn ${state.activeTab==='mr'?'active':''}" onclick="switchTab('mr')">MR草稿与交付 (闸门B)</button>
-      <button class="tab-btn ${state.activeTab==='zentao'?'active':''}" onclick="switchTab('zentao')">禅道原文</button>
-      <button class="tab-btn ${state.activeTab==='logs'?'active':''}" onclick="switchTab('logs')">执行轨迹 (${(d.step_runs||[]).length})</button>
+  // 若任务正在某个闸门/节点等待人工操作，但用户当前点在其它节点回看，顶部给一行轻量跳转条（不把大表单塞进无关节点）
+  const waitStageMap = {
+    WAIT_PLAN_APPROVAL: { stage: 'analyze', label: '3.方案（闸门 A 方案审批）' },
+    WAIT_MANUAL_SELFTEST: { stage: 'selftest', label: '6.自测（人工本地自测确认）' },
+    WAIT_REVIEW_DECISION: { stage: 'review', label: '7.审查（独立审查阻断决策）' },
+    WAIT_MR_APPROVAL: { stage: 'draft_mr', label: '8.MR草稿（闸门 B 勾选文件交付）' },
+  };
+  const waitTarget = waitStageMap[t.status];
+  const gateJumpHtml = (waitTarget && activeStage !== waitTarget.stage) ? `
+    <div class="gate-jump-bar">
+      <span>⏳ 当前任务正停在 <strong>${esc(waitTarget.label)}</strong> 等待你确认（当前正在查看：${esc(STEP_MAP[activeStage]?.label || '全局轨迹')}）</span>
+      <button class="warn mini-btn" onclick="switchTab('${esc(waitTarget.stage)}')">切回审批节点 →</button>
     </div>
-  `;
+  ` : '';
 
-  // 工具函数：生成每个模块的最近运行状态与内嵌日志/轨迹条
-  const runs = d.step_runs || [];
+  // 工具函数：生成每个模块的最近运行状态与内嵌日志/轨迹条（含本节点多次重跑/续聊历史折叠表）
   const latestRunOf = (stKey) => runs.find(r => r.stage === stKey);
+  const runsOfStage = (stKey) => runs.filter(r => r.stage === stKey);
+  const renderStageHistoryDetails = (stKey) => {
+    const list = runsOfStage(stKey);
+    if (list.length <= 1) return '';
+    return `
+      <details class="details-box" style="margin:6px 0 10px;">
+        <summary style="font-size:12px;">查看本节点全部 ${list.length} 次执行记录</summary>
+        <div class="details-inner" style="padding:8px;">
+          <table>
+            <thead><tr><th>ID</th><th>轮次</th><th>引擎</th><th>状态</th><th>耗时 / 费用</th><th>摘要</th><th>轨迹 / 日志</th></tr></thead>
+            <tbody>
+              ${list.map(r => `
+                <tr>
+                  <td>#${r.id}</td>
+                  <td>#${r.attempt}</td>
+                  <td>${esc(r.engine)}${r.model ? ' / ' + esc(r.model) : ''}</td>
+                  <td><span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':'st-ANALYZING'}">${esc(r.status)}</span></td>
+                  <td>${r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + 's' : '-'}${r.cost_usd > 0 ? ' · $' + Number(r.cost_usd).toFixed(3) : ''}</td>
+                  <td style="max-width:260px;word-break:break-word;">${esc(r.summary || '-')}</td>
+                  <td>
+                    <div class="row" style="gap:4px;">
+                      ${r.trace_path ? `<button class="mini-btn" onclick="openRunTrace(${t.id}, ${r.id}, '${esc(r.stage)}')">轨迹</button>` : ''}
+                      ${r.log_path ? `<button class="mini-btn" onclick="openRunLog(${t.id}, ${r.id}, '${esc(r.stage)}')">日志</button>` : ''}
+                    </div>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    `;
+  };
   const renderModuleRunBar = (stKey, label, allowRerun = true) => {
     const r = latestRunOf(stKey);
     const runStatusHtml = r
@@ -1067,7 +1296,7 @@ function renderDetail() {
          <span>${esc(r.engine)}${r.model ? ' / ' + esc(r.model) : ''}</span>
          <span>${r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + 's' : (r.status==='RUNNING' ? '运行中...' : '-')}</span>
          ${r.cost_usd > 0 ? `<span>$${Number(r.cost_usd).toFixed(3)}</span>` : ''}
-         <span class="muted-sm" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.summary || '')}">${esc(r.summary || '')}</span>`
+         <span class="muted-sm" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.summary || '')}">${esc(r.summary || '')}</span>`
       : `<span class="muted-sm">尚未执行 ${esc(label)}</span>`;
     return `
       <div class="module-run-bar">
@@ -1078,6 +1307,7 @@ function renderDetail() {
           ${allowRerun && !t.is_running ? `<button class="mini-btn" onclick="quickRetryStage(${t.id}, '${esc(stKey)}')">重跑</button>` : ''}
         </div>
       </div>
+      ${renderStageHistoryDetails(stKey)}
     `;
   };
 
@@ -1118,8 +1348,109 @@ function renderDetail() {
     `;
   };
 
+  // 公共 Proof of Work 核验卡（8.MR草稿 与 9.交付 共用）
+  const pow = d.proof_of_work;
+  const powIcon = (st) => st === 'pass' ? '✅' : (st === 'fail' ? '❌' : '⚠️');
+  const powBorder = pow ? (pow.overall === 'fail' ? '#dc2626' : (pow.overall === 'warn' ? '#d97706' : '#16a34a')) : '#cbd5e1';
+  const powBg = pow ? (pow.overall === 'fail' ? '#fef2f2' : (pow.overall === 'warn' ? '#fffbeb' : '#f0fdf4')) : '#f8fafc';
+  const renderPowCard = (cardKey, defaultOpenVal) => pow ? renderCard({
+    key: cardKey,
+    title: `📋 交付证明核验（Proof of Work · ${pow.passed_count}/${pow.total_count} 通过）`,
+    badgeHtml: `<span class="muted-sm">${pow.has_blocking_issues ? '存在红灯项，请核对或勾选强行放行' : (pow.warn_count ? '存在黄灯提示项' : '全部达标')}</span>`,
+    defaultOpen: defaultOpenVal,
+    extraStyle: `border-color:${powBorder};background:${powBg};`,
+    bodyHtml: `
+      <div style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
+        ${(pow.items || []).map(it =>
+          `<div>${powIcon(it.status)} <strong>${esc(it.label)}</strong>：<span class="muted-sm" style="color:inherit;">${esc(it.detail)}</span></div>`
+        ).join('')}
+      </div>
+    `,
+  }) : '';
+
   let tabBody = '';
-  if (state.activeTab === 'plan') {
+  if (activeStage === 'intake') {
+    const rIntake = latestRunOf('intake');
+    tabBody = `
+      <div class="section-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">1. 接单节点执行摘要（拉取禅道 · 锁定独立仓库 · 初始化产物目录）</h4>
+          ${rIntake ? nodeBadge(rIntake) : ''}
+        </div>
+        ${renderModuleRunBar('intake', '接单与锁仓', true)}
+        <div class="meta-grid" style="margin:8px 0 0;">
+          <div><strong>禅道单据：</strong><a href="${esc(t.zentao_url)}" target="_blank">${esc(t.item_type)}-${esc(t.zentao_id)}</a>（${esc(t.title)}）</div>
+          <div><strong>分配独立仓库：</strong><code>${esc(t.repo_slot || '未分配')}</code>${t.repo_path ? ` · <code>${esc(t.repo_path)}</code>` : ''}</div>
+          <div><strong>目标开发分支：</strong><code>${esc(t.branch_name || '-')}</code></div>
+          <div><strong>产物归档目录：</strong><code>${esc(t.workspace_dir || '-')}</code></div>
+          ${t.user_notes ? `<div style="grid-column:1 / -1;"><strong>录单补充口径：</strong>${esc(t.user_notes)}</div>` : ''}
+        </div>
+      </div>
+      <div class="section-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">禅道原始信息与历史备注（docs/zentao.md）</h4>
+          ${art.zentao_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/zentao" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
+        </div>
+        <div class="md-body">${renderMarkdown(art.zentao_md)}</div>
+      </div>
+    `;
+  } else if (activeStage === 'clarify') {
+    const rClarify = latestRunOf('clarify');
+    const isClarifying = t.status === 'CLARIFYING' || (t.is_running && t.current_stage === 'clarify');
+    const currentReq = state.reqDraftText !== null ? state.reqDraftText : (art.requirement_md || '');
+    const hasReq = Boolean((art.requirement_md || '').trim());
+    const defaultReanalyze = !pastGateA && t.status !== 'DELIVERED';
+
+    tabBody = `
+      <div class="section-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">📖 2. 产品需求重写：大白话 + 业务流程图（docs/requirement.md）</h4>
+          <div class="row" style="gap:6px;">
+            ${hasReq ? `
+              <span class="mode-switch">
+                <button class="${!state.reqEditMode ? 'active' : ''}" onclick="setReqMode(false)">图文预览</button>
+                <button class="${state.reqEditMode ? 'active' : ''}" onclick="setReqMode(true)">编辑源码</button>
+              </span>
+              ${state.reqEditMode ? `<button class="primary mini-btn" onclick="saveRequirementDoc(${t.id})">保存修改</button>` : ''}
+              <a class="mini-btn" href="/api/tasks/${t.id}/docs/requirement" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>
+            ` : ''}
+            ${!t.is_running ? `<button class="${hasReq ? 'mini-btn' : 'primary mini-btn'}" onclick="triggerClarifyRequirement(${t.id}, false)">${hasReq ? '🔄 重新生成解读' : '✨ 立即生成大白话+流程图'}</button>` : ''}
+          </div>
+        </div>
+        ${renderModuleRunBar('clarify', '需求解读与流程图', false)}
+        ${state.reqEditMode
+          ? `<textarea id="reqEditor" class="code-area" style="min-height:360px;" oninput="state.reqDraftText=this.value">${esc(currentReq)}</textarea>`
+          : (hasReq
+            ? `<div class="md-body">${renderMarkdown(currentReq)}</div>`
+            : `<div class="empty-state" style="padding:36px 16px;">
+                 <div class="empty-title">${isClarifying ? '正在将禅道需求翻译为大白话与业务流程图...' : '本单尚未生成「大白话 + 流程图」需求解读'}</div>
+                 <div style="margin-bottom:12px;">${isClarifying ? '完成后自动在此渲染可视化业务流程图，并自动衔接进入「3.方案」分析。' : '新接单任务会自动生成；历史存量任务可点击下方按钮只读补跑（不会重置当前后续阶段进度）。'}</div>
+                 ${!t.is_running ? `<button class="primary" onclick="triggerClarifyRequirement(${t.id}, false)">✨ 立即生成本单「大白话 + 流程图」需求解读</button>` : ''}
+               </div>`)
+        }
+      </div>
+
+      ${!t.is_running ? `
+      <div class="section-card">
+        <h4 style="margin-top:0;margin-bottom:8px;">✏️ 纠偏需求理解 / 贴图重绘流程图</h4>
+        <label class="check-row" style="margin-bottom:8px;">
+          <input type="checkbox" id="chkClarifyAlsoAnalyze" ${defaultReanalyze ? 'checked' : ''} />
+          生成后同步重跑「3.方案」更新 <code>docs/plan.md</code>${pastGateA ? '（当前已过闸门 A，默认仅刷新需求解读不回退进度）' : ''}
+        </label>
+        ${renderReplyComposer({
+          taskId: t.id,
+          slotKey: 'clarifyRerun',
+          inputId: 'clarifyFeedbackInput',
+          rows: 2,
+          placeholder: '例如：补充说明业务边界、纠正某个状态流转，或粘贴原型截图让 AI 重画流程图（支持 Ctrl+V 贴图）...',
+          disabled: Boolean(t.is_running),
+          onCtrlEnter: `triggerClarifyRequirement(${t.id}, true)`,
+          hintText: '支持 Ctrl+V 贴图 · Ctrl+Enter 发送',
+          rightHtml: `<button class="warn mini-btn" onclick="triggerClarifyRequirement(${t.id}, true)">按补充口径重跑解读</button>`,
+        })}
+      </div>` : ''}
+    `;
+  } else if (activeStage === 'analyze') {
     const showGateA = t.status === 'WAIT_PLAN_APPROVAL' || (t.status === 'FAILED' && t.current_stage === 'implement');
     const isAnalyzing = t.status === 'ANALYZING' || (t.is_running && t.current_stage === 'analyze');
     const currentPlan = state.planDraftText !== null ? state.planDraftText : (art.plan_md || '');
@@ -1192,6 +1523,7 @@ function renderDetail() {
           <button class="${!state.planEditMode ? 'active' : ''}" onclick="setPlanMode(false)">Markdown 预览</button>
           <button class="${state.planEditMode ? 'active' : ''}" onclick="setPlanMode(true)">编辑源码</button>
         </span>
+        <a class="mini-btn" href="/api/tasks/${t.id}/docs/plan" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>
       `,
       defaultOpen: planDocDefaultOpen,
       bodyHtml: state.planEditMode
@@ -1292,77 +1624,100 @@ function renderDetail() {
 
       ${planDocHtml}
     `;
-  } else if (state.activeTab === 'verify') {
-    const rBuild = latestRunOf('build_test');
-    const rRev = latestRunOf('review');
-    const rSelf = latestRunOf('selftest');
+  } else if (activeStage === 'implement') {
     const rImpl = latestRunOf('implement');
-
-    const buildDone = rBuild?.status === 'SUCCESS' && !(t.is_running && t.current_stage === 'build_test');
-    const revDone = rRev?.status === 'SUCCESS' && t.status !== 'WAIT_REVIEW_DECISION' && !(t.is_running && t.current_stage === 'review');
-    const selfDone = (rSelf?.status === 'SUCCESS' || (Boolean(art.selftest_report_md) && ['REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL', 'DELIVERING', 'DELIVERED'].includes(t.status)))
-      && t.status !== 'WAIT_MANUAL_SELFTEST' && !(t.is_running && t.current_stage === 'selftest');
     const implDone = rImpl?.status === 'SUCCESS' && !(t.is_running && t.current_stage === 'implement');
+    const filesHtml = files.length
+      ? `<div class="file-list" style="max-height:190px;">${files.map(f => `<div class="file-row"><span style="color:var(--primary);min-width:24px;font-family:var(--mono);">${esc(f.status)}</span><code>${esc(f.path)}</code></div>`).join('')}</div>`
+      : '<div class="hint">当前仓库工作区暂无未提交变更文件（或已提交交付）</div>';
 
     tabBody = `
+      <div class="section-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">4. 编码实现报告（docs/implement-report.md）</h4>
+          <div class="row" style="gap:6px;">
+            ${implDone ? nodeBadge(rImpl) : ''}
+            ${art.implement_report_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/implement" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
+          </div>
+        </div>
+        ${renderModuleRunBar('implement', '编码实现', false)}
+        <div class="md-body">${renderMarkdown(art.implement_report_md)}</div>
+        ${!t.is_running ? `
+        <div class="inline-rerun-box" style="display:block;margin-top:12px;">
+          ${renderReplyComposer({
+            taskId: t.id,
+            slotKey: 'implRerun',
+            inputId: 'implRerunNote',
+            rows: 2,
+            placeholder: '输入补充要求或修复指令，直接续聊原编码会话并重跑构建单测（支持 Ctrl+V 粘贴截图 / 拖拽图片）...',
+            disabled: Boolean(t.is_running),
+            onCtrlEnter: `rerunStageWithInput(${t.id}, 'implement', 'implRerunNote', 'implRerun')`,
+            hintText: '支持 Ctrl+V 贴图 · Ctrl+Enter 发送',
+            rightHtml: `<button class="warn mini-btn" onclick="rerunStageWithInput(${t.id}, 'implement', 'implRerunNote', 'implRerun')">续聊编码并重跑</button>`,
+          })}
+        </div>` : ''}
+      </div>
       ${renderCard({
-        key: 'verify_build_test',
-        title: '1. 编译与单测硬门禁（docs/build-test-report.md）',
-        badgeHtml: buildDone ? nodeBadge(rBuild) : '',
-        defaultOpen: !buildDone,
-        bodyHtml: `
-          ${renderModuleRunBar('build_test', '编译与单测', true)}
-          <div class="md-body">${renderMarkdown(art.build_test_report_md)}</div>
-        `,
-      })}
-      ${renderCard({
-        key: 'verify_review',
-        title: '2. 独立代码审查（docs/code-review.md）',
-        badgeHtml: revDone ? nodeBadge(rRev) : '',
-        defaultOpen: !revDone,
-        bodyHtml: `
-          ${renderModuleRunBar('review', '独立代码审查', true)}
-          <div class="md-body">${renderMarkdown(art.review_report_md)}</div>
-        `,
-      })}
-      ${renderCard({
-        key: 'verify_selftest',
-        title: '3. 本地自测（docs/selftest-report.md）',
-        badgeHtml: selfDone ? nodeBadge(rSelf, '已完成', t.selftest_mode === 'unit_only' ? 'unit_only 模式' : '') : '',
-        rightHtml: `<a href="http://localhost:18051/lms/login.html" target="_blank" style="font-size:12px;font-weight:500;">打开本地 LMS</a>`,
-        defaultOpen: !selfDone,
-        bodyHtml: `
-          ${renderModuleRunBar('selftest', '本地自测', true)}
-          <div class="md-body">${renderMarkdown(art.selftest_report_md)}</div>
-          ${!showLive ? renderLiveVisualShell(t, true) : ''}
-        `,
-      })}
-      ${renderCard({
-        key: 'verify_implement',
-        title: '4. 编码实现（docs/implement-report.md）',
-        badgeHtml: implDone ? nodeBadge(rImpl) : '',
-        defaultOpen: !implDone,
-        bodyHtml: `
-          ${renderModuleRunBar('implement', '编码实现', false)}
-          <div class="md-body">${renderMarkdown(art.implement_report_md)}</div>
-          ${!t.is_running ? `
-          <div class="inline-rerun-box" style="display:block;">
-            ${renderReplyComposer({
-              taskId: t.id,
-              slotKey: 'implRerun',
-              inputId: 'implRerunNote',
-              rows: 2,
-              placeholder: '输入补充要求或修复指令，直接续聊原编码会话并重跑构建单测（支持 Ctrl+V 粘贴截图 / 拖拽图片）...',
-              disabled: Boolean(t.is_running),
-              onCtrlEnter: `rerunStageWithInput(${t.id}, 'implement', 'implRerunNote', 'implRerun')`,
-              hintText: '支持 Ctrl+V 贴图 · Ctrl+Enter 发送',
-              rightHtml: `<button class="warn mini-btn" onclick="rerunStageWithInput(${t.id}, 'implement', 'implRerunNote', 'implRerun')">续聊编码并重跑</button>`,
-            })}
-          </div>` : ''}
-        `,
+        key: 'impl_changed_files',
+        title: `工作区当前变更文件清单（${files.length} 个）`,
+        defaultOpen: files.length > 0 && files.length <= 20,
+        bodyHtml: filesHtml,
       })}
     `;
-  } else if (state.activeTab === 'mr') {
+  } else if (activeStage === 'build_test') {
+    const rBuild = latestRunOf('build_test');
+    const buildDone = rBuild?.status === 'SUCCESS' && !(t.is_running && t.current_stage === 'build_test');
+    tabBody = `
+      <div class="section-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">5. 编译与单测硬门禁（docs/build-test-report.md）</h4>
+          <div class="row" style="gap:6px;">
+            ${buildDone ? nodeBadge(rBuild) : ''}
+            ${art.build_test_report_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/build_test" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
+          </div>
+        </div>
+        ${renderModuleRunBar('build_test', '编译与单测', true)}
+        <div class="md-body">${renderMarkdown(art.build_test_report_md)}</div>
+      </div>
+    `;
+  } else if (activeStage === 'selftest') {
+    const rSelf = latestRunOf('selftest');
+    const selfDone = (rSelf?.status === 'SUCCESS' || (Boolean(art.selftest_report_md) && ['REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL', 'DELIVERING', 'DELIVERED'].includes(t.status)))
+      && t.status !== 'WAIT_MANUAL_SELFTEST' && !(t.is_running && t.current_stage === 'selftest');
+    tabBody = `
+      ${manualSelfHtml}
+      <div class="section-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">6. 本地自测报告（docs/selftest-report.md · 模式：<code>${esc(t.selftest_mode || 'auto_local')}</code>）</h4>
+          <div class="row" style="gap:8px;">
+            ${selfDone ? nodeBadge(rSelf, '已完成', t.selftest_mode === 'unit_only' ? 'unit_only 模式' : '') : ''}
+            <a href="http://localhost:18051/lms/login.html" target="_blank" style="font-size:12px;font-weight:500;">打开本地 LMS ↗</a>
+            ${art.selftest_report_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/selftest" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
+          </div>
+        </div>
+        ${renderModuleRunBar('selftest', '本地自测', true)}
+        <div class="md-body">${renderMarkdown(art.selftest_report_md)}</div>
+        ${!showLive ? renderLiveVisualShell(t, true) : ''}
+      </div>
+    `;
+  } else if (activeStage === 'review') {
+    const rRev = latestRunOf('review');
+    const revDone = rRev?.status === 'SUCCESS' && t.status !== 'WAIT_REVIEW_DECISION' && !(t.is_running && t.current_stage === 'review');
+    tabBody = `
+      ${reviewDecisionHtml}
+      <div class="section-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">7. 独立代码审查与需求覆盖核对（docs/code-review.md）</h4>
+          <div class="row" style="gap:6px;">
+            ${revDone ? nodeBadge(rRev) : ''}
+            ${art.review_report_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/review" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
+          </div>
+        </div>
+        ${renderModuleRunBar('review', '独立代码审查', true)}
+        <div class="md-body">${renderMarkdown(art.review_report_md)}</div>
+      </div>
+    `;
+  } else if (activeStage === 'draft_mr') {
     const showGateB = t.status === 'WAIT_MR_APPROVAL' || (t.status === 'FAILED' && t.current_stage === 'deliver');
     const suggested = new Set(draft.suggested_files || []);
     const fileChecks = files.length ? files.map(f => `
@@ -1373,113 +1728,12 @@ function renderDetail() {
       </label>
     `).join('') : '<div class="hint">当前仓库没有未提交变更文件</div>';
 
-    // 交付证明（Proof of Work）核验卡（软门禁默认：红/黄灯置顶展示；交付完成且全部达标时自动折叠）
-    const pow = d.proof_of_work;
-    const powIcon = (st) => st === 'pass' ? '✅' : (st === 'fail' ? '❌' : '⚠️');
-    const powBorder = pow ? (pow.overall === 'fail' ? '#dc2626' : (pow.overall === 'warn' ? '#d97706' : '#16a34a')) : '#cbd5e1';
-    const powBg = pow ? (pow.overall === 'fail' ? '#fef2f2' : (pow.overall === 'warn' ? '#fffbeb' : '#f0fdf4')) : '#f8fafc';
-    const powHtml = pow ? renderCard({
-      key: 'mr_pow',
-      title: `📋 交付证明核验（Proof of Work · ${pow.passed_count}/${pow.total_count} 通过）`,
-      badgeHtml: `<span class="muted-sm">${pow.has_blocking_issues ? '存在红灯项，请核对或勾选强行放行' : (pow.warn_count ? '存在黄灯提示项' : '全部达标')}</span>`,
-      defaultOpen: !(isDelivered && pow.overall === 'pass'),
-      extraStyle: `border-color:${powBorder};background:${powBg};`,
-      bodyHtml: `
-        <div style="display:flex;flex-direction:column;gap:5px;font-size:13px;">
-          ${(pow.items || []).map(it =>
-            `<div>${powIcon(it.status)} <strong>${esc(it.label)}</strong>：<span class="muted-sm" style="color:inherit;">${esc(it.detail)}</span></div>`
-          ).join('')}
-        </div>
-      `,
-    }) : '';
-
-    // GitLab MR 评审意见闭环（changes-requested）卡片
     const mw = d.mr_watch;
-    const showMrWatch = t.status === 'DELIVERED' || Boolean(mw);
-    const mwPending = mw?.pending_comments || [];
-    const mwMrs = mw?.mrs || [];
-    const mwMaxRetries = state.health?.mr_watch?.max_retries ?? 2;
-    const mrWatchHtml = showMrWatch ? `
-      <div class="section-card" style="border-color:${mw?.escalated ? '#dc2626' : (mwPending.length ? '#d97706' : '#cbd5e1')};">
-        <h4>
-          <span>🔁 GitLab MR 评审意见闭环（0 额度轮询 · 半自动合并修复）</span>
-          <div class="row" style="gap:6px;">
-            <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="pollMrWatch(${t.id})">立即拉取评审评论</button>
-            <button class="mini-btn" onclick="toggleMrWatch(${t.id}, ${mw?.enabled ? 'false' : 'true'})">${mw?.enabled ? '暂停监听' : '开启监听'}</button>
-          </div>
-        </h4>
-        <div class="hint" style="margin-bottom:8px;">
-          监听状态：<strong>${mw?.enabled ? '运行中' : '已暂停/未登记'}</strong>
-          · 已修复轮次：<code>${mw?.fix_rounds || 0} / ${mwMaxRetries}</code>
-          · 上次拉取：<code>${esc(mw?.last_polled_at || '尚未拉取')}</code>
-          ${mw?.waiting_quiet_sec ? ` · <span style="color:#b45309;">防抖等待中（约 ${mw.waiting_quiet_sec}s）</span>` : ''}
-        </div>
-        ${mwMrs.length ? `
-          <div style="margin-bottom:8px;font-size:13px;">
-            追踪 MR：${mwMrs.map(m =>
-              `<a href="${esc(m.web_url)}" target="_blank" style="margin-right:10px;">!${esc(m.iid)} (${esc(m.target)} · ${esc(m.state)})</a>`
-            ).join('')}
-          </div>
-        ` : '<div class="hint" style="margin-bottom:8px;">尚未登记 open MR，可点右上角「立即拉取评审评论」自动按当前分支发现。</div>'}
-        ${mw?.escalated ? `
-          <div class="err-banner" style="margin-bottom:8px;">
-            <strong>🛑 已触发熔断升级叫人：</strong>${esc(mw.escalate_reason || '超过重试次数或超时上限')}
-          </div>
-        ` : ''}
-        ${mw?.error_message ? `<div class="hint" style="color:var(--danger);margin-bottom:8px;">拉取告警：${esc(mw.error_message)}</div>` : ''}
-        ${mwPending.length ? `
-          <div class="form-field">
-            <label>待处理评审评论（共 ${mwPending.length} 条，勾选后一次性打包修复、只编译一次）：</label>
-            <div class="file-list" style="max-height:220px;">
-              ${mwPending.map(c => `
-                <label class="file-row" style="align-items:flex-start;">
-                  <input type="checkbox" class="mr-comment-cb" value="${c.note_id}" checked />
-                  <div>
-                    <div><strong>${esc(c.author)}</strong> <span class="muted-sm">[!${esc(c.mr_iid)} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}</span></div>
-                    <div style="white-space:pre-wrap;font-size:12px;margin-top:2px;">${esc(c.body)}</div>
-                  </div>
-                </label>
-              `).join('')}
-            </div>
-          </div>
-          <div class="form-field">
-            ${renderReplyComposer({
-              taskId: t.id,
-              slotKey: 'mrWatchFix',
-              inputId: 'mrWatchExtraNote',
-              rows: 2,
-              placeholder: '可选：给修复代理补充说明（如某条只需解释无需改动，支持 Ctrl+V 粘贴截图 / 拖拽图片）...',
-              disabled: Boolean(t.is_running),
-              hintText: '支持 Ctrl+V 贴图 · 附带截图会自动交给修复代理查看',
-            })}
-          </div>
-          <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:8px;">
-            <label class="check-row"><input type="checkbox" id="chkMrWatchFresh" checked /> 开新会话修复（Fresh Context）</label>
-            ${mw?.escalated ? `<label class="check-row" style="color:var(--danger);"><input type="checkbox" id="chkMrWatchOverride" /> 人工确认解除熔断再修一轮</label>` : ''}
-          </div>
-          <div class="row" style="flex-wrap:wrap;gap:8px;">
-            <button class="secondary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchTriage(${t.id})">🔍 AI 只读核实选中评论（不改代码）</button>
-            <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchFix(${t.id})">🔧 合并修复选中评论（修完停在闸门 B，绝不自动 push）</button>
-          </div>
-        ` : '<div class="hint">当前暂无待处理的新评审意见。</div>'}
-        ${art.mr_triage_md ? `
-          <div style="margin-top:12px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">
-            <div class="row-between" style="margin-bottom:6px;">
-              <strong>🔍 AI 只读核实结论（mr-triage.md）</strong>
-              <a href="/api/tasks/${t.id}/docs/mr_triage" target="_blank" class="muted-sm">独立阅读页 ↗</a>
-            </div>
-            <div class="md-body" style="max-height:360px;overflow:auto;">${renderMarkdown(art.mr_triage_md)}</div>
-          </div>
-        ` : ''}
-      </div>
-    ` : '';
-
     const deliveredBadge = isDelivered ? '<span class="status-badge st-DELIVERED">✓ 已交付</span>' : '';
     const previouslyDelivered = Boolean(art.deliver_result) || Number(mw?.fix_rounds || 0) > 0;
 
     tabBody = `
-      ${powHtml}
-      ${mrWatchHtml}
+      ${renderPowCard('mr_pow', !(isDelivered && pow?.overall === 'pass'))}
       ${renderModuleRunBar('draft_mr', '起草 MR 草稿', true)}
       ${showGateB ? `
       <div class="gate-banner">
@@ -1508,14 +1762,14 @@ function renderDetail() {
         key: 'mr_dryrun',
         title: 'mr-create.sh --dry-run 预检输出',
         badgeHtml: deliveredBadge,
-        defaultOpen: !isDelivered,
+        defaultOpen: true,
         bodyHtml: `<pre class="doc-view" style="max-height:170px;">${esc(draft.dry_run_output || '（尚未运行 dry-run）')}</pre>`,
       })}
       ${renderCard({
         key: 'mr_commit',
         title: 'MR 标题与 Commit 信息',
         badgeHtml: deliveredBadge,
-        defaultOpen: !isDelivered,
+        defaultOpen: true,
         bodyHtml: `
           <div class="form-field">
             <label>MR 标题（不带 Draft:）</label>
@@ -1537,7 +1791,7 @@ function renderDetail() {
             <button class="${state.mrDescEditMode ? 'active' : ''}" onclick="setMrDescMode(true)">编辑源码</button>
           </span>
         `,
-        defaultOpen: !isDelivered || state.mrDescEditMode,
+        defaultOpen: true,
         bodyHtml: `
           <textarea id="draftMrDesc" class="code-area" style="min-height:190px;display:${state.mrDescEditMode ? 'block' : 'none'};">${esc(draft.mr_description || '')}</textarea>
           <div class="md-body" id="draftMrDescPreview" style="display:${state.mrDescEditMode ? 'none' : 'block'};">${renderMarkdown(draft.mr_description)}</div>
@@ -1547,40 +1801,49 @@ function renderDetail() {
         key: 'mr_zentao',
         title: '禅道备注（纯文本，绝不写测试库自测 SQL）',
         badgeHtml: deliveredBadge,
-        defaultOpen: !isDelivered,
+        defaultOpen: true,
         bodyHtml: `<textarea id="draftZentaoNote" class="code-area" style="min-height:220px;">${esc(draft.zentao_note || '')}</textarea>`,
       })}
-      ${art.deliver_result ? renderCard({
-        key: 'mr_deliver',
-        title: 'mr-create.sh 交付回读结果',
-        badgeHtml: deliveredBadge,
-        defaultOpen: mwPending.length === 0,
-        bodyHtml: `
-          ${renderModuleRunBar('deliver', '执行交付', false)}
-          <pre class="doc-view">${esc(art.deliver_result)}</pre>
-        `,
-      }) : ''}
     `;
-  } else if (state.activeTab === 'zentao') {
+  } else if (activeStage === 'deliver') {
+    const mw = d.mr_watch;
+    const mwPending = mw?.pending_comments || [];
+    const showMrWatch = t.status === 'DELIVERED' || Boolean(mw);
+    const mrWatchHtml = showMrWatch ? renderMrWatchSection(t, mw, d.mr_product_inquiry || null, art) : '';
+    const deliveredBadge = isDelivered ? '<span class="status-badge st-DELIVERED">✓ 已交付</span>' : '';
+
     tabBody = `
+      ${mrWatchHtml}
       <div class="section-card">
-        <h4>禅道原始信息与用户补充（docs/zentao.md）</h4>
-        <div class="md-body">${renderMarkdown(art.zentao_md)}</div>
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <h4 style="margin:0;">9. mr-create.sh 正式交付回读结果</h4>
+          ${deliveredBadge}
+        </div>
+        ${renderModuleRunBar('deliver', '执行交付', false)}
+        ${art.deliver_result
+          ? `<pre class="doc-view">${esc(art.deliver_result)}</pre>`
+          : `<div class="empty-state" style="padding:28px 16px;">
+               <div class="empty-title">尚未执行正式交付</div>
+               <div style="margin-bottom:10px;">请在「8.MR草稿」节点核对草稿并勾选要提交的文件后，点击确认交付触发 <code>mr-create.sh</code>。</div>
+               <button class="primary mini-btn" onclick="switchTab('draft_mr')">前往 8.MR草稿 节点 →</button>
+             </div>`
+        }
       </div>
     `;
-  } else if (state.activeTab === 'logs') {
-    const runs = d.step_runs || [];
+  } else if (activeStage === 'flow') {
+    tabBody = renderPipelineFlowPanelHtml(d, { isFullPage: false });
+  } else if (activeStage === 'logs') {
     const events = d.events || [];
     tabBody = `
       <div class="section-card">
-        <h4>阶段执行记录与结构化轨迹</h4>
+        <h4>全流程阶段执行记录与结构化轨迹</h4>
         <table>
           <thead><tr><th>ID</th><th>阶段</th><th>引擎</th><th>状态</th><th>耗时 / 费用</th><th>摘要</th><th>轨迹 / 日志</th></tr></thead>
           <tbody>
             ${runs.map(r => `
               <tr>
                 <td>#${r.id}</td>
-                <td><code>${esc(r.stage)}</code> #${r.attempt}</td>
+                <td><code style="cursor:pointer;color:var(--primary);" onclick="switchTab('${esc(r.stage)}')" title="点击跳转到该节点视图">${esc(r.stage)}</code> #${r.attempt}</td>
                 <td>${esc(r.engine)}${r.model ? '<br/><span class="muted-sm">' + esc(r.model) + '</span>' : ''}</td>
                 <td><span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':'st-ANALYZING'}">${esc(r.status)}</span></td>
                 <td>${r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + 's' : '-'}${r.cost_usd > 0 ? '<br/><span class="muted-sm">$' + Number(r.cost_usd).toFixed(3) + '</span>' : ''}</td>
@@ -1614,8 +1877,13 @@ function renderDetail() {
     `;
   }
 
-  document.getElementById('detailBody').innerHTML =
-    stepperHtml + metaHtml + takeoverHtml + conflictHtml + liveHtml + errHtml + manualSelfHtml + reviewDecisionHtml + tabsHtml + tabBody;
+  const detailRoot = document.getElementById('detailBody');
+  detailRoot.innerHTML =
+    metaHtml + takeoverHtml + conflictHtml + liveHtml + errHtml + stepperHtml + gateJumpHtml + tabBody;
+  hydrateMermaidDiagrams(detailRoot);
+  if (activeStage === 'flow') {
+    mountPipelineFlowCanvas(detailRoot, d);
+  }
 
   const traceBox = document.getElementById('liveTraceList');
   if (traceBox) traceBox.scrollTop = traceBox.scrollHeight;
@@ -1923,6 +2191,8 @@ async function rerunStageWithInput(taskId, stage, inputId, slotKey = '') {
       body: JSON.stringify({ stage, feedback, images, resume_session: true }),
     });
     if (slotKey) clearSlot(slotKey);
+    state.userPinnedTab = false;
+    state.activeTab = stage;
     toast(`已带补充指令重跑 [${stage}]`);
     await reloadSelectedDetail(true);
     await loadTasks();
@@ -2028,6 +2298,229 @@ function toggleSection(taskId, key, defaultOpen) {
   renderDetail();
 }
 
+function extractPqaQuestionMeta(rawQ) {
+  const txt = String(rawQ || '').trim();
+  const firstLine = (txt.split('\n')[0] || '')
+    .replace(/\*\*/g, '')
+    .replace(/^`+|`+$/g, '')
+    .trim();
+  let rec = '';
+  const m = txt.match(/(?:我方推荐|推荐方案|推荐口径|推荐|建议)\s*[：:]\s*([^\n]+)/);
+  if (m && m[1]) {
+    rec = m[1].replace(/\*\*$/g, '').replace(/^\*\*/g, '').trim();
+  }
+  return {
+    title: firstLine || txt.slice(0, 50),
+    recommendation: rec || '按推荐方案处理',
+    hasExplicitRec: Boolean(rec),
+  };
+}
+
+function ensurePqaTriageSync(techQs, bizQs) {
+  const sig = JSON.stringify({ t: techQs || [], b: bizQs || [] });
+  if (!state.pqaTriage || state.pqaTriage.sig !== sig) {
+    state.pqaTriage = { sig, tech: {}, biz: {} };
+    state.pqaForceComposer = false;
+  }
+  return state.pqaTriage;
+}
+
+function buildClientProductDraftContent(t, remainingBizQs, channel = 'group') {
+  const cleanTitle = String(t?.title || `禅道 #${t?.zentao_id || ''}`).trim();
+  const refLink = t?.zentao_url
+    ? `[#${t.zentao_id}《${cleanTitle}》](${t.zentao_url})`
+    : `#${t?.zentao_id || ''}《${cleanTitle}》`;
+  const numbered = remainingBizQs.length
+    ? remainingBizQs.map((q, i) => {
+        const lines = String(q || '').split('\n');
+        const first = (lines[0] || '').trim();
+        const rest = lines.slice(1).filter(l => l.trim()).map(l => `   ${l.trim()}`);
+        return [`${i + 1}. ${first}`, ...rest].join('\n');
+      }).join('\n')
+    : '1. （请补充需要产品确认的业务问题）';
+  const tail = channel === 'dm' ? PQA_DM_TAIL_HINT : PQA_GROUP_TAIL_HINT;
+  return `关于禅道 ${refLink}，开发前有几个业务口径麻烦确认下：\n\n${numbered}\n\n${tail}`;
+}
+
+function syncPqaDraftWithBizTriage() {
+  const d = state.selectedDetail;
+  const t = d?.task;
+  const inq = d?.product_inquiry;
+  if (!t || !inq) return;
+  const techQs = inq.tech_questions || [];
+  const bizQs = inq.biz_questions || [];
+  const tri = ensurePqaTriageSync(techQs, bizQs);
+  const remaining = bizQs.filter((_, idx) => {
+    const mode = tri.biz[idx]?.mode || 'ask';
+    return mode === 'ask';
+  });
+  const draft = getEffectivePqaDraft(inq);
+  if (!draft) return;
+  if (remaining.length === bizQs.length) {
+    draft.draft_content = inq.draft_content || buildClientProductDraftContent(t, remaining, inq.channel || 'group');
+    draft._contentDirty = false;
+  } else if (remaining.length > 0) {
+    draft.draft_content = buildClientProductDraftContent(t, remaining, inq.channel || 'group');
+    draft._contentDirty = true;
+  }
+}
+
+function setPqaItemMode(kind, idx, mode) {
+  const inq = state.selectedDetail?.product_inquiry;
+  if (!inq) return;
+  const techQs = inq.tech_questions || [];
+  const bizQs = inq.biz_questions || [];
+  const tri = ensurePqaTriageSync(techQs, bizQs);
+  const bucket = kind === 'tech' ? tri.tech : tri.biz;
+  const rawQ = (kind === 'tech' ? techQs : bizQs)[idx] || '';
+  const meta = extractPqaQuestionMeta(rawQ);
+  const cur = bucket[idx] || { mode: kind === 'tech' ? 'pending' : 'ask', answer: '' };
+  const defaultIdle = kind === 'tech' ? 'pending' : 'ask';
+  const nextMode = (cur.mode === mode && mode !== defaultIdle) ? defaultIdle : mode;
+  let nextAns = cur.answer || '';
+  if (nextMode === 'rec') {
+    nextAns = meta.recommendation;
+  } else if (nextMode === 'custom' && !nextAns) {
+    nextAns = meta.hasExplicitRec ? meta.recommendation : '';
+  }
+  bucket[idx] = { mode: nextMode, answer: nextAns };
+  if (kind === 'biz') {
+    syncPqaDraftWithBizTriage();
+  }
+  renderDetail();
+  if (nextMode === 'custom') {
+    const inp = document.getElementById(`pqa_ans_${kind}_${idx}`);
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+}
+
+function setPqaItemAnswer(kind, idx, val) {
+  const inq = state.selectedDetail?.product_inquiry;
+  if (!inq) return;
+  const tri = ensurePqaTriageSync(inq.tech_questions || [], inq.biz_questions || []);
+  const bucket = kind === 'tech' ? tri.tech : tri.biz;
+  if (!bucket[idx]) bucket[idx] = { mode: 'custom', answer: '' };
+  bucket[idx].answer = String(val || '');
+}
+
+function setAllPqaMode(kind, mode) {
+  const inq = state.selectedDetail?.product_inquiry;
+  if (!inq) return;
+  const techQs = inq.tech_questions || [];
+  const bizQs = inq.biz_questions || [];
+  const tri = ensurePqaTriageSync(techQs, bizQs);
+  const list = kind === 'tech' ? techQs : bizQs;
+  const bucket = kind === 'tech' ? tri.tech : tri.biz;
+  list.forEach((rawQ, idx) => {
+    const meta = extractPqaQuestionMeta(rawQ);
+    bucket[idx] = {
+      mode,
+      answer: mode === 'rec' ? meta.recommendation : (bucket[idx]?.answer || ''),
+    };
+  });
+  if (kind === 'biz') {
+    syncPqaDraftWithBizTriage();
+  }
+  renderDetail();
+}
+
+function buildSelfDecidedChatText() {
+  const inq = state.selectedDetail?.product_inquiry;
+  if (!inq) return '';
+  const techQs = inq.tech_questions || [];
+  const bizQs = inq.biz_questions || [];
+  const tri = ensurePqaTriageSync(techQs, bizQs);
+
+  const techLines = [];
+  techQs.forEach((q, idx) => {
+    const st = tri.tech[idx];
+    if (st && (st.mode === 'rec' || st.mode === 'custom')) {
+      const meta = extractPqaQuestionMeta(q);
+      const ans = (st.answer || '').trim() || meta.recommendation;
+      techLines.push(`- 技术第 ${idx + 1} 项（${meta.title.slice(0, 48)}）：${ans}`);
+    }
+  });
+
+  const bizLines = [];
+  bizQs.forEach((q, idx) => {
+    const st = tri.biz[idx];
+    if (st && (st.mode === 'rec' || st.mode === 'custom')) {
+      const meta = extractPqaQuestionMeta(q);
+      const ans = (st.answer || '').trim() || meta.recommendation;
+      bizLines.push(`- 业务原第 ${idx + 1} 项（${meta.title.slice(0, 48)}）：${ans}`);
+    }
+  });
+
+  if (!techLines.length && !bizLines.length) return '';
+  const parts = ['以下待确认项由我直接拍板，请写入已拍板决策并从待确认清单中移除：'];
+  if (techLines.length) {
+    parts.push('【技术/研发拍板】\n' + techLines.join('\n'));
+  }
+  if (bizLines.length) {
+    parts.push('【业务口径我直接定（无需再问产品）】\n' + bizLines.join('\n'));
+  }
+  return parts.join('\n\n');
+}
+
+async function applySelfDecidedToChat(taskId, sendNow = false) {
+  const text = buildSelfDecidedChatText();
+  if (!text) {
+    toast('请先在问题右上角点选「按推荐」或「我自己定」');
+    return;
+  }
+  const cur = getComposerDraft('planChat').trim();
+  const nextText = cur ? `${cur}\n\n${text}` : text;
+  setComposerDraft('planChat', nextText);
+  // 确保方案讨论区处于展开状态
+  state.sectionToggles[`${taskId}:plan_chat`] = true;
+  renderDetail();
+  if (sendNow) {
+    await chatPlan(taskId, false);
+    return;
+  }
+  const ta = document.getElementById('planChatInput');
+  if (ta) {
+    ta.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    ta.focus();
+  }
+  toast('已填入下方方案续聊框，可补充修改后点发送');
+}
+
+function renderPqaInteractiveList(kind, items) {
+  const inq = state.selectedDetail?.product_inquiry;
+  const tri = ensurePqaTriageSync(inq?.tech_questions || [], inq?.biz_questions || []);
+  const bucket = kind === 'tech' ? tri.tech : tri.biz;
+  return `<div class="pqa-q-list">${items.map((q, idx) => {
+    const meta = extractPqaQuestionMeta(q);
+    const cur = bucket[idx] || { mode: kind === 'tech' ? 'pending' : 'ask', answer: '' };
+    const isDecided = cur.mode === 'rec' || cur.mode === 'custom';
+    const pillsHtml = kind === 'biz'
+      ? `
+        <button type="button" class="pqa-pill ${cur.mode === 'ask' ? 'active-ask' : ''}" onclick="setPqaItemMode('biz', ${idx}, 'ask')" title="保留在下方发给产品同事的钉钉草稿中">👥 问产品</button>
+        <button type="button" class="pqa-pill ${cur.mode === 'rec' ? 'active-rec' : ''}" onclick="setPqaItemMode('biz', ${idx}, 'rec')" title="采用推荐口径由我直接拍板，并自动从问产品草稿剔除">✓ 我定(按推荐)</button>
+        <button type="button" class="pqa-pill ${cur.mode === 'custom' ? 'active-custom' : ''}" onclick="setPqaItemMode('biz', ${idx}, 'custom')" title="由我自定义输入口径，并自动从问产品草稿剔除">✎ 我自己定</button>
+      `
+      : `
+        <button type="button" class="pqa-pill ${cur.mode === 'rec' ? 'active-rec' : ''}" onclick="setPqaItemMode('tech', ${idx}, 'rec')" title="一键采用推荐技术方案">✓ 按推荐</button>
+        <button type="button" class="pqa-pill ${cur.mode === 'custom' ? 'active-custom' : ''}" onclick="setPqaItemMode('tech', ${idx}, 'custom')" title="自定义填写技术决策">✎ 自定义</button>
+      `;
+    return `
+      <div class="pqa-q-item ${isDecided ? 'is-decided' : ''}">
+        <div class="pqa-q-item-top">
+          <span class="pqa-q-idx">#${idx + 1}${isDecided ? ' · 已由你拍板' : (kind === 'biz' ? ' · 待问产品' : '')}</span>
+          <div class="pqa-q-pills">${pillsHtml}</div>
+        </div>
+        <div class="md-body pqa-q-body">${renderMarkdown(q)}</div>
+        ${cur.mode === 'rec' ? `<div class="pqa-q-ans-preview"><strong>✓ 你的拍板：</strong>${esc(cur.answer || meta.recommendation)}</div>` : ''}
+        ${cur.mode === 'custom' ? `<input type="text" id="pqa_ans_${kind}_${idx}" class="pqa-q-ans-input" value="${esc(cur.answer)}" oninput="setPqaItemAnswer('${kind}', ${idx}, this.value)" placeholder="输入你对第 ${idx + 1} 项的决定..." />` : ''}
+      </div>
+    `;
+  }).join('')}</div>`;
+}
+
 function renderProductQASection(t, inq, planMd, pastGateA = false) {
   if (!inq) {
     if (!planMd || !planMd.trim()) return '';
@@ -2046,10 +2539,16 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
   const srcMeta = PQA_SOURCE_LABEL[draft.product_source] || (draft.product_user_id ? { text: draft.product_source || '已匹配', cls: '' } : { text: '未匹配·请搜索选择', cls: 'warn' });
   const techQs = inq.tech_questions || [];
   const bizQs = inq.biz_questions || [];
+  const tri = ensurePqaTriageSync(techQs, bizQs);
+  const decidedTechCount = techQs.filter((_, i) => ['rec', 'custom'].includes(tri.tech[i]?.mode)).length;
+  const decidedBizCount = bizQs.filter((_, i) => ['rec', 'custom'].includes(tri.biz[i]?.mode)).length;
+  const askBizCount = Math.max(0, bizQs.length - decidedBizCount);
+  const totalSelfDecided = decidedTechCount + decidedBizCount;
+
   const replies = inq.replies || [];
   const pendingReplies = inq.pending_replies || [];
   const isSent = inq.status === 'SENT_WAITING' || inq.status === 'REPLIED_UPDATING' || inq.status === 'REPLIED_DONE';
-  const showComposer = !isSent || state.pqaShowComposer;
+  const showDingTalkSendArea = (!isSent || state.pqaShowComposer) && (askBizCount > 0 || state.pqaForceComposer);
 
   const hitsHtml = (state.pqaSearchHits || []).length
     ? `<div class="pqa-search-hits">
@@ -2147,24 +2646,52 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
         <div class="pqa-box tech">
           <div class="pqa-box-head">
             <span>🔧 技术 / 研发待确认（待你定 · ${techQs.length} 项）</span>
-            ${techQs.length ? `<button class="mini-btn" onclick="fillTechQuestionsToChat()">填入续聊框</button>` : ''}
+            <div class="row" style="gap:4px;">
+              ${techQs.length ? `<button class="mini-btn" onclick="setAllPqaMode('tech', 'rec')" title="全部技术待确认项一键采用推荐方案">全按推荐</button>` : ''}
+              ${techQs.length ? `<button class="mini-btn" onclick="fillTechQuestionsToChat()">填入续聊框</button>` : ''}
+            </div>
           </div>
           ${techQs.length
-            ? `<div class="md-body pqa-q-md">${renderMarkdown(formatQuestionsAsMarkdown(techQs))}</div>`
+            ? renderPqaInteractiveList('tech', techQs)
             : `<div class="hint">无纯技术待拍板项（或在下方续聊框直接回复技术意见）。</div>`}
         </div>
         <div class="pqa-box biz">
           <div class="pqa-box-head">
-            <span>📋 业务 / 需求待确认（问产品 · ${bizQs.length} 项）</span>
+            <span>📋 业务 / 需求待确认（问产品 ${askBizCount} · 我定 ${decidedBizCount}）</span>
+            ${bizQs.length ? `
+            <div class="row" style="gap:4px;">
+              <button class="mini-btn" onclick="setAllPqaMode('biz', 'rec')" title="全部业务问题由我按推荐直接拍板，不发钉钉问产品">全按推荐我定</button>
+              ${decidedBizCount > 0 ? `<button class="mini-btn" onclick="setAllPqaMode('biz', 'ask')" title="全部恢复为发钉钉问产品">全归问产品</button>` : ''}
+            </div>` : ''}
           </div>
           ${bizQs.length
-            ? `<div class="md-body pqa-q-md">${renderMarkdown(formatQuestionsAsMarkdown(bizQs))}</div>`
+            ? renderPqaInteractiveList('biz', bizQs)
             : `<div class="hint">未识别到需要问产品的业务问题；如需沟通可直接在下方编辑内容发送。</div>`}
         </div>
       </div>
 
+      ${totalSelfDecided > 0 ? `
+      <div class="pqa-self-bar">
+        <div>
+          <strong>✅ 你已直接拍板 ${totalSelfDecided} 项</strong>（技术 ${decidedTechCount} · 业务 ${decidedBizCount}）
+          <span style="margin-left:6px;opacity:.9;">
+            ${askBizCount > 0 ? `· 下方问产品草稿已自动剔除并重排剩余 ${askBizCount} 项，两边可同时发` : '· 无需再发钉钉问产品，直接发给 AI 落入方案即可'}
+          </span>
+        </div>
+        <div class="row" style="gap:6px;">
+          <button class="mini-btn" onclick="applySelfDecidedToChat(${t.id}, false)">⬇️ 填入下方续聊框 (${totalSelfDecided})</button>
+          <button class="success mini-btn" ${t.is_running ? 'disabled' : ''} onclick="applySelfDecidedToChat(${t.id}, true)">⚡ 直接发给 AI 更新方案</button>
+        </div>
+      </div>` : ''}
+
       ${inq.error_message ? `<div class="err-banner" style="margin-bottom:10px;padding:8px 10px;">钉钉调用提示：${esc(inq.error_message)}</div>` : ''}
 
+      ${(!isSent && askBizCount === 0 && !state.pqaForceComposer) ? `
+      <div class="pqa-people" style="margin-bottom:0;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;background:#f0fdf4;border-color:#bbf7d0;">
+        <span style="color:#166534;font-size:12.5px;">✅ 当前没有需要发钉钉问产品的条目（${bizQs.length ? '全部业务问题均已切为你自行拍板' : '无业务待确认问题'}）。</span>
+        <button class="mini-btn" onclick="state.pqaForceComposer=true;renderDetail()">仍要手工发钉钉消息</button>
+      </div>
+      ` : `
       <div class="pqa-people">
         <div class="pqa-people-row">
           <span><strong>产品同事：</strong>${draft.product_name ? `<strong>${esc(draft.product_name)}</strong>` : '<span style="color:var(--warn);">未识别</span>'}</span>
@@ -2193,7 +2720,7 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
 
       ${sentInfoHtml}
 
-      ${showComposer ? `
+      ${showDingTalkSendArea ? `
       <div class="pqa-people" style="margin-bottom:0;">
         <div class="row" style="margin-bottom:8px;">
           <div class="flex-1">
@@ -2214,7 +2741,7 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
             </div>
           </div>` : ''}
           <div class="row" style="justify-content:space-between;margin-bottom:5px;">
-            <label style="margin:0;">发给产品同事的消息草稿（发前可切“编辑源码”任意修改）</label>
+            <label style="margin:0;">发给产品同事的消息草稿（仅含上方标为「👥 问产品」的 ${askBizCount} 项，发前可切“编辑源码”任意修改）</label>
             <span class="mode-switch">
               <button class="${!state.pqaDraftEditMode ? 'active' : ''}" onclick="setPqaDraftMode(false)">Markdown 预览</button>
               <button class="${state.pqaDraftEditMode ? 'active' : ''}" onclick="setPqaDraftMode(true)">编辑源码</button>
@@ -2236,6 +2763,7 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
           </div>
         </div>
       </div>` : ''}
+      `}
 
       ${pendingHtml}
       ${repliesHtml}
@@ -2268,10 +2796,19 @@ function togglePqaComposer() {
 }
 
 function fillTechQuestionsToChat() {
-  const techQs = state.selectedDetail?.product_inquiry?.tech_questions || [];
+  const inq = state.selectedDetail?.product_inquiry;
+  const techQs = inq?.tech_questions || [];
   if (!techQs.length) return;
-  const tpl = '关于技术/研发待确认项，我的决定如下：\n' +
-    techQs.map((q, i) => `${i + 1}. （请填写结论）  // 原问题：${q.split('\n')[0].slice(0, 60)}`).join('\n');
+  const tri = ensurePqaTriageSync(techQs, inq?.biz_questions || []);
+  const lines = techQs.map((q, i) => {
+    const meta = extractPqaQuestionMeta(q);
+    const st = tri.tech[i];
+    const ans = (st && (st.mode === 'rec' || st.mode === 'custom') && (st.answer || '').trim())
+      ? st.answer.trim()
+      : '（请填写结论）';
+    return `- 技术第 ${i + 1} 项（${meta.title.slice(0, 48)}）：${ans}`;
+  });
+  const tpl = '关于技术/研发待确认项，我的决定如下：\n' + lines.join('\n');
   const cur = getComposerDraft('planChat');
   setComposerDraft('planChat', cur ? `${cur}\n\n${tpl}` : tpl);
   renderDetail();
@@ -2466,9 +3003,410 @@ async function absorbProductReplies(taskId) {
 
 // ==================== 交互操作 ====================
 
+function switchMainPage(page) {
+  state.mainPage = page === 'flowmap' ? 'flowmap' : 'workbench';
+  document.querySelectorAll('#topPageTabs .top-tab-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.page === state.mainPage);
+  });
+  const wb = document.getElementById('workbenchGrid');
+  const fm = document.getElementById('flowmapPage');
+  if (wb) wb.style.display = state.mainPage === 'workbench' ? '' : 'none';
+  if (fm) fm.style.display = state.mainPage === 'flowmap' ? 'block' : 'none';
+  if (state.mainPage === 'flowmap') {
+    renderFlowmapPage();
+  } else {
+    renderDetail();
+  }
+}
+
+function setFlowDir(dir) {
+  state.flowDir = dir === 'LR' ? 'LR' : 'TD';
+  if (state.mainPage === 'flowmap') renderFlowmapPage();
+  else renderDetail();
+}
+
+function setFlowZoom(delta, exact = null) {
+  const next = exact !== null ? exact : (state.flowZoom + delta);
+  state.flowZoom = Math.max(60, Math.min(180, next));
+  document.querySelectorAll('.flowmap-canvas-inner').forEach(el => {
+    el.style.width = `${state.flowZoom}%`;
+  });
+  document.querySelectorAll('.flow-zoom-val').forEach(el => {
+    el.textContent = `${state.flowZoom}%`;
+  });
+}
+
+async function onFlowOverlayTaskChange(val) {
+  if (val === '__blueprint__') {
+    state.flowBlueprintOnly = true;
+    renderFlowmapPage();
+    return;
+  }
+  state.flowBlueprintOnly = false;
+  const tid = Number(val);
+  if (tid && tid !== state.selectedTaskId) {
+    await selectTask(tid, true);
+  }
+  renderFlowmapPage();
+}
+
+function buildPipelineFlowMermaid(detail, dir = 'TD') {
+  const d = (!state.flowBlueprintOnly || state.mainPage !== 'flowmap') ? detail : null;
+  const t = d?.task || null;
+  const runs = d?.step_runs || [];
+  const pqa = d?.product_inquiry || null;
+  const mw = d?.mr_watch || null;
+
+  const stageStats = (stKey) => {
+    if (!t) return '';
+    const list = runs.filter(r => r.stage === stKey);
+    if (!list.length) {
+      if (t.is_running && t.current_stage === stKey) return '\\n[● 正在执行...]';
+      return '';
+    }
+    const totalSec = list.reduce((s, r) => s + (Number(r.duration_ms || 0) / 1000), 0);
+    const totalUsd = list.reduce((s, r) => s + Number(r.cost_usd || 0), 0);
+    const parts = [`${list.length}次`];
+    if (totalSec > 0) parts.push(`${totalSec.toFixed(1)}s`);
+    if (totalUsd > 0) parts.push(`$${totalUsd.toFixed(2)}`);
+    if (t.is_running && t.current_stage === stKey) parts.unshift('● 运行中');
+    return `\\n[${parts.join(' · ')}]`;
+  };
+
+  const clsMap = {};
+  const setCls = (nodeId, cls) => { clsMap[nodeId] = cls; };
+  const allNodes = [
+    'G_entry', 'S_intake', 'S_clarify', 'S_analyze', 'G_gateA', 'B_chat', 'B_pqa',
+    'S_implement', 'S_build_test', 'S_selftest', 'G_manual_self', 'S_review', 'G_rev_dec',
+    'S_draft_mr', 'G_gateB', 'S_deliver', 'B_mr_watch', 'B_mr_triage', 'B_mr_pqa', 'B_mr_reply',
+  ];
+  allNodes.forEach(n => setCls(n, 'stIdle'));
+
+  if (t) {
+    setCls('G_entry', 'stDone');
+    STEPS.forEach(s => {
+      const sc = stepClass(t, s.key);
+      const nid = `S_${s.key}`;
+      if (sc === 'done') setCls(nid, 'stDone');
+      else if (sc === 'curr') setCls(nid, 'stCurr');
+      else if (sc === 'wait') setCls(nid, 'stDone');
+      else if (sc === 'fail') setCls(nid, 'stFail');
+    });
+
+    const pastGateA = [
+      'IMPLEMENTING', 'BUILDING_TESTING', 'SELFTESTING', 'WAIT_MANUAL_SELFTEST',
+      'REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL',
+      'DELIVERING', 'DELIVERED',
+    ].includes(t.status);
+
+    if (t.status === 'WAIT_PLAN_APPROVAL') setCls('G_gateA', 'stWait');
+    else if (pastGateA) setCls('G_gateA', 'stDone');
+
+    if ((d?.messages || []).filter(m => m.stage === 'analyze' && m.role === 'user').length > 0) {
+      setCls('B_chat', 'stDone');
+    }
+    if (pqa && ['SENT_WAITING', 'REPLIED_UPDATING'].includes(pqa.status)) setCls('B_pqa', 'stWait');
+    else if (pqa && pqa.status === 'REPLIED_DONE') setCls('B_pqa', 'stDone');
+
+    if (t.status === 'WAIT_MANUAL_SELFTEST') setCls('G_manual_self', 'stWait');
+    else if (t.selftest_mode === 'manual_local' && ['REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL', 'DELIVERING', 'DELIVERED'].includes(t.status)) {
+      setCls('G_manual_self', 'stDone');
+    }
+
+    if (t.status === 'WAIT_REVIEW_DECISION') setCls('G_rev_dec', 'stWait');
+
+    if (t.status === 'WAIT_MR_APPROVAL') setCls('G_gateB', 'stWait');
+    else if (t.status === 'DELIVERING' || t.status === 'DELIVERED') setCls('G_gateB', 'stDone');
+
+    if (t.status === 'DELIVERED' || mw) {
+      const pendingCnt = (mw?.pending_comments || []).length;
+      setCls('B_mr_watch', pendingCnt > 0 ? 'stWait' : (t.status === 'DELIVERED' ? 'stDone' : 'stIdle'));
+      if (runs.some(r => r.stage === 'mr_triage')) setCls('B_mr_triage', 'stDone');
+      if ((mw?.handled_comments || []).length > 0) setCls('B_mr_reply', 'stDone');
+      if (d?.mr_product_inquiry && d.mr_product_inquiry.status !== 'DRAFT') setCls('B_mr_pqa', 'stDone');
+    }
+  }
+
+  const classLines = Object.entries(clsMap).map(([nid, c]) => `  class ${nid} ${c};`).join('\n');
+  const selfModeLabel = t?.selftest_mode ? ` (当前: ${t.selftest_mode})` : '';
+
+  return [
+    `flowchart ${dir === 'LR' ? 'LR' : 'TD'}`,
+    '  classDef stDone fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d;',
+    '  classDef stCurr fill:#dbeafe,stroke:#2563eb,stroke-width:2.5px,color:#1e3a8a;',
+    '  classDef stWait fill:#fef3c7,stroke:#d97706,stroke-width:2.5px,color:#78350f;',
+    '  classDef stFail fill:#fee2e2,stroke:#dc2626,stroke-width:2.5px,color:#7f1d1d;',
+    '  classDef stIdle fill:#f8fafc,stroke:#94a3b8,stroke-width:1.3px,color:#334155;',
+    '',
+    '  G_entry(["禅道待办池选入 / 手工录单"]) --> S_intake',
+    `  S_intake["1.接单 (intake)\\n拉禅道 · 锁干净独立仓库 · 建 zentao.md${stageStats('intake')}"] --> S_clarify`,
+    `  S_clarify["2.需求解读 (clarify)\\n几句大白话 + 流程图重写需求 requirement.md${stageStats('clarify')}"] -- "自动衔接 · 不卡点" --> S_analyze`,
+    `  S_analyze["3.方案 (analyze)\\n只读扫仓写 plan.md · 拆技术与业务问题${stageStats('analyze')}"] --> G_gateA`,
+    '  G_gateA{"🛑 闸门 A：方案审批\\n(你定技术+部分业务 / 其余问产品)"}',
+    '',
+    '  G_gateA -- "你直接拍板 / 提意见" --> B_chat["原会话续聊 (--resume)\\n或开新会话更新方案"]',
+    '  B_chat --> S_analyze',
+    '  G_gateA -- "剩余业务问题发钉钉" --> B_pqa["建任务专项群@产品 / 私聊\\n5分钟0额度轮询自动回读"]',
+    '  B_pqa -- "吸收回复更新方案" --> S_analyze',
+    '',
+    `  G_gateA -- "✓ 批准方案放行" --> S_implement["4.编码 (implement)\\n切开发分支 · 最小改动 + 聚焦单测${stageStats('implement')}"]`,
+    `  S_implement --> S_build_test{"5.构建单测硬门禁 (build_test)\\n串行 BUILD 锁编译 + 单测 > 0${stageStats('build_test')}"}`,
+    '  S_build_test -- "失败喂报错自动回炉 (最多2轮)" --> S_implement',
+    '',
+    `  S_build_test -- "编译单测通过" --> S_selftest["6.自测 (selftest)${selfModeLabel}\\nunit_only | auto_local | manual_local${stageStats('selftest')}"]`,
+    '  S_selftest -- "unit_only / auto_local 完成" --> S_review',
+    '  S_selftest -- "manual_local 暂停" --> G_manual_self{"🧪 人工本地自测确认\\n(贴证据图放行或打回)"}',
+    '  G_manual_self -- "打回修复 (Fresh Context)" --> S_implement',
+    '  G_manual_self -- "确认通过" --> S_review',
+    '',
+    `  S_review["7.审查 (review)\\n独立引擎查需求覆盖 + 越界 + 代码质量${stageStats('review')}"] -- "PASS / PASS_WITH_NOTES" --> S_draft_mr`,
+    '  S_review -- "命中 P0 / NEEDS_FIX" --> G_rev_dec{"🔍 审查阻断人工决策"}',
+    '  G_rev_dec -- "按意见自动修复 (Fresh Context)" --> S_implement',
+    '  G_rev_dec -- "忽略阻断继续" --> S_draft_mr',
+    '',
+    `  S_draft_mr["8.MR草稿 (draft_mr)\\n交付证明 PoW + 起草 MR/禅道 + dry-run${stageStats('draft_mr')}"] --> G_gateB`,
+    '  G_gateB{"🛑 闸门 B：复核报告与草稿\\n逐个勾选文件 (绝不自动 push)"}',
+    `  G_gateB -- "✓ 二次确认执行交付" --> S_deliver["9.交付 (deliver)\\nmr-create.sh 提交 + 建 dev/master MR + 写禅道${stageStats('deliver')}"]`,
+    '',
+    '  S_deliver --> B_mr_watch["GitLab MR 评审意见监听\\n5分钟0额度轮询新评论"]',
+    '  B_mr_watch -- "收到评审意见" --> B_mr_triage["AI 只读核实分流 (mr-triage.md)\\n建议改 | 不改 | 需问产品"]',
+    '  B_mr_triage -- "不改项" --> B_mr_reply["一键礼貌回复并 Resolve"]',
+    '  B_mr_triage -- "需问产品项" --> B_mr_pqa["钉钉问产品确认口径"]',
+    '  B_mr_pqa --> B_mr_triage',
+    '  B_mr_triage -- "合并修复待改项 (Fresh Context, 停闸门B)" --> S_implement',
+    '',
+    classLines,
+  ].join('\n');
+}
+
+function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
+  const effectiveDetail = (isFullPage && state.flowBlueprintOnly) ? null : detail;
+  const t = effectiveDetail?.task || null;
+  const runsChrono = (effectiveDetail?.step_runs || []).slice().reverse();
+
+  const taskSelectorHtml = isFullPage ? `
+    <select class="mini-select" onchange="onFlowOverlayTaskChange(this.value)" title="选择要叠加实时流转状态的任务">
+      <option value="__blueprint__" ${state.flowBlueprintOnly || !t ? 'selected' : ''}>纯净标准全景图（不叠加具体任务）</option>
+      ${(state.tasks || []).map(item => `
+        <option value="${item.id}" ${(!state.flowBlueprintOnly && t && item.id === t.id) ? 'selected' : ''}>
+          叠加实时进度：#${esc(item.zentao_id)} [${esc(STATUS_LABEL[item.status] || item.status)}] ${esc((item.title || '').slice(0, 26))}
+        </option>
+      `).join('')}
+    </select>
+  ` : '';
+
+  const trailHtml = (t && runsChrono.length) ? `
+    <div class="flow-trail-strip">
+      <strong>👣 #${esc(t.zentao_id)} 实际走过的流转足迹（共 ${runsChrono.length} 步，点击可跳转对应节点）：</strong>
+      ${runsChrono.map((r, i) => {
+        const cls = r.status === 'SUCCESS' ? 'ok' : (r.status === 'FAILED' ? 'fail' : 'run');
+        const stLabel = STEP_MAP[r.stage]?.label || r.stage;
+        const dur = r.duration_ms ? `${(r.duration_ms / 1000).toFixed(1)}s` : '运行中';
+        return `${i > 0 ? '<span class="muted-sm">→</span>' : ''}
+          <span class="flow-trail-pill ${cls}" onclick="jumpFromFlowToStage('${esc(r.stage)}')" title="${esc(r.summary || '')}">
+            ${esc(stLabel)}${r.attempt > 1 ? ` #${r.attempt}` : ''} <span style="opacity:.75;">(${esc(dur)})</span>
+          </span>`;
+      }).join('')}
+    </div>
+  ` : '';
+
+  return `
+    <div class="${isFullPage ? 'flowmap-shell' : 'section-card'}">
+      <div class="flowmap-toolbar">
+        <div class="row" style="gap:8px;">
+          <strong style="font-size:14.5px;">🗺️ mt-pipeline 研发任务全生命周期流转图（9 阶段 · 双人工闸门 · 4 大自动闭环）</strong>
+          ${t ? `<span class="status-badge st-${esc(t.status)}">当前叠加：#${esc(t.zentao_id)} · ${esc(STATUS_LABEL[t.status] || t.status)}</span>` : '<span class="muted-sm">标准流程蓝图</span>'}
+        </div>
+        <div class="row" style="gap:6px;">
+          ${taskSelectorHtml}
+          <span class="mode-switch">
+            <button type="button" class="${state.flowDir !== 'LR' ? 'active' : ''}" onclick="setFlowDir('TD')">↕ 纵向 (TD)</button>
+            <button type="button" class="${state.flowDir === 'LR' ? 'active' : ''}" onclick="setFlowDir('LR')">↔ 横向 (LR)</button>
+          </span>
+          <button type="button" class="mini-btn" onclick="setFlowZoom(-15)">缩小 -</button>
+          <button type="button" class="mini-btn flow-zoom-val" onclick="setFlowZoom(0, 100)" title="点击重置为 100%">${state.flowZoom}%</button>
+          <button type="button" class="mini-btn" onclick="setFlowZoom(15)">放大 +</button>
+          <button type="button" class="mini-btn" onclick="copyCurrentFlowMermaid()">复制 Mermaid</button>
+        </div>
+      </div>
+
+      <div class="flowmap-legend">
+        <span><i class="flow-dot done"></i>已完成节点（附真实轮次/耗时/费用）</span>
+        <span><i class="flow-dot curr"></i>当前正在执行</span>
+        <span><i class="flow-dot wait"></i>人工闸门 / 待你决策</span>
+        <span><i class="flow-dot fail"></i>中断阻塞</span>
+        <span><i class="flow-dot idle"></i>尚未到达</span>
+        ${t ? '<span style="margin-left:auto;color:var(--primary);font-weight:500;">💡 点击图中任意「1.接单 ～ 9.交付」框可直接跳到该节点详情</span>' : ''}
+      </div>
+
+      <div class="flowmap-canvas">
+        <div class="flowmap-canvas-inner" style="width:${state.flowZoom}%;">
+          <div class="flow-svg-mount"><div class="hint" style="padding:40px;">正在渲染流程流转矢量图...</div></div>
+        </div>
+      </div>
+
+      ${trailHtml}
+
+      <div class="flow-rules-grid">
+        <div class="flow-rule-card">
+          <strong>1️⃣ 需求重写 + 闸门 A 分流闭环</strong>
+          接单后先自动输出大白话 + 业务流程图（不卡点），再扫仓生成方案并拆出「技术待你定 / 业务问产品」；你能定的直接拍板落方案，剩下的建专项群 @产品 5 分钟 0 额度轮询回读。
+        </div>
+        <div class="flow-rule-card">
+          <strong>2️⃣ 构建单测硬门禁 & 自动回炉</strong>
+          编码后强制走全局 <code>build-queue.sh</code> 串行锁编译并校验单测数 &gt; 0；失败自动喂入真实报错尾段回炉修复（最多 2 轮，第 2 轮自动切全新上下文防腐化）。
+        </div>
+        <div class="flow-rule-card">
+          <strong>3️⃣ 独立引擎审查 & Fresh Context</strong>
+          默认切换独立审查引擎核对「需求覆盖 + 越界改动 + P0 代码风险」；人工自测打回或审查打回均默认开启 Fresh Context（喂入批准方案 + 真实 diff + 问题清单）定点修复。
+        </div>
+        <div class="flow-rule-card">
+          <strong>4️⃣ 闸门 B 禁自动 push & MR 评审闭环</strong>
+          任何首次编码或 MR 评论修复均<strong>绝不自动 push</strong>，一律停在闸门 B 核验 Proof of Work 并由你勾选文件确认；交付后自动监听 GitLab MR 评审意见，支持只读核实分流、一键回复 Resolve 与合并修复。
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function jumpFromFlowToStage(stageKey) {
+  if (!STEP_MAP[stageKey]) return;
+  if (state.mainPage === 'flowmap') {
+    state.activeTab = stageKey;
+    state.userPinnedTab = true;
+    switchMainPage('workbench');
+    return;
+  }
+  switchTab(stageKey);
+}
+
+function copyCurrentFlowMermaid() {
+  const src = buildPipelineFlowMermaid(state.selectedDetail, state.flowDir);
+  copyText(src, '已复制任务流程流转图 Mermaid 源码');
+}
+
+function mountPipelineFlowCanvas(rootEl, detail) {
+  if (!rootEl || !ensureMermaidInit()) return;
+  const mount = rootEl.querySelector('.flow-svg-mount');
+  if (!mount) return;
+  const src = buildPipelineFlowMermaid(detail, state.flowDir);
+
+  const bindStageClicks = (container) => {
+    container.querySelectorAll('g.node').forEach(g => {
+      const idAttr = g.id || '';
+      const m = idAttr.match(/S_(intake|clarify|analyze|implement|build_test|selftest|review|draft_mr|deliver)\b/);
+      if (m && m[1]) {
+        const stKey = m[1];
+        g.classList.add('clickable-stage');
+        g.setAttribute('title', `点击查看「${STEP_MAP[stKey]?.label || stKey}」节点详情`);
+        g.addEventListener('click', () => jumpFromFlowToStage(stKey));
+      }
+    });
+  };
+
+  const cached = _mermaidSvgCache.get(src);
+  if (cached) {
+    mount.innerHTML = cached;
+    bindStageClicks(mount);
+    return;
+  }
+  const uid = `mt_flow_${++_mermaidSeq}_${Date.now()}`;
+  window.mermaid.render(uid, src).then((res) => {
+    if (res && res.svg) {
+      if (_mermaidSvgCache.size > 120) _mermaidSvgCache.clear();
+      _mermaidSvgCache.set(src, res.svg);
+      if (mount.isConnected) {
+        mount.innerHTML = res.svg;
+        bindStageClicks(mount);
+      }
+    }
+  }).catch((err) => {
+    const stale = document.getElementById('d' + uid) || document.getElementById(uid);
+    if (stale) stale.remove();
+    if (mount.isConnected) {
+      mount.innerHTML = `<div class="err-banner">流程图渲染失败：${esc(err?.message || String(err))}</div><pre class="doc-view">${esc(src)}</pre>`;
+    }
+  });
+}
+
+function renderFlowmapPage() {
+  const pageEl = document.getElementById('flowmapPage');
+  if (!pageEl) return;
+  pageEl.innerHTML = renderPipelineFlowPanelHtml(state.selectedDetail, { isFullPage: true });
+  mountPipelineFlowCanvas(pageEl, state.selectedDetail);
+}
+
 function switchTab(tab) {
-  state.activeTab = tab;
+  state.activeTab = normalizeStageTab(tab);
+  state.userPinnedTab = true;
   renderDetail();
+}
+
+function setReqMode(isEdit) {
+  if (!isEdit) {
+    const ed = document.getElementById('reqEditor');
+    if (ed) state.reqDraftText = ed.value;
+  }
+  state.reqEditMode = isEdit;
+  renderDetail();
+}
+
+async function saveRequirementDoc(taskId) {
+  const ed = document.getElementById('reqEditor');
+  const content = ed ? ed.value : (state.reqDraftText ?? state.selectedDetail?.artifacts?.requirement_md ?? '');
+  try {
+    await api(`/api/tasks/${taskId}/requirement`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    });
+    state.reqEditMode = false;
+    state.reqDraftText = null;
+    toast('已保存需求解读 docs/requirement.md');
+    await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('保存需求解读失败：' + e.message);
+  }
+}
+
+async function triggerClarifyRequirement(taskId, withInput = false) {
+  const feedback = withInput
+    ? (document.getElementById('clarifyFeedbackInput')?.value || getComposerDraft('clarifyRerun')).trim()
+    : '';
+  const images = withInput ? getSlotImageFilenames('clarifyRerun') : [];
+  const also_reanalyze = withInput
+    ? Boolean(document.getElementById('chkClarifyAlsoAnalyze')?.checked)
+    : false;
+  if (withInput && !feedback && !images.length) {
+    alert('请先输入补充/纠偏说明或粘贴截图（若仅需重新生成，可点右上角「重新生成解读」）');
+    return;
+  }
+  try {
+    await api(`/api/tasks/${taskId}/clarify`, {
+      method: 'POST',
+      body: JSON.stringify({
+        feedback,
+        images,
+        also_reanalyze,
+        fresh_session: !withInput,
+      }),
+    });
+    if (withInput) clearSlot('clarifyRerun');
+    state.reqEditMode = false;
+    state.reqDraftText = null;
+    state.liveCollapsed = false;
+    state.liveStartedMs = Date.now();
+    if (also_reanalyze) {
+      state.userPinnedTab = false;
+    } else {
+      state.activeTab = 'clarify';
+      state.userPinnedTab = true;
+    }
+    toast(also_reanalyze ? '已启动需求重解读，完成后自动重跑方案分析' : '正在生成大白话需求解读与流程图...');
+    await reloadSelectedDetail(true);
+    await loadTasks();
+  } catch (e) {
+    alert('触发需求解读失败：' + e.message);
+  }
 }
 
 function setPlanMode(isEdit) {
@@ -2487,7 +3425,10 @@ function setMrDescMode(isEdit) {
   if (ta && pv) {
     ta.style.display = isEdit ? 'block' : 'none';
     pv.style.display = isEdit ? 'none' : 'block';
-    if (!isEdit) pv.innerHTML = renderMarkdown(ta.value);
+    if (!isEdit) {
+      pv.innerHTML = renderMarkdown(ta.value);
+      hydrateMermaidDiagrams(pv.parentElement || pv);
+    }
     document.querySelectorAll('.mode-switch').forEach(sw => {
       if (sw.closest('.section-card')?.querySelector('#draftMrDesc')) {
         const btns = sw.querySelectorAll('button');
@@ -2764,7 +3705,7 @@ function renderRepoSlotOptions() {
 function renderEngineOverrideInputs() {
   const box = document.getElementById('engineOverridesBox');
   if (!box || !state.health) return;
-  const stages = ['analyze', 'implement', 'selftest', 'review', 'draft_mr'];
+  const stages = ['clarify', 'analyze', 'implement', 'selftest', 'review', 'draft_mr'];
   const defs = state.health.default_engines || {};
   box.innerHTML = stages.map(st => {
     const d = defs[st] || { engine: 'claude', model: '' };
@@ -2832,7 +3773,7 @@ async function submitCreateTask() {
   const zentao_ref = document.getElementById('inZentaoRef').value.trim();
   if (!zentao_ref) { alert('请填写禅道编号或链接'); return; }
   const engine_overrides = {};
-  ['analyze', 'implement', 'selftest', 'review', 'draft_mr'].forEach(st => {
+  ['clarify', 'analyze', 'implement', 'selftest', 'review', 'draft_mr'].forEach(st => {
     const eng = document.getElementById(`eng_${st}`)?.value;
     const mod = document.getElementById(`mod_${st}`)?.value?.trim();
     if (eng) engine_overrides[st] = { engine: eng, model: mod || '' };
@@ -3120,6 +4061,7 @@ async function approvePlan(taskId) {
     clearSlot('planApprove');
     state.planEditMode = false;
     state.planDraftText = null;
+    state.userPinnedTab = false;
     toast('方案已批准，开始编码 → 确定性构建单测 → 自测 → 独立审查');
     await reloadSelectedDetail(true);
     await loadTasks();
@@ -3137,6 +4079,7 @@ async function submitManualSelftest(taskId, passed) {
       body: JSON.stringify({ evidence_note, images, passed, fresh_session }),
     });
     clearSlot('manualSelftest');
+    state.userPinnedTab = false;
     toast(passed ? '已确认人工自测通过，进入独立审查' : (fresh_session ? '已开新会话打回编码修复' : '已打回原编码会话修复'));
     await reloadSelectedDetail(true);
     await loadTasks();
@@ -3153,6 +4096,7 @@ async function submitReviewDecision(taskId, decision) {
       body: JSON.stringify({ decision, note, images, fresh_session }),
     });
     clearSlot('reviewDecision');
+    state.userPinnedTab = false;
     toast(decision === 'fix' ? (fresh_session ? '已开新会话按审查意见修复' : '已续聊原编码会话按审查意见修复') : '已忽略审查阻断，继续起草 MR');
     await reloadSelectedDetail(true);
     await loadTasks();
@@ -3197,6 +4141,16 @@ async function triggerMrWatchTriage(taskId) {
 async function triggerMrWatchFix(taskId) {
   const note_ids = Array.from(document.querySelectorAll('.mr-comment-cb:checked')).map(c => Number(c.value));
   if (!note_ids.length) { alert('请至少勾选 1 条评审评论'); return; }
+  // 如果用户改了产品口径框还没点保存，先静默保存再发修复请求
+  if (state.mrAnswersDirty && state.mrAnswersDraft !== null) {
+    try {
+      await api(`/api/tasks/${taskId}/mr-watch/product-answers`, {
+        method: 'PUT',
+        body: JSON.stringify({ product_answers: state.mrAnswersDraft }),
+      });
+      state.mrAnswersDirty = false;
+    } catch (_) {}
+  }
   const extra_note = (document.getElementById('mrWatchExtraNote')?.value || getComposerDraft('mrWatchFix')).trim();
   const images = getSlotImageFilenames('mrWatchFix');
   const fresh_session = document.getElementById('chkMrWatchFresh') ? !!document.getElementById('chkMrWatchFresh').checked : true;
@@ -3207,13 +4161,696 @@ async function triggerMrWatchFix(taskId) {
       body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation }),
     });
     clearSlot('mrWatchFix');
+    note_ids.forEach(nid => { delete state.mrCheckedNotes[nid]; });
     toast(`已打包 ${res.consumed_count} 条评审意见启动合并修复（第 ${res.fix_rounds} 轮，修完停在闸门 B）`);
     await reloadSelectedDetail(true);
     await loadTasks();
   } catch (e) { alert('触发修复失败：' + e.message); }
 }
 
-const BUDGET_STAGE_ORDER = ['analyze', 'implement', 'selftest', 'review', 'draft_mr'];
+const MR_DECISION_META = {
+  fix: { label: '🔧 建议改', cls: 'mr-dec-fix', cardCls: '' },
+  wontfix: { label: '💬 建议不改', cls: 'mr-dec-wontfix', cardCls: 'is-wontfix' },
+  ask_product: { label: '❓ 需问产品', cls: 'mr-dec-ask', cardCls: 'is-ask' },
+  partial_ask: { label: '⚠️ 部分需问产品', cls: 'mr-dec-partial', cardCls: 'is-ask' },
+};
+
+function stripMrTriageJsonBlock(md) {
+  return String(md || '').replace(/\n*```mr-triage-json[\s\S]*?```\s*/gi, '\n').trim();
+}
+
+function isMrCommentChecked(c) {
+  const nid = c.note_id;
+  if (Object.prototype.hasOwnProperty.call(state.mrCheckedNotes, nid)) {
+    return Boolean(state.mrCheckedNotes[nid]);
+  }
+  const dec = c?.triage?.decision;
+  if (!dec) return true;
+  return dec === 'fix';
+}
+
+function getMrReplyDraft(c, fallback = '') {
+  const nid = c.note_id;
+  if (Object.prototype.hasOwnProperty.call(state.mrReplyDrafts, nid)) {
+    return state.mrReplyDrafts[nid];
+  }
+  return String(c.reply_draft || c?.triage?.reply_draft || fallback || '');
+}
+
+function isMrReplyResolve(c) {
+  const nid = c.note_id;
+  if (Object.prototype.hasOwnProperty.call(state.mrReplyResolve, nid)) {
+    return Boolean(state.mrReplyResolve[nid]);
+  }
+  return c.resolvable !== false;
+}
+
+function toggleMrCommentCheck(noteId, checked) {
+  state.mrCheckedNotes[noteId] = Boolean(checked);
+}
+
+function selectMrCommentsPreset(mode) {
+  const pending = state.selectedDetail?.mr_watch?.pending_comments || [];
+  pending.forEach(c => {
+    const dec = c?.triage?.decision || '';
+    if (mode === 'all') state.mrCheckedNotes[c.note_id] = true;
+    else if (mode === 'none') state.mrCheckedNotes[c.note_id] = false;
+    else if (mode === 'fix') state.mrCheckedNotes[c.note_id] = (dec === 'fix' || !dec);
+    else if (mode === 'fix_and_ask') state.mrCheckedNotes[c.note_id] = (dec !== 'wontfix');
+  });
+  renderDetail();
+}
+
+function toggleMrReplyEditor(noteId) {
+  state.mrReplyOpen[noteId] = !state.mrReplyOpen[noteId];
+  renderDetail();
+}
+
+function onMrReplyDraftInput(noteId, val) {
+  state.mrReplyDrafts[noteId] = val;
+}
+
+function onMrReplyResolveToggle(noteId, checked) {
+  state.mrReplyResolve[noteId] = Boolean(checked);
+}
+
+function onMrAnswersInput(val) {
+  state.mrAnswersDraft = val;
+  state.mrAnswersDirty = true;
+}
+
+function getEffectiveMrAnswers(mw) {
+  if (state.mrAnswersDirty && state.mrAnswersDraft !== null) {
+    return state.mrAnswersDraft;
+  }
+  return String(mw?.product_answers || '');
+}
+
+async function saveMrProductAnswers(taskId) {
+  const val = (document.getElementById('mrProductAnswersInput')?.value ?? getEffectiveMrAnswers(state.selectedDetail?.mr_watch)).trim();
+  try {
+    await api(`/api/tasks/${taskId}/mr-watch/product-answers`, {
+      method: 'PUT',
+      body: JSON.stringify({ product_answers: val }),
+    });
+    state.mrAnswersDraft = val;
+    state.mrAnswersDirty = false;
+    toast('已保存产品确认口径（点击合并修复时将自动带入）');
+    await reloadSelectedDetail(true);
+  } catch (e) { alert('保存产品口径失败：' + e.message); }
+}
+
+async function syncMrWatchTriage(taskId) {
+  try {
+    const res = await api(`/api/tasks/${taskId}/mr-watch/sync-triage`, { method: 'POST' });
+    state.mrCheckedNotes = {};
+    toast(res.matched_count ? `已解析并回填 ${res.matched_count} 条核实分流结论` : '未从 mr-triage.md 匹配到待处理评论');
+    await reloadSelectedDetail(true);
+  } catch (e) { alert('同步核实结论失败：' + e.message); }
+}
+
+async function replyResolveSingleMrComment(taskId, noteId, { archiveOnly = false } = {}) {
+  const mw = state.selectedDetail?.mr_watch || {};
+  const allList = [...(mw.pending_comments || []), ...(mw.handled_comments || [])];
+  const c = allList.find(x => Number(x.note_id) === Number(noteId));
+  if (!c) { alert('未找到该评论'); return; }
+  const reply_body = archiveOnly ? '' : (document.getElementById(`mrReplyText_${noteId}`)?.value ?? getMrReplyDraft(c)).trim();
+  const resolve = archiveOnly ? false : (document.getElementById(`mrReplyRes_${noteId}`) ? !!document.getElementById(`mrReplyRes_${noteId}`).checked : isMrReplyResolve(c));
+  if (!archiveOnly && !reply_body && !resolve) {
+    alert('请先填写回复内容，或勾选同时标记 Resolved');
+    return;
+  }
+  const confirmMsg = archiveOnly
+    ? '确认仅在本地归档该条评论（不向 GitLab 发送回复，也不修改 GitLab 状态）？'
+    : `确认向 GitLab MR !${c.mr_iid} 发送回复${resolve ? '并标记为 Resolved' : ''}？\n\n回复内容：\n${reply_body || '（仅标记 Resolved）'}`;
+  if (!confirm(confirmMsg)) return;
+  state.mrReplyBusy = true;
+  renderDetail();
+  try {
+    const res = await api(`/api/tasks/${taskId}/mr-watch/reply-resolve`, {
+      method: 'POST',
+      body: JSON.stringify({
+        items: [{ note_id: Number(noteId), reply_body, resolve, mark_handled: true }],
+      }),
+    });
+    const first = (res.results || [])[0];
+    if (first && !first.ok) {
+      alert('处理失败：' + (first.error || '未知错误'));
+    } else {
+      delete state.mrReplyDrafts[noteId];
+      delete state.mrReplyOpen[noteId];
+      delete state.mrCheckedNotes[noteId];
+      const warn = first?.resolve_warn ? `（提示：${first.resolve_warn}）` : '';
+      toast((archiveOnly ? '已本地归档该条评论' : `已在 GitLab 完成回复${first?.resolved ? '并 Resolve' : ''}`) + warn);
+    }
+    await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('操作失败：' + e.message);
+  } finally {
+    state.mrReplyBusy = false;
+    renderDetail();
+  }
+}
+
+async function batchReplyResolveMrComments(taskId, mode) {
+  const mw = state.selectedDetail?.mr_watch || {};
+  const list = mode === 'fixed'
+    ? (mw.handled_comments || []).filter(c => c.resolution_status === 'fixed_pending_reply')
+    : (mw.pending_comments || []).filter(c => c?.triage?.decision === 'wontfix');
+  if (!list.length) {
+    alert(mode === 'fixed' ? '暂无待回复的已修复评论' : '暂无标注为「建议不改」的待处理评论');
+    return;
+  }
+  const items = list.map(c => {
+    const nid = Number(c.note_id);
+    const body = (document.getElementById(`mrReplyText_${nid}`)?.value ?? getMrReplyDraft(c)).trim();
+    const resolve = document.getElementById(`mrReplyRes_${nid}`) ? !!document.getElementById(`mrReplyRes_${nid}`).checked : isMrReplyResolve(c);
+    return { note_id: nid, reply_body: body, resolve, mark_handled: true };
+  }).filter(it => it.reply_body || it.resolve);
+  if (!items.length) {
+    alert('所选条目均未填写回复内容且未勾选 Resolve');
+    return;
+  }
+  const label = mode === 'fixed' ? '已修复评论' : '「建议不改」评论';
+  if (!confirm(`确认批量向 GitLab 回复并处理 ${items.length} 条${label}？`)) return;
+  state.mrReplyBusy = true;
+  renderDetail();
+  try {
+    const res = await api(`/api/tasks/${taskId}/mr-watch/reply-resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
+    items.forEach(it => {
+      delete state.mrReplyDrafts[it.note_id];
+      delete state.mrReplyOpen[it.note_id];
+      delete state.mrCheckedNotes[it.note_id];
+    });
+    toast(`批量完成：成功 ${res.ok_count} 条（回复 ${res.replied_count}、Resolve ${res.resolved_count}${res.fail_count ? `，失败 ${res.fail_count}` : ''}）`);
+    await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('批量回复失败：' + e.message);
+  } finally {
+    state.mrReplyBusy = false;
+    renderDetail();
+  }
+}
+
+function getEffectiveMrPqaDraft(inq) {
+  if (!inq) return null;
+  const serverUpdatedAt = inq.updated_at || '';
+  const serverTitle = inq.draft_title || '';
+  const serverContent = inq.draft_content || '';
+  if (state.mrPqaDraft && state.mrPqaDraft._inqId === inq.id) {
+    if (state.mrPqaDraft._updatedAt !== serverUpdatedAt) {
+      state.mrPqaDraft._updatedAt = serverUpdatedAt;
+      if (!state.mrPqaDraft._contentDirty) {
+        state.mrPqaDraft.draft_title = serverTitle;
+        state.mrPqaDraft.draft_content = serverContent;
+      }
+    }
+    return state.mrPqaDraft;
+  }
+  state.mrPqaDraft = {
+    _inqId: inq.id,
+    _updatedAt: serverUpdatedAt,
+    _contentDirty: false,
+    channel: inq.channel || 'group',
+    product_source: inq.product_source || '',
+    product_name: inq.product_name || '',
+    product_user_id: inq.product_user_id || '',
+    product_open_id: inq.product_open_id || '',
+    tester_name: inq.tester_name || '',
+    tester_user_id: inq.tester_user_id || '',
+    group_name: inq.group_name || '',
+    draft_title: serverTitle,
+    draft_content: serverContent,
+  };
+  return state.mrPqaDraft;
+}
+
+function updateMrPqaField(field, val) {
+  const inq = state.selectedDetail?.mr_product_inquiry;
+  if (!inq) return;
+  const d = getEffectiveMrPqaDraft(inq);
+  d[field] = val;
+  if (field === 'draft_title' || field === 'draft_content') d._contentDirty = true;
+}
+
+async function prepareMrProductQA(taskId, onlySelected = false) {
+  let note_ids = null;
+  if (onlySelected) {
+    note_ids = Array.from(document.querySelectorAll('.mr-comment-cb:checked')).map(c => Number(c.value));
+    if (!note_ids.length) { alert('请至少勾选 1 条需要问产品的评论'); return; }
+  }
+  state.mrPqaLoading = true;
+  state.mrPqaOpen = true;
+  renderDetail();
+  try {
+    await api(`/api/tasks/${taskId}/mr-watch/product-qa/prepare`, {
+      method: 'POST',
+      body: JSON.stringify({ note_ids }),
+    });
+    state.mrPqaDraft = null;
+    state.mrPqaShowComposer = true;
+    toast('已整理待问产品清单并匹配产品同事');
+    await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('准备 MR 问产品草稿失败：' + e.message);
+  } finally {
+    state.mrPqaLoading = false;
+    renderDetail();
+  }
+}
+
+async function searchMrPqaUsers() {
+  const q = (document.getElementById('mrPqaSearchInput')?.value || '').trim();
+  if (!q) { alert('请输入同事姓名关键字'); return; }
+  state.mrPqaSearchQuery = q;
+  try {
+    const res = await api(`/api/dingtalk/users/search?q=${encodeURIComponent(q)}`);
+    state.mrPqaSearchHits = res.users || [];
+    if (!state.mrPqaSearchHits.length) toast('未在钉钉通讯录查到匹配同事');
+    renderDetail();
+  } catch (e) { alert('查询钉钉通讯录失败：' + e.message); }
+}
+
+function pickMrPqaUser(idx) {
+  const u = (state.mrPqaSearchHits || [])[idx];
+  const inq = state.selectedDetail?.mr_product_inquiry;
+  if (!u || !inq) return;
+  const d = getEffectiveMrPqaDraft(inq);
+  d.product_name = u.name || u.user_id;
+  d.product_user_id = u.user_id || '';
+  d.product_open_id = u.open_id || '';
+  d.product_source = 'manual';
+  state.mrPqaSearchHits = [];
+  renderDetail();
+}
+
+async function sendMrProductQA(taskId) {
+  const inq = state.selectedDetail?.mr_product_inquiry;
+  if (!inq) return;
+  const d = getEffectiveMrPqaDraft(inq);
+  if (!d.product_user_id) { alert('请先搜索选择产品同事'); return; }
+  if (!d.draft_content.trim()) { alert('提问内容不能为空'); return; }
+  const modeDesc = d.channel === 'group'
+    ? (inq.group_id ? `复用原任务专项群「${inq.group_name || d.group_name}」并 @${d.product_name}` : `新建专项群「${d.group_name}」并 @${d.product_name}`)
+    : `钉钉私聊给 ${d.product_name}`;
+  if (!confirm(`确认通过 ${modeDesc} 发送 MR 评审业务确认清单？`)) return;
+  state.mrPqaLoading = true;
+  renderDetail();
+  try {
+    await api(`/api/tasks/${taskId}/mr-watch/product-qa/send`, {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: d.channel,
+        product_user_id: d.product_user_id,
+        product_open_id: d.product_open_id,
+        product_name: d.product_name,
+        product_source: d.product_source || 'manual',
+        tester_name: d.tester_name,
+        tester_user_id: d.tester_user_id,
+        group_name: d.group_name,
+        extra_member_ids: [],
+        draft_title: d.draft_title,
+        draft_content: d.draft_content,
+      }),
+    });
+    state.mrPqaDraft = null;
+    state.mrPqaShowComposer = false;
+    toast('已发送给产品同事，后台将自动轮询回复并写入修复口径');
+    await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('发送给产品失败：' + e.message);
+  } finally {
+    state.mrPqaLoading = false;
+    renderDetail();
+  }
+}
+
+async function pollMrProductQA(taskId) {
+  state.mrPqaLoading = true;
+  renderDetail();
+  try {
+    const res = await api(`/api/tasks/${taskId}/mr-watch/product-qa/poll`, { method: 'POST' });
+    if (res.new_confirmed > 0) {
+      state.mrAnswersDirty = false;
+      toast(`已拉取到 ${res.new_confirmed} 条产品确认回复，并自动填入下方口径`);
+    } else if (res.new_unconfirmed > 0) {
+      toast(`私聊拉取到 ${res.new_unconfirmed} 条未引用消息，请在下方勾选确认`);
+    } else {
+      toast('暂未收到新的产品回复');
+    }
+    await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('拉取产品回复失败：' + e.message);
+  } finally {
+    state.mrPqaLoading = false;
+    renderDetail();
+  }
+}
+
+async function absorbMrProductReplies(taskId) {
+  const reply_ids = Array.from(document.querySelectorAll('.mr-pqa-pending-cb:checked')).map(c => c.value);
+  try {
+    await api(`/api/tasks/${taskId}/mr-watch/product-qa/absorb`, {
+      method: 'POST',
+      body: JSON.stringify({ reply_ids, extra_note: '' }),
+    });
+    state.mrAnswersDirty = false;
+    toast('已将产品回复吸收到 MR 评审产品口径');
+    await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('吸收产品回复失败：' + e.message);
+  }
+}
+
+function renderMrWatchSection(t, mw, mrInq, art) {
+  const mwPending = mw?.pending_comments || [];
+  const mwHandled = mw?.handled_comments || [];
+  const mwMrs = mw?.mrs || [];
+  const mwMaxRetries = state.health?.mr_watch?.max_retries ?? 2;
+
+  const hasAnyTriage = mwPending.some(c => c && typeof c.triage === 'object' && c.triage);
+  const cntFix = mwPending.filter(c => c?.triage?.decision === 'fix').length;
+  const cntWont = mwPending.filter(c => c?.triage?.decision === 'wontfix').length;
+  const cntAsk = mwPending.filter(c => c?.triage?.decision === 'ask_product' || c?.triage?.decision === 'partial_ask').length;
+  const fixedPendingReply = mwHandled.filter(c => c.resolution_status === 'fixed_pending_reply');
+  const archivedHandled = mwHandled.filter(c => c.resolution_status !== 'fixed_pending_reply');
+  const productAnswersVal = getEffectiveMrAnswers(mw);
+  const hasProductAnswers = Boolean(String(mw?.product_answers || '').trim() || productAnswersVal.trim());
+  const showMrPqaPanel = state.mrPqaOpen || cntAsk > 0 || Boolean(mrInq) || hasProductAnswers;
+
+  // 1. 待处理评论列表 HTML
+  const pendingListHtml = mwPending.length ? `
+    ${hasAnyTriage ? `
+      <div class="mr-triage-bar">
+        <div class="mr-triage-stats">
+          <strong>核实分流：</strong>
+          <span class="mr-dec-badge mr-dec-fix">🔧 建议改 ${cntFix}</span>
+          <span class="mr-dec-badge mr-dec-wontfix">💬 建议不改 ${cntWont}</span>
+          <span class="mr-dec-badge mr-dec-ask">❓ 需问产品 ${cntAsk}</span>
+        </div>
+        <div class="row" style="gap:5px;flex-wrap:wrap;">
+          <button class="mini-btn" onclick="selectMrCommentsPreset('fix')">只选建议改</button>
+          <button class="mini-btn" onclick="selectMrCommentsPreset('fix_and_ask')">选改+问产品</button>
+          <button class="mini-btn" onclick="selectMrCommentsPreset('all')">全选</button>
+          <button class="mini-btn" onclick="selectMrCommentsPreset('none')">全不选</button>
+          ${cntWont > 0 ? `<button class="mini-btn" ${state.mrReplyBusy ? 'disabled' : ''} onclick="batchReplyResolveMrComments(${t.id}, 'wontfix')" style="background:#f1f5f9;border-color:#94a3b8;color:#0f172a;">💬 批量回复并解决全部“不改”项 (${cntWont})</button>` : ''}
+        </div>
+      </div>
+    ` : ''}
+    <div class="form-field">
+      <div class="row-between" style="margin-bottom:4px;">
+        <label style="margin:0;">待处理评审评论（共 ${mwPending.length} 条；勾选要改代码项后一次性合并修复、只编译一次）：</label>
+        ${!showMrPqaPanel ? `<button class="mini-btn" onclick="state.mrPqaOpen=true;renderDetail()">📋 展开问产品/口径区</button>` : ''}
+      </div>
+      <div class="mr-comment-list">
+        ${mwPending.map((c, idx) => {
+          const nid = c.note_id;
+          const tr = c.triage || null;
+          const dec = tr?.decision || '';
+          const meta = MR_DECISION_META[dec] || { label: '未核实', cls: 'mr-dec-none', cardCls: '' };
+          const checked = isMrCommentChecked(c);
+          const replyOpen = dec === 'wontfix' || Boolean(state.mrReplyOpen[nid]);
+          const replyDraft = getMrReplyDraft(c, dec === 'wontfix' && tr?.summary ? `核实说明：${tr.summary}` : '');
+          const resChecked = isMrReplyResolve(c);
+          return `
+            <div class="mr-comment-card ${meta.cardCls}">
+              <div class="mr-comment-head">
+                <label class="mr-comment-meta" style="cursor:pointer;margin:0;font-weight:400;">
+                  <input type="checkbox" class="mr-comment-cb" value="${nid}" ${checked ? 'checked' : ''} onchange="toggleMrCommentCheck(${nid}, this.checked)" />
+                  <strong>#${idx + 1}</strong>
+                  <span class="mr-dec-badge ${meta.cls}">${meta.label}</span>
+                  <strong>${esc(c.author)}</strong>
+                  <span class="muted-sm">[!${esc(c.mr_iid)} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}</span>
+                  ${tr?.duplicate_of ? `<span class="muted-sm" style="color:#b45309;">（与 ${esc(tr.duplicate_of)} 重复）</span>` : ''}
+                </label>
+                <div class="row" style="gap:4px;">
+                  <button class="mini-btn" onclick="toggleMrReplyEditor(${nid})">${replyOpen ? '收起回复' : '💬 回复/归档'}</button>
+                </div>
+              </div>
+              <div class="mr-comment-body">${esc(c.body)}</div>
+              ${tr?.summary ? `<div class="mr-triage-summary"><strong>核实结论：</strong>${esc(tr.summary)}</div>` : ''}
+              ${(dec === 'ask_product' || dec === 'partial_ask') && tr?.product_question ? `
+                <div class="mr-ask-tip"><strong>❓ 待问产品：</strong>${esc(tr.product_question)}</div>
+              ` : ''}
+              ${replyOpen ? `
+                <div class="mr-reply-box">
+                  <div class="muted-sm" style="margin-bottom:4px;">给 GitLab MR 审核人的回复草稿（确认后发送）：</div>
+                  <textarea id="mrReplyText_${nid}" rows="2" placeholder="填写给 MR 审核人的回复说明（如为什么维持现状/暂不修改）..." oninput="onMrReplyDraftInput(${nid}, this.value)">${esc(replyDraft)}</textarea>
+                  <div class="row-between" style="margin-top:6px;flex-wrap:wrap;gap:6px;">
+                    <label class="check-row" style="font-size:12px;margin:0;">
+                      <input type="checkbox" id="mrReplyRes_${nid}" ${resChecked ? 'checked' : ''} onchange="onMrReplyResolveToggle(${nid}, this.checked)" /> 同时在 GitLab 标记 Resolved
+                    </label>
+                    <div class="row" style="gap:6px;">
+                      <button class="mini-btn" ${state.mrReplyBusy ? 'disabled' : ''} onclick="replyResolveSingleMrComment(${t.id}, ${nid}, {archiveOnly: true})">仅本地归档</button>
+                      <button class="primary mini-btn" ${state.mrReplyBusy ? 'disabled' : ''} onclick="replyResolveSingleMrComment(${t.id}, ${nid})">💬 回复并解决</button>
+                    </div>
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  ` : '<div class="hint">当前暂无待处理的新评审意见。</div>';
+
+  // 2. MR 评审「问产品」与产品口径面板 HTML
+  let mrPqaHtml = '';
+  if (showMrPqaPanel) {
+    const mrDraft = mrInq ? getEffectiveMrPqaDraft(mrInq) : null;
+    const mrIsSent = mrInq && (mrInq.status === 'SENT_WAITING' || mrInq.status === 'REPLIED_DONE' || mrInq.status === 'REPLIED_UPDATING');
+    const mrShowComp = mrInq && (!mrIsSent || state.mrPqaShowComposer);
+    const mrPendingRep = mrInq?.pending_replies || [];
+    const mrConfirmedRep = mrInq?.replies || [];
+    const mrHitsHtml = (state.mrPqaSearchHits || []).length ? `
+      <div class="pqa-search-hits" style="margin-top:6px;">
+        ${state.mrPqaSearchHits.map((u, idx) => `
+          <button class="pqa-hit-btn" onclick="pickMrPqaUser(${idx})">
+            ${esc(u.name || u.user_id)}${u.title ? ' · ' + esc(u.title) : ''}${u.dept ? ' (' + esc(u.dept) + ')' : ''}${u.open_id ? ' ✓@' : ''}
+          </button>
+        `).join('')}
+      </div>
+    ` : '';
+
+    mrPqaHtml = `
+      <div class="mr-pqa-panel ${hasProductAnswers ? 'has-answers' : ''}">
+        <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <strong>📋 MR 评审「问产品」与确认口径${cntAsk > 0 ? `（当前有 ${cntAsk} 条需问产品）` : ''}</strong>
+          <div class="row" style="gap:6px;">
+            <button class="mini-btn" ${state.mrPqaLoading ? 'disabled' : ''} onclick="prepareMrProductQA(${t.id}, false)">
+              ${state.mrPqaLoading ? '处理中...' : (mrInq ? '重新提取待问项' : '一键提取待问清单 & 查产品同事')}
+            </button>
+            ${mwPending.length ? `<button class="mini-btn" ${state.mrPqaLoading ? 'disabled' : ''} onclick="prepareMrProductQA(${t.id}, true)">按已勾选评论生成提问</button>` : ''}
+          </div>
+        </div>
+        ${mrInq ? `
+          <div style="margin-bottom:8px;padding:8px 10px;border-radius:6px;background:#fff;border:1px solid #e2e8f0;font-size:12.5px;">
+            ${mrIsSent ? `
+              <div class="row-between" style="flex-wrap:wrap;gap:6px;margin-bottom:${mrShowComp ? '8px' : '0'};">
+                <div>
+                  <strong>钉钉已发：</strong>
+                  ${mrInq.channel === 'group'
+                    ? `专项群 <code>${esc(mrInq.group_name || mrInq.group_id)}</code>（@${esc(mrInq.product_name || '产品')}）`
+                    : `私聊 <strong>${esc(mrInq.product_name || mrInq.product_user_id)}</strong>`}
+                  <span class="muted-sm" style="margin-left:6px;">发送于 ${esc(mrInq.sent_at || '-')} · 上次拉取 ${esc(mrInq.last_polled_at || '尚未拉取')}</span>
+                </div>
+                <div class="row" style="gap:6px;">
+                  <button class="mini-btn" onclick="state.mrPqaShowComposer=!state.mrPqaShowComposer;renderDetail()">${state.mrPqaShowComposer ? '收起追问' : '继续追问'}</button>
+                  <button class="primary mini-btn" ${state.mrPqaLoading ? 'disabled' : ''} onclick="pollMrProductQA(${t.id})">${state.mrPqaLoading ? '拉取中...' : '🔄 立即拉取产品回复'}</button>
+                </div>
+              </div>
+            ` : ''}
+            ${mrPendingRep.length ? `
+              <div class="pqa-pending-box" style="margin:6px 0;">
+                <div style="font-weight:600;color:#92400e;margin-bottom:4px;">⚠️ 私聊收到 ${mrPendingRep.length} 条未引用消息，请勾选属于本单的回复：</div>
+                ${mrPendingRep.map(r => `
+                  <label class="check-row" style="font-weight:400;margin-bottom:4px;">
+                    <input type="checkbox" class="mr-pqa-pending-cb" value="${esc(r.id)}" checked />
+                    <span><strong>${esc(r.sender || '产品')}</strong> <span class="muted-sm">[${esc(r.time || '')}]</span>：${esc(r.content || '')}</span>
+                  </label>
+                `).join('')}
+                <button class="success mini-btn" onclick="absorbMrProductReplies(${t.id})">✓ 确认并写入下方产品口径</button>
+              </div>
+            ` : ''}
+            ${mrConfirmedRep.length ? `
+              <div class="muted-sm" style="color:#166534;margin-top:4px;">
+                ✅ 已收到 ${mrConfirmedRep.length} 条钉钉确认回复（已自动同步到下方口径框）
+              </div>
+            ` : ''}
+            ${mrShowComp && mrDraft ? `
+              <div style="margin-top:6px;">
+                <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:6px;align-items:center;">
+                  <span>产品同事：<strong>${esc(mrDraft.product_name || '未识别')}</strong></span>
+                  <input id="mrPqaSearchInput" type="text" value="${esc(state.mrPqaSearchQuery)}" placeholder="搜索钉钉同事姓名..." style="width:150px;padding:3px 7px;font-size:12px;" />
+                  <button class="mini-btn" onclick="searchMrPqaUsers()">搜人</button>
+                  <select style="padding:3px 6px;font-size:12px;" onchange="updateMrPqaField('channel', this.value);renderDetail()">
+                    <option value="group" ${mrDraft.channel === 'group' ? 'selected' : ''}>${mrInq.group_id ? '复用任务专项群' : '建任务专项群'}</option>
+                    <option value="dm" ${mrDraft.channel === 'dm' ? 'selected' : ''}>钉钉私聊</option>
+                  </select>
+                </div>
+                ${mrHitsHtml}
+                <textarea rows="4" style="width:100%;font-size:12px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:5px;box-sizing:border-box;" oninput="updateMrPqaField('draft_content', this.value)">${esc(mrDraft.draft_content)}</textarea>
+                <div class="row-between" style="margin-top:6px;">
+                  <span class="muted-sm">${mrInq.group_id ? `将直接发送到已有专项群「${esc(mrInq.group_name || mrInq.group_id)}」` : '发送后后台每 5 分钟自动拉取产品回复并写入下方口径（不会打断原方案）'}</span>
+                  <button class="primary mini-btn" ${state.mrPqaLoading ? 'disabled' : ''} onclick="sendMrProductQA(${t.id})">${state.mrPqaLoading ? '发送中...' : '📨 发送钉钉问产品'}</button>
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        ` : `<div class="hint" style="margin-bottom:8px;">可点右上角「一键提取待问清单」通过钉钉问产品并自动轮询回读，或口头/微信问完后直接把产品结论粘贴到下方口径框。</div>`}
+        <div>
+          <div class="row-between" style="margin-bottom:4px;">
+            <label style="margin:0;font-size:12.5px;font-weight:600;">产品确认口径（钉钉回读自动填入，也支持手动粘贴；点「合并修复」时自动带入）：</label>
+            <button class="mini-btn" onclick="saveMrProductAnswers(${t.id})">💾 保存口径</button>
+          </div>
+          <textarea id="mrProductAnswersInput" rows="3" style="width:100%;font-size:12.5px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:5px;box-sizing:border-box;background:#fff;" placeholder="例如：产品确认：6. 交期+未超期不含无已发货货件的单；7. CANCELLED 货件不算已发货，需要排除..." oninput="onMrAnswersInput(this.value)">${esc(productAnswersVal)}</textarea>
+          ${hasProductAnswers ? `<div class="muted-sm" style="color:#166534;margin-top:3px;">✓ 已就绪：勾选需要修改的评论（含原本需问产品的条目）后，点一次「合并修复」即可一并改完。</div>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  // 3. 已修复待回复的 MR 评论面板（交付推送后出现）
+  const fixedReplyHtml = fixedPendingReply.length ? `
+    <div class="mr-fixed-panel">
+      <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+        <strong style="color:#166534;">✅ 已修复并推送，待回复 GitLab 的评论（${fixedPendingReply.length} 条）</strong>
+        <button class="success mini-btn" ${state.mrReplyBusy ? 'disabled' : ''} onclick="batchReplyResolveMrComments(${t.id}, 'fixed')">✅ 一键批量回复并 Resolve 全部 (${fixedPendingReply.length})</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${fixedPendingReply.map((c, idx) => {
+          const nid = c.note_id;
+          const draft = getMrReplyDraft(c, '已按评审意见修复，请复核。');
+          const resChecked = isMrReplyResolve(c);
+          return `
+            <div class="mr-comment-card">
+              <div class="mr-comment-head">
+                <div class="mr-comment-meta">
+                  <strong>#${idx + 1}</strong>
+                  <strong>${esc(c.author)}</strong>
+                  <span class="muted-sm">[!${esc(c.mr_iid)} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}</span>
+                  ${c.fix_commit_sha ? `<code>${esc(c.fix_commit_sha)}</code>` : ''}
+                </div>
+              </div>
+              <div class="muted-sm" style="margin-top:3px;white-space:pre-wrap;max-height:56px;overflow:hidden;">原评论：${esc((c.body || '').slice(0, 180))}</div>
+              <div class="mr-reply-box" style="margin-left:0;">
+                <textarea id="mrReplyText_${nid}" rows="2" oninput="onMrReplyDraftInput(${nid}, this.value)">${esc(draft)}</textarea>
+                <div class="row-between" style="margin-top:6px;flex-wrap:wrap;gap:6px;">
+                  <label class="check-row" style="font-size:12px;margin:0;">
+                    <input type="checkbox" id="mrReplyRes_${nid}" ${resChecked ? 'checked' : ''} onchange="onMrReplyResolveToggle(${nid}, this.checked)" /> 同时标记 Resolved
+                  </label>
+                  <div class="row" style="gap:6px;">
+                    <button class="mini-btn" ${state.mrReplyBusy ? 'disabled' : ''} onclick="replyResolveSingleMrComment(${t.id}, ${nid}, {archiveOnly: true})">已手动处理</button>
+                    <button class="success mini-btn" ${state.mrReplyBusy ? 'disabled' : ''} onclick="replyResolveSingleMrComment(${t.id}, ${nid})">✓ 回复并解决</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  ` : '';
+
+  const triageCleanMd = stripMrTriageJsonBlock(art.mr_triage_md || '');
+  const triageNeedsSync = Boolean(art.mr_triage_md) && mwPending.length > 0 && !hasAnyTriage;
+
+  return `
+    <div class="section-card" style="border-color:${mw?.escalated ? '#dc2626' : (mwPending.length ? '#d97706' : (fixedPendingReply.length ? '#16a34a' : '#cbd5e1'))};">
+      <h4>
+        <span>🔁 GitLab MR 评审意见闭环（核实分流 · 问产品 · 回复解决 · 合并修复）</span>
+        <div class="row" style="gap:6px;">
+          ${triageNeedsSync ? `<button class="mini-btn" onclick="syncMrWatchTriage(${t.id})">同步解析核实结论</button>` : ''}
+          <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="pollMrWatch(${t.id})">立即拉取评审评论</button>
+          <button class="mini-btn" onclick="toggleMrWatch(${t.id}, ${mw?.enabled ? 'false' : 'true'})">${mw?.enabled ? '暂停监听' : '开启监听'}</button>
+        </div>
+      </h4>
+      <div class="hint" style="margin-bottom:8px;">
+        监听状态：<strong>${mw?.enabled ? '运行中' : '已暂停/未登记'}</strong>
+        · 已修复轮次：<code>${mw?.fix_rounds || 0} / ${mwMaxRetries}</code>
+        · 上次拉取：<code>${esc(mw?.last_polled_at || '尚未拉取')}</code>
+        ${mw?.waiting_quiet_sec ? ` · <span style="color:#b45309;">防抖等待中（约 ${mw.waiting_quiet_sec}s）</span>` : ''}
+      </div>
+      ${mwMrs.length ? `
+        <div style="margin-bottom:8px;font-size:13px;">
+          追踪 MR：${mwMrs.map(m =>
+            `<a href="${esc(m.web_url)}" target="_blank" style="margin-right:10px;">!${esc(m.iid)} (${esc(m.target)} · ${esc(m.state)})</a>`
+          ).join('')}
+        </div>
+      ` : '<div class="hint" style="margin-bottom:8px;">尚未登记 open MR，可点右上角「立即拉取评审评论」自动按当前分支发现。</div>'}
+      ${mw?.escalated ? `
+        <div class="err-banner" style="margin-bottom:8px;">
+          <strong>🛑 已触发熔断升级叫人：</strong>${esc(mw.escalate_reason || '超过重试次数或超时上限')}
+        </div>
+      ` : ''}
+      ${mw?.error_message ? `<div class="hint" style="color:var(--danger);margin-bottom:8px;">拉取告警：${esc(mw.error_message)}</div>` : ''}
+      ${pendingListHtml}
+      ${mrPqaHtml}
+      ${mwPending.length ? `
+        <div class="mr-ctx-chips">
+          ${triageCleanMd ? '<span class="mr-ctx-chip">✓ 修复时自动带入核实结论（mr-triage.md）</span>' : ''}
+          ${hasProductAnswers ? '<span class="mr-ctx-chip">✓ 修复时自动带入产品确认口径</span>' : ''}
+          ${cntAsk > 0 && !hasProductAnswers ? `<span class="mr-ctx-chip warn">⚠️ 还有 ${cntAsk} 条需问产品，建议问完填好上方口径后再勾选一起合并修复（只编译一次）</span>` : ''}
+        </div>
+        <div class="form-field">
+          ${renderReplyComposer({
+            taskId: t.id,
+            slotKey: 'mrWatchFix',
+            inputId: 'mrWatchExtraNote',
+            rows: 2,
+            placeholder: '可选：给核实/修复代理的额外补充说明（支持 Ctrl+V 粘贴截图 / 拖拽图片）...',
+            disabled: Boolean(t.is_running),
+            hintText: '核实结论与产品确认口径已自动带入，这里只填额外补充即可',
+          })}
+        </div>
+        <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:8px;">
+          <label class="check-row"><input type="checkbox" id="chkMrWatchFresh" checked /> 开新会话修复（Fresh Context）</label>
+          ${mw?.escalated ? `<label class="check-row" style="color:var(--danger);"><input type="checkbox" id="chkMrWatchOverride" /> 人工确认解除熔断再修一轮</label>` : ''}
+        </div>
+        <div class="row" style="flex-wrap:wrap;gap:8px;">
+          <button class="secondary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchTriage(${t.id})">🔍 AI 只读核实选中评论（不改代码）</button>
+          <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchFix(${t.id})">🔧 合并修复选中评论（修完停在闸门 B，绝不自动 push）</button>
+        </div>
+      ` : ''}
+      ${fixedReplyHtml}
+      ${triageCleanMd ? `
+        <details style="margin-top:12px;padding:8px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;" ${hasAnyTriage ? '' : 'open'}>
+          <summary style="cursor:pointer;font-weight:600;display:flex;justify-content:space-between;align-items:center;">
+            <span>🔍 AI 只读核实全文报告（mr-triage.md）</span>
+            <a href="/api/tasks/${t.id}/docs/mr_triage" target="_blank" class="muted-sm" onclick="event.stopPropagation()">独立阅读页 ↗</a>
+          </summary>
+          <div class="md-body" style="max-height:360px;overflow:auto;margin-top:8px;">${renderMarkdown(triageCleanMd)}</div>
+        </details>
+      ` : ''}
+      ${archivedHandled.length ? `
+        <details style="margin-top:8px;padding:7px 12px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;">
+          <summary style="cursor:pointer;font-size:12.5px;color:#475569;">📦 已处理/已回复历史评论（${archivedHandled.length} 条）</summary>
+          <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;font-size:12px;">
+            ${archivedHandled.slice().reverse().map(c => {
+              const stLabel = c.resolution_status === 'wontfix_replied'
+                ? '💬 已回复不改'
+                : (c.resolution_status === 'fixed_replied'
+                  ? '✅ 已修并回复'
+                  : (c.resolution_status === 'fixing' ? '🔧 修复中' : '📦 已归档'));
+              return `
+                <div style="padding:5px 8px;background:#fff;border:1px solid #e2e8f0;border-radius:5px;">
+                  <div><strong>${stLabel}${c.resolved ? ' · Resolved' : ''}</strong> · ${esc(c.author)} <span class="muted-sm">[!${esc(c.mr_iid)}]</span></div>
+                  <div class="muted-sm" style="margin-top:2px;">原评：${esc((c.body || '').slice(0, 120))}</div>
+                  ${c.reply_body ? `<div style="color:#166534;margin-top:2px;">回复：${esc(c.reply_body)}</div>` : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </details>
+      ` : ''}
+    </div>
+  `;
+}
+
+const BUDGET_STAGE_ORDER = ['clarify', 'analyze', 'implement', 'selftest', 'review', 'draft_mr'];
 
 function openBudgetModal(taskId) {
   state.budgetTaskId = taskId;
@@ -3429,6 +5066,7 @@ async function approveMr(taskId, dryRunOnly) {
         ...readDraftForm(),
       }),
     });
+    if (!dryRunOnly) state.userPinnedTab = false;
     toast(dryRunOnly ? '已发起 Dry-Run 预检' : '已批准交付，正在执行 mr-create.sh');
     await reloadSelectedDetail(true);
     await loadTasks();
@@ -3441,17 +5079,24 @@ async function quickRetryStage(taskId, stage) {
       method: 'POST',
       body: JSON.stringify({ stage, feedback: '' }),
     });
+    state.userPinnedTab = false;
+    state.activeTab = stage;
     toast(`已重新启动阶段 [${stage}]`);
     await reloadSelectedDetail(true);
     await loadTasks();
   } catch (e) { alert('重跑失败：' + e.message); }
 }
 
-function retryPrompt(taskId) {
+function openBuildFixInImplementModal(taskId) {
+  retryPrompt(taskId, 'implement');
+}
+
+function retryPrompt(taskId, forceStage = '') {
   state.retryTaskId = taskId;
   const t = state.selectedDetail?.task;
   const retrySteps = STEPS.filter(s => s.canRetry);
-  const cur = retrySteps.some(s => s.key === t?.current_stage) ? t.current_stage : 'analyze';
+  const preferred = forceStage || t?.current_stage;
+  const cur = retrySteps.some(s => s.key === preferred) ? preferred : 'analyze';
   const titleEl = document.getElementById('retryModalTitle');
   if (titleEl) {
     titleEl.textContent = t ? `指定阶段重跑 · #${t.zentao_id}` : `指定阶段重跑 · 任务 #${taskId}`;
@@ -3518,6 +5163,8 @@ async function submitRetryModal() {
     });
     clearSlot('retryModal');
     closeModal('retryModal');
+    state.userPinnedTab = false;
+    state.activeTab = stage;
     toast(`已从 [${STEP_MAP[stage]?.label || stage}] 启动重跑`);
     await reloadSelectedDetail(true);
     await loadTasks();

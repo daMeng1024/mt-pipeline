@@ -858,3 +858,90 @@ def test_stale_running_step_run_does_not_pollute_or_overwrite_waiting_task(
     assert ctx.db.get_task(tid)["status"] == "FAILED"
     runs2 = {r["id"]: r for r in ctx.db.list_step_runs(tid)}
     assert runs2[stuck_id]["status"] == "FAILED"
+
+
+def test_chat_uploads_isolated_from_selftest_evidence_and_green_badge_prompt(
+    tmp_path: Path,
+) -> None:
+    """验证聊天/钉钉贴图不会混入『最新证据图』与交付证明，同时兼容历史贴图回读，且自测提示词强制绿框+左上角标。"""
+    import base64
+    from mt_pipeline.prompts import build_selftest_prompt
+
+    repo_dir = tmp_path / "repo_ev"
+    _init_git_repo(repo_dir)
+    cfg = _make_test_config(tmp_path, repo_dir)
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/tasks",
+        json={
+            "zentao_ref": "task-18972",
+            "project": "trade_cloud",
+            "skip_zentao_fetch": True,
+            "manual_title": "测试聊天贴图与自测证据隔离",
+            "manual_desc": "配货包装页面改动",
+            "auto_start": False,
+        },
+    )
+    tid = resp.json()["task"]["id"]
+    ctx.runner.start_to_plan_gate(tid, sync=True)
+
+    task_row = ctx.db.get_task(tid)
+    assert task_row is not None
+    ws = TaskWorkspace(ctx.config.paths.agent_workspace_root, task_row["workspace_dir"])
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+    # 1. 新上传聊天图片应写入 evidence/.chat/，看图接口 200，但 /evidence 列表必须为空
+    up = client.post(
+        f"/api/tasks/{tid}/attachments",
+        json={"filename": "chat_q.png", "data_url": data_url},
+    )
+    assert up.status_code == 200
+    up_info = up.json()
+    assert "/.chat/" in up_info["path"]
+    assert client.get(up_info["url"]).status_code == 200
+
+    # 2. 模拟历史存量直接落在 evidence/ 根目录下的 chat-*.png 与 dingtalk-*.png
+    legacy_chat = ws.evidence_dir / "chat-20261215-170614-1df8d2.png"
+    legacy_dt = ws.evidence_dir / "dingtalk-20261215-170700-abcdef.png"
+    legacy_chat.write_bytes(png_bytes)
+    legacy_dt.write_bytes(png_bytes)
+
+    # 历史贴图通过 /attachments 仍可正常回读（旧聊天气泡不断链），但绝不出现在 /evidence 列表里
+    assert (
+        client.get(f"/api/tasks/{tid}/attachments/{legacy_chat.name}").status_code
+        == 200
+    )
+    ev_empty = client.get(f"/api/tasks/{tid}/evidence").json()["items"]
+    assert ev_empty == []
+    assert ws.snapshot_artifacts()["evidence_files"] == []
+
+    # 3. 写入真正的自测截图（含子目录）后，/evidence 只返回真实自测证据图
+    real_web = ws.evidence_dir / "selftest-01-pack-page.jpg"
+    real_pda_dir = ws.evidence_dir / "dt50"
+    real_pda_dir.mkdir(parents=True, exist_ok=True)
+    real_pda = real_pda_dir / "pack-confirm.jpg"
+    real_web.write_bytes(png_bytes)
+    real_pda.write_bytes(png_bytes)
+
+    ev_items = client.get(f"/api/tasks/{tid}/evidence").json()["items"]
+    ev_names = {it["rel_path"] for it in ev_items}
+    assert ev_names == {"selftest-01-pack-page.jpg", "dt50/pack-confirm.jpg"}
+
+    # 4. 校验 build_selftest_prompt 内置了强制改动页截图 + #16a34a 绿框 + 左上角绿底白字『✓ 本次改动』角标规范
+    st_prompt = build_selftest_prompt(
+        config=ctx.config,
+        task=task_row,
+        workspace=ws,
+        repo_path=Path(task_row["repo_path"]),
+    )
+    assert "#16a34a" in st_prompt
+    assert "✓ 本次改动" in st_prompt
+    assert "__mt_hl" in st_prompt
+    assert "selftest-01-main.jpg" in st_prompt

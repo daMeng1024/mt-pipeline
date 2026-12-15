@@ -38,10 +38,15 @@ from mt_pipeline.models import (
     ApproveMrRequest,
     ApprovePlanRequest,
     ChatPlanRequest,
+    ClarifyRequirementRequest,
     ConfirmSelftestRequest,
     CreateTaskRequest,
     EnqueueInboxRequest,
+    MrWatchAbsorbProductRepliesRequest,
     MrWatchFixRequest,
+    MrWatchPrepareProductQARequest,
+    MrWatchProductAnswersRequest,
+    MrWatchReplyResolveRequest,
     MrWatchToggleRequest,
     RaiseBudgetRequest,
     RejectPlanRequest,
@@ -52,6 +57,7 @@ from mt_pipeline.models import (
     UpdateDraftRequest,
     UpdateProductInquiryRequest,
     UpdateQuotaConfigRequest,
+    UpdateRequirementRequest,
     UploadAttachmentRequest,
 )
 from mt_pipeline.dingtalk_bot import DingTalkControlPoller
@@ -63,6 +69,7 @@ from mt_pipeline.product_qa import (
     ProductReplyPoller,
     adapt_draft_content_for_channel,
     create_task_group,
+    format_replies_for_mr_answers,
     format_replies_for_plan_resume,
     get_dingtalk_user_by_id,
     get_self_dingtalk_info,
@@ -72,7 +79,7 @@ from mt_pipeline.product_qa import (
 from mt_pipeline.repo_pool import RepoPoolManager, list_changed_relative_paths
 from mt_pipeline.runner import PipelineRunner
 from mt_pipeline.trace import TaskEventBus, read_trace_entries
-from mt_pipeline.workspace import TaskWorkspace
+from mt_pipeline.workspace import TaskWorkspace, is_chat_upload_filename
 from mt_pipeline.zentao import ZentaoError, parse_zentao_ref, scan_assigned_to_me
 
 
@@ -176,7 +183,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     cfg = config or load_config()
     ctx = PipelineContext(cfg)
 
-    app = FastAPI(title="mt-pipeline 研发自动化流水台", version="0.2.1")
+    app = FastAPI(title="mt-pipeline 研发自动化流水台", version="0.4.0")
     app.state.ctx = ctx
 
     web_root = Path(__file__).resolve().parent.parent / "web"
@@ -205,7 +212,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     def health() -> Dict[str, Any]:
         return {
             "ok": True,
-            "version": "0.2.1",
+            "version": "0.4.0",
             "base_url": ctx.config.server.base_url,
             "notifications_enabled": ctx.config.notifications.enabled,
             "pipeline": ctx.config.pipeline.model_dump(),
@@ -219,7 +226,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 k: v.model_dump() for k, v in ctx.config.projects.items()
             },
             "default_engines": {
-                k: v.model_dump() for k, v in ctx.config.engines.items()
+                st: ctx.runner.resolve_stage_engine({"engine_overrides": {}}, st).model_dump()
+                for st in ("clarify", "analyze", "implement", "selftest", "review", "draft_mr")
             },
             "projects": sorted({r.project for r in ctx.config.repo_pool}),
         }
@@ -525,33 +533,55 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             if override_total is not None
             else (ctx.config.pipeline.max_task_cost_usd or 0.0)
         )
-        ai_stages = ("analyze", "implement", "selftest", "review", "draft_mr")
+        ai_stages = ("clarify", "analyze", "implement", "selftest", "review", "draft_mr")
         overrides_map = task.get("engine_overrides") or {}
         stage_budgets: Dict[str, Any] = {}
         for st in ai_stages:
-            base_cfg = ctx.config.engines.get(st)
+            base_cfg = ctx.runner.resolve_stage_engine({"engine_overrides": {}}, st)
             eff_cfg = ctx.runner.resolve_stage_engine(task, st)
             st_ov = overrides_map.get(st) if isinstance(overrides_map.get(st), dict) else {}
             stage_budgets[st] = {
                 "engine": eff_cfg.engine,
                 "model": eff_cfg.model or "",
-                "default_engine": base_cfg.engine if base_cfg else "claude",
-                "default_model": (base_cfg.model or "") if base_cfg else "",
+                "default_engine": base_cfg.engine,
+                "default_model": base_cfg.model or "",
                 "limit_usd": float(eff_cfg.max_budget_usd or 0.0),
-                "default_usd": float(base_cfg.max_budget_usd if base_cfg else 0.0),
+                "default_usd": float(base_cfg.max_budget_usd or 0.0),
                 "max_tool_calls": int(eff_cfg.max_tool_calls or 0),
-                "default_tool_calls": int(base_cfg.max_tool_calls if base_cfg else 0),
+                "default_tool_calls": int(base_cfg.max_tool_calls or 0),
                 "overridden": any(
                     k in st_ov for k in ("engine", "model", "max_budget_usd", "max_tool_calls")
                 ),
             }
+
+        mr_watch_data = extra_ctx.get("mr_watch") or None
+        if (
+            isinstance(mr_watch_data, dict)
+            and artifacts.get("mr_triage_md")
+            and mr_watch_data.get("pending_comments")
+            and not any(isinstance(c.get("triage"), dict) for c in mr_watch_data["pending_comments"])
+        ):
+            try:
+                sync_res = ctx.mr_poller.sync_triage_from_md(task_id, artifacts["mr_triage_md"])
+                if sync_res.get("matched_count"):
+                    mr_watch_data = sync_res.get("mr_watch") or mr_watch_data
+            except Exception:
+                pass
+
+        mr_product_inquiry = None
+        if isinstance(mr_watch_data, dict) and mr_watch_data.get("product_qa_inquiry_id"):
+            try:
+                mr_product_inquiry = ctx.db.get_inquiry(int(mr_watch_data["product_qa_inquiry_id"]))
+            except Exception:
+                mr_product_inquiry = None
 
         return {
             "task": task,
             "artifacts": artifacts,
             "proof_of_work": proof_of_work,
             "file_conflicts": extra_ctx.get("file_conflicts") or [],
-            "mr_watch": extra_ctx.get("mr_watch") or None,
+            "mr_watch": mr_watch_data,
+            "mr_product_inquiry": mr_product_inquiry,
             "budget": {
                 "spent_usd": float(task.get("total_cost_usd") or 0.0),
                 "limit_usd": effective_budget,
@@ -887,8 +917,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     safe_name == raw_name
                     and Path(safe_name).suffix.lower() in _ALLOWED_IMG_EXTS
                 ):
-                    fp = ws.evidence_dir / safe_name
-                    if fp.is_file():
+                    fp = ws.resolve_attachment_path(safe_name)
+                    if fp is not None and fp.is_file():
                         valid_img_names.append(safe_name)
                         image_blocks.append(
                             f"![{safe_name}](/api/tasks/{tid}/attachments/{safe_name})\n"
@@ -938,7 +968,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         ws = _ensure_task_ws(task)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         fname = f"chat-{ts}-{uuid.uuid4().hex[:6]}{ext}"
-        dest = ws.evidence_dir / fname
+        dest = ws.chat_uploads_dir / fname
         dest.write_bytes(data)
         return {
             "filename": fname,
@@ -962,8 +992,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         ws = TaskWorkspace(
             ctx.config.paths.agent_workspace_root, task["workspace_dir"]
         )
-        target = ws.evidence_dir / safe_name
-        if not target.is_file():
+        target = ws.resolve_attachment_path(safe_name)
+        if target is None or not target.is_file():
             raise HTTPException(status_code=404, detail="图片不存在")
         return FileResponse(str(target))
 
@@ -1005,6 +1035,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             except Exception:
                 continue
             if any(part.startswith(".") for part in rel.parts):
+                continue
+            if is_chat_upload_filename(fp.name):
                 continue
             rel_posix = rel.as_posix()
             st = fp.stat()
@@ -1134,6 +1166,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             ctx.config.paths.agent_workspace_root, task["workspace_dir"]
         )
         doc_map = {
+            "requirement": (ws.requirement_path, "需求解读与流程图 (requirement.md)"),
             "plan": (ws.plan_path, "实施方案 (plan.md)"),
             "review": (ws.review_report_path, "独立代码审查 (code-review.md)"),
             "selftest": (ws.selftest_report_path, "本地自测报告 (selftest-report.md)"),
@@ -1199,6 +1232,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     .reader pre code {{ background:transparent; padding:0; }}
     .reader blockquote {{ margin:10px 0; padding:6px 14px; border-left:3px solid #94a3b8; background:#f8fafc; color:#475569; }}
     .reader img {{ max-width:100%; border-radius:6px; border:1px solid var(--border); cursor:zoom-in; }}
+    .mermaid-box {{ margin:16px 0; padding:16px; border:1px solid var(--border); border-radius:10px; background:#fcfdff; overflow-x:auto; text-align:center; }}
+    .mermaid-box svg {{ max-width:100%; height:auto; }}
     @media (max-width:680px) {{ .reader {{ margin:10px; padding:18px 16px; }} }}
   </style>
 </head>
@@ -1218,11 +1253,28 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
   <article class="reader" id="docContent">渲染中...</article>
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
+  <script src="/static/vendor/mermaid.min.js"></script>
   <script>
     const RAW_MD = {safe_md_json};
     marked.setOptions({{ gfm: true, breaks: true }});
-    document.getElementById('docContent').innerHTML = DOMPurify.sanitize(marked.parse(RAW_MD));
-    document.getElementById('docContent').addEventListener('click', (e) => {{
+    const rootEl = document.getElementById('docContent');
+    rootEl.innerHTML = DOMPurify.sanitize(marked.parse(RAW_MD));
+    if (window.mermaid) {{
+      mermaid.initialize({{ startOnLoad: false, theme: 'default', securityLevel: 'strict', flowchart: {{ useMaxWidth: true, htmlLabels: true }} }});
+      rootEl.querySelectorAll('pre > code.language-mermaid').forEach(async (codeEl, idx) => {{
+        const pre = codeEl.parentElement;
+        const src = (codeEl.textContent || '').trim();
+        if (!src || !pre) return;
+        const wrap = document.createElement('div');
+        wrap.className = 'mermaid-box';
+        try {{
+          const res = await mermaid.render('doc_mmd_' + idx + '_' + Date.now(), src);
+          wrap.innerHTML = res.svg;
+          pre.replaceWith(wrap);
+        }} catch (_) {{}}
+      }});
+    }}
+    rootEl.addEventListener('click', (e) => {{
       if (e.target && e.target.tagName === 'IMG' && e.target.src) window.open(e.target.src, '_blank');
     }});
     async function copyRaw() {{
@@ -1263,6 +1315,53 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             task_id, message=final_message, fresh_session=req.fresh_session
         )
         return {"ok": True, "images": valid_img_names}
+
+    @app.post("/api/tasks/{task_id}/clarify")
+    def clarify_requirement_api(
+        task_id: int, req: ClarifyRequirementRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        if ctx.runner.is_running(task_id):
+            raise HTTPException(status_code=409, detail="任务正在执行中")
+
+        base_fb = (req.feedback or "").strip()
+        final_fb, valid_img_names = _merge_text_and_images(
+            task,
+            base_fb,
+            req.images,
+            default_text="请结合下方附带的截图重新梳理大白话需求解读与业务流程图：",
+        )
+        img_tag = f"（附 {len(valid_img_names)} 张图）" if valid_img_names else ""
+        mode_tag = "并同步重跑方案分析" if req.also_reanalyze else "（只读刷新 requirement.md）"
+        ctx.db.add_event(
+            task_id,
+            "CLARIFY_TRIGGERED",
+            f"触发需求解读与流程图生成{mode_tag}{img_tag}"
+            + (f"：{base_fb[:160]}" if base_fb else ""),
+        )
+        ctx.runner.clarify_requirement(
+            task_id,
+            feedback=final_fb,
+            also_reanalyze=req.also_reanalyze,
+            fresh_session=req.fresh_session,
+        )
+        return {"ok": True, "images": valid_img_names}
+
+    @app.put("/api/tasks/{task_id}/requirement")
+    def save_requirement_doc(
+        task_id: int, req: UpdateRequirementRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task or not task.get("workspace_dir"):
+            raise HTTPException(status_code=404, detail="任务或工作区不存在")
+        ws = TaskWorkspace(
+            ctx.config.paths.agent_workspace_root, task["workspace_dir"]
+        )
+        ws.write_text(ws.requirement_path, (req.content or "").rstrip() + "\n")
+        ctx.db.add_event(task_id, "REQUIREMENT_EDITED", "手工修订并保存了 docs/requirement.md")
+        return {"ok": True}
 
     @app.post("/api/tasks/{task_id}/approve-plan")
     def approve_plan(task_id: int, req: ApprovePlanRequest) -> Dict[str, Any]:
@@ -1383,6 +1482,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         if not merged_evidence:
             raise HTTPException(status_code=400, detail="请填写自测证据/问题描述或附加至少一张截图")
+        if req.passed and valid_imgs:
+            ws_ev = _ensure_task_ws(task)
+            ts_ev = datetime.now().strftime("%Y%m%d-%H%M%S")
+            for idx_img, img_name in enumerate(valid_imgs, 1):
+                src_img = ws_ev.resolve_attachment_path(img_name)
+                if src_img is not None and src_img.is_file():
+                    dst_img = (
+                        ws_ev.evidence_dir
+                        / f"manual-selftest-{ts_ev}-{idx_img}{src_img.suffix.lower() or '.png'}"
+                    )
+                    shutil.copy2(src_img, dst_img)
         ctx.runner.confirm_manual_selftest(
             task_id,
             evidence_note=merged_evidence,
@@ -1590,7 +1700,247 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         return {"ok": True, "mr_watch": watch}
 
-    _VALID_AI_STAGES = {"analyze", "implement", "selftest", "review", "draft_mr"}
+    @app.post("/api/tasks/{task_id}/mr-watch/sync-triage")
+    def sync_mr_watch_triage(task_id: int) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        ws_dir = task.get("workspace_dir") or ""
+        if not ws_dir or not Path(ws_dir).exists():
+            raise HTTPException(status_code=400, detail="当前任务尚未初始化工作区")
+        ws = TaskWorkspace(ctx.config.paths.agent_workspace_root, ws_dir)
+        triage_md = ws.read_text(ws.mr_triage_path)
+        if not triage_md.strip():
+            raise HTTPException(status_code=400, detail="当前尚未生成 mr-triage.md 核实报告")
+        try:
+            return ctx.mr_poller.sync_triage_from_md(task_id, triage_md)
+        except MrWatchError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/mr-watch/reply-resolve")
+    def reply_resolve_mr_watch(
+        task_id: int, req: MrWatchReplyResolveRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        try:
+            return ctx.mr_poller.reply_and_resolve_comments(
+                task_id,
+                [item.model_dump() for item in req.items],
+            )
+        except MrWatchError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/tasks/{task_id}/mr-watch/product-answers")
+    def update_mr_watch_product_answers(
+        task_id: int, req: MrWatchProductAnswersRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        extra = dict(task.get("extra_context") or {})
+        watch = dict(extra.get("mr_watch") or {})
+        watch["product_answers"] = req.product_answers.strip()
+        extra["mr_watch"] = watch
+        ctx.db.update_task(task_id, extra_context=extra)
+        ctx.db.add_event(
+            task_id,
+            "MR_PRODUCT_ANSWERS_SAVED",
+            "已保存 MR 评审产品确认口径（合并修复时将自动带入）",
+        )
+        return {"ok": True, "mr_watch": watch}
+
+    @app.post("/api/tasks/{task_id}/mr-watch/product-qa/prepare")
+    def prepare_mr_watch_product_qa(
+        task_id: int, req: MrWatchPrepareProductQARequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        inq = ctx.runner.prepare_mr_product_inquiry(task_id, note_ids=req.note_ids)
+        if not inq:
+            raise HTTPException(status_code=400, detail="生成 MR 评审产品沟通草稿失败")
+        ctx.db.add_event(
+            task_id,
+            "MR_PRODUCT_QA_PREPARED",
+            f"已为 MR 评审生成 {len(inq.get('biz_questions') or [])} 条待问产品清单，产品={inq.get('product_name') or '待手选'}",
+        )
+        refreshed = ctx.db.get_task(task_id) or task
+        return {
+            "inquiry": inq,
+            "mr_watch": (refreshed.get("extra_context") or {}).get("mr_watch") or None,
+        }
+
+    @app.post("/api/tasks/{task_id}/mr-watch/product-qa/send")
+    def send_mr_watch_product_qa(
+        task_id: int, req: SendProductInquiryRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        extra = dict(task.get("extra_context") or {})
+        watch = dict(extra.get("mr_watch") or {})
+        inq_id = watch.get("product_qa_inquiry_id")
+        inq = ctx.db.get_inquiry(int(inq_id)) if inq_id else None
+        if not inq:
+            inq = ctx.runner.prepare_mr_product_inquiry(task_id)
+        if not inq:
+            raise HTTPException(status_code=400, detail="请先生成 MR 评审产品沟通草稿")
+
+        try:
+            product_open_id = req.product_open_id.strip()
+            product_name = req.product_name.strip()
+            if not product_open_id or not product_name:
+                uinfo = get_dingtalk_user_by_id(ctx.config, req.product_user_id)
+                product_open_id = product_open_id or uinfo.get("open_id", "")
+                product_name = product_name or uinfo.get("name", "")
+
+            group_id = inq.get("group_id") or ""
+            group_name = (
+                req.group_name.strip()
+                or inq.get("group_name")
+                or f"#{task['zentao_id']} {task['title'][:24]}"
+            )
+            if req.channel == "group" and not group_id:
+                me = get_self_dingtalk_info(ctx.config)
+                members = [
+                    me.get("user_id", ""),
+                    req.product_user_id,
+                    req.tester_user_id,
+                    *(req.extra_member_ids or []),
+                ]
+                group_id = create_task_group(
+                    ctx.config, group_name=group_name, member_user_ids=members
+                )
+                ctx.db.add_event(
+                    task_id,
+                    "PRODUCT_GROUP_CREATED",
+                    f"已为 MR 评审建立任务专项群「{group_name}」({group_id})，成员含产品 {product_name}",
+                )
+
+            final_content = adapt_draft_content_for_channel(
+                req.draft_content, req.channel
+            )
+            send_res = send_inquiry_message(
+                ctx.config,
+                channel=req.channel,
+                group_id=group_id,
+                product_user_id=req.product_user_id,
+                product_open_id=product_open_id,
+                title=req.draft_title,
+                content=final_content,
+            )
+        except ProductQAError as exc:
+            ctx.db.update_inquiry(inq["id"], error_message=str(exc)[:400])
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        updated = ctx.db.update_inquiry(
+            inq["id"],
+            status="SENT_WAITING",
+            channel=req.channel,
+            product_user_id=req.product_user_id,
+            product_open_id=product_open_id,
+            product_name=product_name,
+            product_source=req.product_source or inq.get("product_source") or "manual",
+            tester_name=req.tester_name,
+            tester_user_id=req.tester_user_id,
+            group_id=group_id,
+            group_name=group_name,
+            extra_member_ids=req.extra_member_ids,
+            draft_title=req.draft_title,
+            draft_content=final_content,
+            sent_msg_id=send_res.get("sent_msg_id", ""),
+            sent_at=send_res.get("sent_at", ""),
+            error_message="",
+        )
+        ch_desc = (
+            f"专项群「{group_name}」并 @{product_name}"
+            if req.channel == "group"
+            else f"钉钉私聊给 {product_name}"
+        )
+        ctx.db.add_event(
+            task_id,
+            "MR_PRODUCT_INQUIRY_SENT",
+            f"已通过{ch_desc}发送 MR 评审口径确认清单，后台每 {ctx.config.product_qa.poll_interval_sec // 60} 分钟自动拉取回复",
+        )
+        return {"inquiry": updated}
+
+    @app.post("/api/tasks/{task_id}/mr-watch/product-qa/poll")
+    def poll_mr_watch_product_qa(task_id: int) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        watch = (task.get("extra_context") or {}).get("mr_watch") or {}
+        inq_id = watch.get("product_qa_inquiry_id")
+        inq = ctx.db.get_inquiry(int(inq_id)) if inq_id else None
+        if not inq:
+            raise HTTPException(status_code=404, detail="当前任务暂无 MR 评审产品沟通单")
+        if inq["status"] not in ("SENT_WAITING", "REPLIED_DONE"):
+            raise HTTPException(status_code=400, detail="MR 产品沟通单尚未发送，无法拉取回复")
+        try:
+            res = ctx.product_poller.poll_one(inq["id"])
+            refreshed = ctx.db.get_task(task_id) or task
+            res["mr_watch"] = (refreshed.get("extra_context") or {}).get("mr_watch") or None
+            return res
+        except ProductQAError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/mr-watch/product-qa/absorb")
+    def absorb_mr_watch_product_replies(
+        task_id: int, req: MrWatchAbsorbProductRepliesRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        extra = dict(task.get("extra_context") or {})
+        watch = dict(extra.get("mr_watch") or {})
+        inq_id = watch.get("product_qa_inquiry_id")
+        inq = ctx.db.get_inquiry(int(inq_id)) if inq_id else None
+        if not inq:
+            raise HTTPException(status_code=404, detail="当前任务暂无 MR 评审产品沟通单")
+
+        pending = list(inq.get("pending_replies") or [])
+        confirmed_all = list(inq.get("replies") or [])
+        chosen: List[Dict[str, Any]] = []
+        remaining_pending: List[Dict[str, Any]] = []
+        if pending:
+            wanted = set(req.reply_ids or [])
+            for r in pending:
+                if not wanted or r["id"] in wanted:
+                    chosen.append(r)
+                    confirmed_all.append(r)
+                else:
+                    remaining_pending.append(r)
+        elif confirmed_all:
+            chosen = confirmed_all
+
+        if not chosen and not req.extra_note.strip():
+            raise HTTPException(status_code=400, detail="暂无可吸收的产品回复")
+
+        updated_inq = ctx.db.update_inquiry(
+            inq["id"],
+            status="REPLIED_DONE",
+            replies=confirmed_all,
+            pending_replies=remaining_pending,
+        )
+        answer_block = format_replies_for_mr_answers(
+            inquiry=updated_inq, replies=chosen, extra_note=req.extra_note
+        )
+        prev_ans = str(watch.get("product_answers") or "").strip()
+        watch["product_answers"] = (
+            (prev_ans + "\n\n" + answer_block) if prev_ans else answer_block
+        )
+        extra["mr_watch"] = watch
+        ctx.db.update_task(task_id, extra_context=extra)
+        ctx.db.add_event(
+            task_id,
+            "MR_PRODUCT_REPLIES_ABSORBED",
+            f"已吸收 {len(chosen)} 条 MR 评审产品回复到修复口径（合并修复时自动带入）",
+        )
+        return {"ok": True, "inquiry": updated_inq, "mr_watch": watch}
+
+    _VALID_AI_STAGES = {"clarify", "analyze", "implement", "selftest", "review", "draft_mr"}
     _VALID_ENGINES = {"claude", "agy", "codex", "mock"}
 
     def _apply_stage_engine_overrides(

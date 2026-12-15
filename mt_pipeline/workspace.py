@@ -6,7 +6,13 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+
+def is_chat_upload_filename(filename: str) -> bool:
+    """判断是否为聊天/钉钉沟通上传的讨论图片（非自测实证截图）。"""
+    low = (Path(filename).name if filename else "").lower()
+    return low.startswith(("chat-", "dingtalk-"))
 
 
 def make_slug(title: str, max_len: int = 24) -> str:
@@ -78,6 +84,46 @@ class TaskWorkspace:
         return d
 
     @property
+    def chat_uploads_dir(self) -> Path:
+        """存放聊天/钉钉讨论上传图片（evidence/.chat/），与真实自测证据图物理隔离。"""
+        d = self.evidence_dir / ".chat"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def resolve_attachment_path(self, safe_name: str) -> Optional[Path]:
+        """按新目录（evidence/.chat/）-> 历史兼容根目录（evidence/）解析聊天附件路径。"""
+        if not safe_name:
+            return None
+        cand_new = (self.dir / "evidence" / ".chat") / safe_name
+        if cand_new.is_file():
+            return cand_new
+        cand_legacy = (self.dir / "evidence") / safe_name
+        if cand_legacy.is_file():
+            return cand_legacy
+        return None
+
+    def list_real_evidence_files(self) -> List[Path]:
+        """返回真实自测证据文件（支持 dt40/dt50 等子目录，自动排除 .chat 隐藏目录与历史 chat-/dingtalk- 贴图）。"""
+        ev_root = self.dir / "evidence"
+        if not ev_root.is_dir():
+            return []
+        root_resolved = ev_root.resolve()
+        out: List[Path] = []
+        for fp in sorted(ev_root.rglob("*")):
+            if not fp.is_file():
+                continue
+            try:
+                rel = fp.resolve().relative_to(root_resolved)
+            except Exception:
+                continue
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if is_chat_upload_filename(fp.name):
+                continue
+            out.append(fp)
+        return out
+
+    @property
     def sql_pending_dir(self) -> Path:
         d = self.dir / "sql" / "pending"
         d.mkdir(parents=True, exist_ok=True)
@@ -86,6 +132,10 @@ class TaskWorkspace:
     @property
     def zentao_md_path(self) -> Path:
         return self.docs_dir / "zentao.md"
+
+    @property
+    def requirement_path(self) -> Path:
+        return self.docs_dir / "requirement.md"
 
     @property
     def plan_path(self) -> Path:
@@ -283,6 +333,7 @@ class TaskWorkspace:
         return {
             "workspace_dir": str(self.dir),
             "zentao_md": self.read_text(self.zentao_md_path),
+            "requirement_md": self.read_text(self.requirement_path),
             "plan_md": self.read_text(self.plan_path),
             "implement_report_md": self.read_text(self.implement_report_path),
             "build_test_report_md": self.read_text(self.build_test_report_path),
@@ -291,9 +342,8 @@ class TaskWorkspace:
             "mr_triage_md": self.read_text(self.mr_triage_path),
             "mr_draft": self.read_mr_draft(),
             "deliver_result": self.read_text(self.deliver_result_path),
-            "evidence_files": sorted(
-                [p.name for p in self.evidence_dir.iterdir() if p.is_file()]
-            )
-            if (self.dir / "evidence").exists()
-            else [],
+            "evidence_files": [
+                p.resolve().relative_to((self.dir / "evidence").resolve()).as_posix()
+                for p in self.list_real_evidence_files()
+            ],
         }

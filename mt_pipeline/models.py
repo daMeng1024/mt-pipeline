@@ -22,6 +22,7 @@ class SelftestMode(str, Enum):
 class TaskStatus(str, Enum):
     QUEUED = "QUEUED"
     INTAKE = "INTAKE"
+    CLARIFYING = "CLARIFYING"  # 需求解读：大白话 + 流程图重写产品需求
     ANALYZING = "ANALYZING"
     WAIT_PLAN_APPROVAL = "WAIT_PLAN_APPROVAL"  # 闸门 A：方案审批 & 多轮续聊
     IMPLEMENTING = "IMPLEMENTING"
@@ -40,6 +41,7 @@ class TaskStatus(str, Enum):
 
 STAGE_ORDER: List[str] = [
     "intake",
+    "clarify",
     "analyze",
     "implement",
     "build_test",
@@ -75,6 +77,23 @@ class CreateTaskRequest(BaseModel):
 class UploadAttachmentRequest(BaseModel):
     filename: str = Field(default="screenshot.png", description="原始图片文件名")
     data_url: str = Field(..., min_length=1, description="Base64 Data URL 或纯 Base64 字符串")
+
+
+class ClarifyRequirementRequest(BaseModel):
+    feedback: str = Field(default="", description="可选：补充纠偏口径或要求重点画清的流程")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
+    also_reanalyze: bool = Field(
+        default=False,
+        description="默认 false（仅只读生成/刷新 requirement.md，不重置当前任务阶段）；设为 true 则同步重跑方案分析并停在闸门 A",
+    )
+    fresh_session: bool = Field(default=False)
+
+
+class UpdateRequirementRequest(BaseModel):
+    content: str = Field(..., description="手工修订后的 docs/requirement.md 内容")
 
 
 class ChatPlanRequest(BaseModel):
@@ -257,6 +276,38 @@ class MrWatchFixRequest(BaseModel):
 
 class MrWatchToggleRequest(BaseModel):
     enabled: bool = Field(..., description="是否开启 MR 评审意见后台轮询")
+
+
+class MrCommentReplyItem(BaseModel):
+    note_id: int = Field(..., description="GitLab 评论 note_id")
+    reply_body: str = Field(default="", description="要发给 GitLab MR 审核人的回复文本（为空且 resolve=False 时仅本地归档）")
+    resolve: bool = Field(default=True, description="是否同时在 GitLab 标记该讨论为 Resolved")
+    mark_handled: bool = Field(default=True, description="是否从待处理队列移入已处理队列")
+
+
+class MrWatchReplyResolveRequest(BaseModel):
+    items: List[MrCommentReplyItem] = Field(
+        default_factory=list, description="待回复并解决的评论列表（支持单条或批量）"
+    )
+
+
+class MrWatchPrepareProductQARequest(BaseModel):
+    note_ids: Optional[List[int]] = Field(
+        default=None, description="可选：指定哪些评论整理为产品确认问题；不传则自动取所有 ask_product / partial_ask 条目"
+    )
+
+
+class MrWatchProductAnswersRequest(BaseModel):
+    product_answers: str = Field(
+        default="", description="产品最终确认口径（支持手动填写或编辑钉钉回读结果，合并修复时自动带入）"
+    )
+
+
+class MrWatchAbsorbProductRepliesRequest(BaseModel):
+    reply_ids: Optional[List[str]] = Field(
+        default=None, description="私聊防串单待确认消息中勾选属于本单的消息 ID"
+    )
+    extra_note: str = Field(default="", description="可选补充说明")
 
 
 class RaiseBudgetRequest(BaseModel):

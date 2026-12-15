@@ -143,6 +143,13 @@ git:
 
 # 按流水线阶段配置默认 AI 引擎（可选: claude | agy | codex | mock）
 engines:
+  clarify:
+    engine: "claude"
+    model: ""
+    timeout_sec: 600
+    readonly: true
+    max_budget_usd: 1.0
+    max_tool_calls: 25
   analyze:
     engine: "claude"
     model: ""

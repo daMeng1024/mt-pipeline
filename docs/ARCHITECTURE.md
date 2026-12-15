@@ -63,39 +63,40 @@ flowchart TB
 
 ---
 
-## 2. 八阶段状态机与双人工闸门
+## 2. 九阶段状态机与双人工闸门
 
-系统围绕 **8 个阶段** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道）严格受闸门 B 人工二次确认把关。
+系统围绕 **9 个阶段** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道）严格受闸门 B 人工二次确认把关。
 
 ```mermaid
 flowchart LR
   S0(["录单 / 禅道待办池"]) --> S1["1. INTAKE\n拉禅道 · 锁干净槽位 · 建工作区"]
-  S1 --> S2["2. ANALYZE\n只读扫库写 plan.md\n拆分技术/业务问题"]
+  S1 --> S1B["2. CLARIFY\n大白话 + Mermaid 流程图\n重写需求 requirement.md"]
+  S1B -->|"自动衔接"| S2["3. ANALYZE\n只读扫库写 plan.md\n拆分技术/业务问题"]
   S2 --> GA{{"🛑 闸门 A\nWAIT_PLAN_APPROVAL"}}
 
-  GA -->|"续聊 / 贴图 / 新会话 / 吸收产品回复"| S2
-  GA -->|"批准方案 (可切编码引擎/自测模式)"| S3["3. IMPLEMENT\n切分支 · 编码写单测"]
+  GA -->|"你逐条拍板 / 续聊 / 吸收产品钉钉回复"| S2
+  GA -->|"批准方案 (可切编码引擎/自测模式)"| S3["4. IMPLEMENT\n切分支 · 编码写单测"]
 
-  S3 --> S4["4. BUILD_TEST\n全局 BUILD 锁编译与单测\n失败自动修最多 2 轮"]
-  S4 -->|"第1轮续聊 / 第2轮起新会话"| S3
-  S4 --> S5["5. SELFTEST\nunit_only / auto_local / manual_local"]
+  S3 --> S4["5. BUILD_TEST\n全局 BUILD 锁编译与单测\n(EXIT=3 锁冲突 0 额度保护)"]
+  S4 -->|"真实编译单测失败自动修 ≤2 轮"| S3
+  S4 --> S5["6. SELFTEST\nunit_only / auto_local(绿框高亮截图) / manual_local"]
 
   S5 -->|"manual_local 模式"| GM{{"🧪 人工自测\nWAIT_MANUAL_SELFTEST"}}
   GM -->|"打回修复 (Fresh Context)"| S3
   GM -->|"确认通过"| S6
 
-  S5 -->|"unit_only / auto_local 通过"| S6["6. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
+  S5 -->|"unit_only / auto_local 通过"| S6["7. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
   S6 -->|"命中 P0 / 需求缺失 / 越界阻断"| GR{{"🔍 审查决策\nWAIT_REVIEW_DECISION"}}
   GR -->|"按审查修复 (Fresh Context)"| S3
   GR -->|"确认忽略"| S7
 
-  S6 -->|"审查通过 (PASS)"| S7["7. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
+  S6 -->|"审查通过 (PASS)"| S7["8. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
   S7 --> GB{{"🛑 闸门 B\nWAIT_MR_APPROVAL\n交付证明 PoW + 逐文件勾选"}}
 
-  GB -->|"批准交付"| S8["8. DELIVER\n执行 mr-create.sh\npush + 建 MR + 写禅道"]
+  GB -->|"批准交付"| S8["9. DELIVER\n执行 mr-create.sh\npush + 建 MR + 写禅道"]
   S8 --> DONE(["DELIVERED 已交付"])
 
-  DONE -.->|"MR Watch 0 额度轮询\nchanges-requested 批量打包"| S3
+  DONE -.->|"MR Watch 0 额度轮询\n只读核实分流 / 问产品 / 一键回复 Resolve / 合并修复"| S3
 ```
 
 ---
@@ -156,9 +157,9 @@ sequenceDiagram
 | 模块 | 职责 |
 |---|---|
 | `mt_pipeline/app.py` | FastAPI 应用入口、生命周期管理、全部 REST/SSE API、图片附件上传/读取、极简全文阅读页 `GET /api/tasks/{id}/docs/{kind}`、会话轮次统计 |
-| `mt_pipeline/runner.py` | 8 阶段流水线核心状态机编排器、跨阶段 Fresh Context 切换、预算熔断校验、节点摘要通知 |
-| `mt_pipeline/engines.py` | 多引擎（`claude` / `agy` / `codex` / `mock`）无头命令行构造、流式输出解析、`--resume` 增量费用水位去重、熔断与取消控制 |
-| `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁、Maven/Gradle 命令推断、Surefire 解析、交付证明（PoW）、范围漂移预检、跨单改同文件冲突预警 |
+| `mt_pipeline/runner.py` | 9 阶段流水线核心状态机编排器、需求解读自动衔接、跨阶段 Fresh Context 切换、构建失败带错回炉、预算熔断校验、节点摘要通知 |
+| `mt_pipeline/engines.py` | 多引擎（`claude` / `agy` / `codex` / `mock`）无头命令行构造、流式输出解析、偶发网络重试、`--resume` 增量费用水位去重、熔断与取消控制 |
+| `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁（含 `EXIT=3` 资源锁冲突零额度识别）、Maven/Gradle 命令推断、Surefire/JUnit 解析、交付证明（PoW）、范围漂移预检、跨单改同文件冲突预警 |
 | `mt_pipeline/db.py` | SQLite 持久化层与在线列迁移（`tasks`, `repo_slots`, `step_runs`, `task_events`, `task_messages`, `product_inquiries`） |
 | `mt_pipeline/models.py` | 状态枚举 `TaskStatus` 与全部 API Pydantic 请求契约 |
 | `mt_pipeline/config.py` | YAML 配置模型（`projects` 契约、`engines`、`pipeline`、`dingtalk_control`、`product_qa`、`mr_watch`、`quotas`、`repo_pool`） |
@@ -168,12 +169,12 @@ sequenceDiagram
 | `mt_pipeline/dingtalk_bot.py` | 钉钉专属控制群 0 额度轮询引擎、指令解析、`@机器人` 前缀剥离、按章节分段发送全文、全维度调预算/切引擎/选产品/吸收回复 |
 | `mt_pipeline/notifier.py` | 通知投递适配器：自定义群机器人 Webhook（含 HMAC-SHA256 加签）、`dws-wrapper` 群消息/文件、兼容通知脚本 |
 | `mt_pipeline/product_qa.py` | 方案技术/业务问题自动拆分、钉钉项目表查产品/测试、建专项群/私聊发送与 5 分钟轮询防串单回读 |
-| `mt_pipeline/mr_watch.py` | GitLab MR 评审意见（`changes-requested`）0 额度轮询、多评论批量打包、静默防抖与 `max_retries`/`escalateAfter` 熔断升级 |
+| `mt_pipeline/mr_watch.py` | GitLab MR 评审意见 0 额度轮询、结构化只读核实分流（`fix`/`wontfix`/`ask_product`）、一键回复并 `Resolve`、多评论批量打包与熔断升级 |
 | `mt_pipeline/mr_deliver.py` | `mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI 套餐额度只读缓存查询 |
 | `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播 |
-| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify`、折叠预览栏、全回复框贴图组件、引擎/预算一体弹窗） |
+| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`、9 节点点击直达视图、全生命周期流程流转图页签、待确认问题逐条分流拍板、引擎/预算一体弹窗） |
 
 ---
 
@@ -193,14 +194,18 @@ mt/
 └── ~/agent-workspace/tasks/{zentao_id}-{slug}/   # 任务业务产物（独立于业务代码仓）
     ├── docs/
     │   ├── zentao.md                # 工单原文与补充说明
+    │   ├── requirement.md           # 大白话 + Mermaid 业务流程图需求解读
     │   ├── plan.md                  # 实施方案（闸门 A 审批对象）
     │   ├── implement-report.md      # 编码实现报告
     │   ├── build-test-report.md     # 编译与单测硬门禁报告
     │   ├── selftest-report.md       # 自测报告
     │   ├── code-review.md           # 独立代码审查与需求覆盖对照
+    │   ├── mr-triage.md             # MR 评审意见只读核实与结构化分流报告
+    │   ├── mr-draft.md              # MR 交付草稿汇总预览
     │   └── mr-draft.json            # Commit/MR/禅道备注草稿与建议文件清单
     ├── sql/pending/                 # 待人工审核/执行的 DDL/DML 脚本
-    └── evidence/                    # 截图证据与聊天/钉钉上传的图片附件
+    └── evidence/                    # 真实自测截图（含绿框角标高亮，支持 dt40/dt50 子目录）
+        └── .chat/                   # 聊天与钉钉讨论贴图（与自测证据图物理隔离）
 ```
 
 ---

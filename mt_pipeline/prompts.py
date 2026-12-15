@@ -112,6 +112,74 @@ def render_project_harness_block(config: AppConfig, project: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def build_clarify_prompt(
+    *,
+    config: AppConfig,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    repo_path: Path,
+    feedback: str = "",
+) -> str:
+    """接单后用几句大白话 + Mermaid 流程图重写产品需求（允许轻查代码术语，不做深扫设计技术方案）。"""
+    zentao_md = workspace.read_text(workspace.zentao_md_path)
+    prev_req = workspace.read_text(workspace.requirement_path)
+    prev_block = (
+        "\n## 上一版需求解读（在此基础上按用户最新纠偏修订）\n"
+        f"{prev_req.strip()[:5000]}\n"
+        if feedback.strip() and prev_req.strip()
+        else ""
+    )
+    feedback_block = (
+        "\n## 用户本轮纠偏 / 补充说明（最高优先级）\n"
+        f"{feedback.strip()}\n"
+        if feedback.strip()
+        else ""
+    )
+    proj_cfg = config.projects.get(task.get("project", ""))
+    proj_display = (
+        f"{task.get('project', '')}（{proj_cfg.display_name}）"
+        if proj_cfg and proj_cfg.display_name
+        else task.get("project", "")
+    )
+
+    return f"""你是用户的 WSL2 研发业务需求解读助手，当前处于【阶段 2：需求解读与流程图重写（CLARIFY）】。
+你的目标不是设计代码怎么改，而是先把生涩、零散或跳跃的禅道描述，重写成**几句大白话 + 一张清晰的业务流程图**，让人 30 秒内彻底看懂这单到底要干什么。
+
+## 强约束（必须遵守）
+1. **严格只读**：禁止修改任何业务仓库文件、禁止切分支/提交、禁止写数据库、禁止发外部通知。
+2. **以禅道图文与历史备注为主，允许轻查代码术语**：优先阅读下方禅道原文、历史备注与附件图片；只有当禅道里出现含糊的内部黑话、缩写、枚举状态或不确定页面/按钮叫什么时，允许用只读工具（`codegraph` / `Grep` / `Read`）轻量查一下仓库中的页面文案或枚举定义把术语翻译准。**不要做全仓技术调用链深扫，不要写代码改动方案**（技术方案由下一阶段 ANALYZE 负责）。
+3. **纯业务语言**：正文和流程图中**禁止出现 `.java`/`.vue` 文件名、类名、方法名、代码行号或底层数据库表字段名**；全部翻译成业务角色、页面名称、按钮动作与业务状态。
+4. **禁止走交互式 Plan Mode 写盘**：不要写入 `~/.claude/plans/`，不要调用 `ExitPlanMode`，直接在本轮最终回复中输出完整 Markdown 正文（流水台会自动保存到 `{workspace.requirement_path}`）。
+
+## 任务信息
+- 禅道编号：{task['item_type']}-{task['zentao_id']}（{task['zentao_url']}）
+- 所属项目：{proj_display}
+- 参考仓库：{repo_path}
+
+## 禅道原始信息与用户补充
+{zentao_md[:6000]}
+{prev_block}{feedback_block}
+## 输出格式要求（精炼直观，全文约 30~65 行）
+请直接输出完整中文 Markdown，严格包含以下 3 个小节：
+
+# 需求解读：{task.get('title') or task['zentao_id']}（#{task['zentao_id']}）
+
+## 1. 几句大白话讲透
+用 3~5 句通俗大白话直接讲清：
+- **原来是什么样 / 痛点在哪**：现在系统是怎么跑的，遇到了什么问题或不方便（若是 Bug 则写清什么操作下出了什么错）；
+- **这次要改什么**：谁在什么页面/环节做什么操作，系统要新增或调整什么逻辑；
+- **改完后是什么效果**：用户最终在页面、报表或下游流程里看到什么结果。
+
+## 2. 业务流程图
+输出一个 `mermaid` 代码块（只用 `flowchart TD` 或 `flowchart LR`；若是 Bug 可画「触发条件 → 原错误表现 vs 修复后预期流转」）：
+- **Mermaid 语法铁律**：所有节点的文字标签**必须用英文双引号包裹**（例如 `A["运营在列表页点击发起制作"] --> B{{"是否满足条件?"}}`），严禁裸写带圆括号 `()`、方括号 `[]` 或 HTML 标签的未加引号节点，避免前端渲染报错；节点控制在 5~14 个以内，主干清晰、一眼看懂。
+
+## 3. 核心规则与边界要点
+- 用 3~6 条短句列出关键业务判断规则、状态流转条件、涉及端/角色范围或历史数据表现（若有轻查代码翻译的术语在此顺带点明）；
+- 若禅道原文存在明显歧义或缺失口径，用 `❓ 待向产品确认：` 简明标出（没有则不写）。
+"""
+
+
 def build_analyze_prompt(
     *,
     config: AppConfig,
@@ -122,6 +190,13 @@ def build_analyze_prompt(
     history_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     zentao_md = workspace.read_text(workspace.zentao_md_path)
+    req_md = workspace.read_text(workspace.requirement_path)
+    req_block = (
+        "\n## 前置需求解读与业务流程图（docs/requirement.md，辅助对齐业务全貌，具体以代码/数据实证为准）\n"
+        f"{req_md.strip()[:3500]}\n"
+        if req_md.strip()
+        else ""
+    )
     prev_plan = workspace.read_text(workspace.plan_path)
     memory_block = render_plan_history_memory(
         history_messages,
@@ -138,7 +213,7 @@ def build_analyze_prompt(
 
     harness_block = render_project_harness_block(config, task.get("project", ""))
 
-    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 2：只读分析与方案设计（ANALYZE）】。
+    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 3：只读分析与方案设计（ANALYZE）】。
 
 ## 强约束（必须遵守）
 1. **严格只读**：禁止修改任何业务仓库代码、禁止切分支/提交、禁止写数据库、禁止发外部通知。
@@ -157,7 +232,7 @@ def build_analyze_prompt(
 
 ## 禅道与用户补充资料
 {zentao_md[:6000]}
-{memory_block}{feedback_block}
+{req_block}{memory_block}{feedback_block}
 
 ## 输出要求
 请按以下两段格式直接输出最终回复（调度台会自动拆分：第一段显示在聊天对话气泡里，第二段完整落盘到 `{workspace.plan_path}`）：
@@ -223,7 +298,7 @@ def build_implement_prompt(
 
     harness_block = render_project_harness_block(config, task.get("project", ""))
 
-    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 3：编码实现（IMPLEMENT）】。
+    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 4：编码实现（IMPLEMENT）】。
 
 ## 强约束（必须遵守）
 1. 只在已分配仓库 `{repo_path}` 的当前分支 `{task.get('branch_name', '')}` 上做**最小改动**；禁止建 git worktree、禁止 `git commit`、禁止 `git push`、禁止修改无关文件或整文件格式化/改行尾。
@@ -305,10 +380,24 @@ def build_fix_fresh_prompt(
     issue_details: str,
     diff_bundle: str,
     user_note: str = "",
+    triage_summary: str = "",
+    product_answers: str = "",
 ) -> str:
     """跨阶段打回 / MR 评审意见 / 多轮构建失败的全新上下文（Fresh Context）精炼修复提示词。"""
     plan_md = workspace.read_text(workspace.plan_path)
     harness_block = render_project_harness_block(config, task.get("project", ""))
+    triage_block = (
+        "\n## 先前只读核实结论参考（docs/mr-triage.md）\n"
+        f"{triage_summary.strip()[:5000]}\n"
+        if triage_summary.strip()
+        else ""
+    )
+    product_block = (
+        "\n## 产品最新确认口径（必须严格遵守）\n"
+        f"{product_answers.strip()[:4000]}\n"
+        if product_answers.strip()
+        else ""
+    )
     note_block = (
         "\n## 用户补充与筛选指令（最高优先级）\n"
         f"{user_note.strip()}\n"
@@ -337,7 +426,7 @@ def build_fix_fresh_prompt(
 
 ## 待修复问题清单（{reason_label}）
 {issue_details[:6000]}
-{note_block}
+{triage_block}{product_block}{note_block}
 
 ## 输出要求
 修复完毕后，更新 `{workspace.implement_report_path}`，逐条记录本次修复点（或核实不需改动的证据）与涉及文件。
@@ -354,20 +443,26 @@ def build_mr_triage_prompt(
     diff_bundle: str,
     user_note: str = "",
 ) -> str:
-    """MR 评审意见只读核实提示词：逐条对照真实代码、禅道需求与批准方案，给出改/不改建议，绝不改业务代码。"""
+    """MR 评审意见只读核实提示词：逐条对照真实代码、禅道需求与批准方案，给出结构化分流结论，绝不改业务代码。"""
     zentao_md = workspace.read_text(workspace.zentao_md_path)
+    req_md = workspace.read_text(workspace.requirement_path)
+    req_block = (
+        f"\n### 需求解读与业务流程图（requirement.md）\n{req_md[:2200]}\n"
+        if req_md.strip()
+        else ""
+    )
     plan_md = workspace.read_text(workspace.plan_path)
     harness_block = render_project_harness_block(config, task.get("project", ""))
     note_block = f"\n## 用户重点关注说明\n{user_note.strip()}\n" if user_note.strip() else ""
 
     return f"""你是用户的 WSL2 研发独立技术顾问，当前处于【MR 评审意见只读核实（MR_TRIAGE）】。
-审核人在 GitLab MR 上提出了多条评论，其中可能包含真实缺陷、重复意见、误报或与原需求口径冲突的建议。请你**严格只读核实每一条**，帮助用户决定哪些要改、哪些不用改。
+审核人在 GitLab MR 上提出了多条评论，其中可能包含真实缺陷、重复意见、误报或需要找产品确认口径的问题。请你**严格只读核实每一条**，并按「要改 / 不改 / 需问产品」做好分流。
 
 ## 强约束（必须遵守）
 1. **严格只读**：绝不修改仓库 `{repo_path}` 中任何业务代码、配置或测试文件；禁止 `git commit`、`git push`、禁止执行写操作。
 2. **以代码和需求事实为准**：必须回读评论提到的实际文件与行号，对照禅道原需求与已批准方案，不能仅凭评论字面盲从。
-3. **指出重复与误报**：若多条评论说的是同一件事（如不同审核人提了同一个点），请在汇总表中明确标注「与第 X 条重复」。
-4. 仅把最终中文核实报告写入 `{workspace.mr_triage_path}`（并在最终答复中输出完整正文）。
+3. **指出重复与误报**：若多条评论说的是同一件事（如不同审核人提了同一个点），请在结论中明确标注「与第 X 条重复」。
+4. **直接输出报告正文**：**无需调用任何写文件工具**（也不要写计划文件），直接把完整中文报告输出为你的最终答复，流水线会自动保存到 `{workspace.mr_triage_path}` 并解析末尾 JSON 分流块。
 
 {harness_block}## 任务信息
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
@@ -382,20 +477,38 @@ def build_mr_triage_prompt(
 ## 当前分支改动差异
 {diff_bundle[:12000]}
 
-## 待核实的 MR 评审意见清单（编号与群内列表一致）
+## 待核实的 MR 评审意见清单（编号与群内列表一致，方括号内为 note_id）
 {comments_text[:8000]}
 {note_block}
 
-## 输出格式要求（写入 `{workspace.mr_triage_path}`）
-请使用简洁中文 Markdown，严格包含以下两节：
+## 输出格式要求
+请使用简洁中文 Markdown，严格包含以下三节：
 
 ### 1. 核实结论总览（必须放在最前面，方便钉钉直接阅读）
 用编号列表逐条对应上面 1..N（不要改变原序号）：
-- `1. [建议必改 / 建议改 / 建议不改 / 需确认] <一句话结论与核心原因>`
-（每条控制在 1~2 句话内，直说真假、有没有风险、和原需求是否一致，并给出最终「推荐修改序号清单」，如 `推荐修改：2、3、4、6；建议跳过：1、8`）
+- `1. [建议必改 / 建议改 / 建议不改 / 需问产品 / 部分需问产品] <一句话结论与核心原因>`
+（每条控制在 1~2 句话内，直说真假、有没有风险、和原需求是否一致，并给出最终「推荐处理汇总」，如 `直接改：1、3、4、5；不改并回复：2；先问产品：6、7`）
 
 ### 2. 逐条代码与需求核实依据
-按原序号 `1..N` 逐条列出：核对的文件/行号、代码实际表现、为何建议改或不改（若建议不改，顺带给一句可直接回复给 MR 审核人的礼貌解释）。
+按原序号 `1..N` 逐条列出：核对的文件/行号、代码实际表现、为何建议改/不改/问产品；若建议不改，给出可直接回复给 MR 审核人的礼貌解释；若需问产品，用大白话写清要问产品的业务问题。
+
+### 3. 结构化分流清单（供控制台自动分流、问产品与一键回复）
+在报告最末尾输出一个合法的 `mr-triage-json` 代码块（严格 JSON，不要注释或尾逗号），覆盖全部 1..N 条：
+```mr-triage-json
+{{
+  "items": [
+    {{
+      "index": 1,
+      "note_id": 12345,
+      "decision": "fix | wontfix | ask_product | partial_ask",
+      "summary": "一句话核心结论（不超过 100 字）",
+      "duplicate_of": "",
+      "reply_draft": "可直接发给 GitLab MR 审核人的礼貌回复草稿（wontfix 必填；fix/partial_ask 可给修复后回复模板；ask_product 可留空或写待确认说明）",
+      "product_question": "当 decision 为 ask_product 或 partial_ask 时，给产品同事的大白话确认问题（不带代码类名和行号）；其余填空字符串"
+    }}
+  ]
+}}
+```
 """
 
 
@@ -410,14 +523,44 @@ def build_selftest_prompt(
     build_md = workspace.read_text(workspace.build_test_report_path)
     harness_block = render_project_harness_block(config, task.get("project", ""))
 
-    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 5：本地受管自测与证据采集（SELFTEST）】。
+    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 6：本地受管自测与证据采集（SELFTEST）】。
 
 ## 强约束（必须遵守）
 1. 禁止只做“服务启动/登录冒烟”，必须按方案中的业务场景进入真实入口验证，并查库/查日志回读确认结果。
 2. 后端微服务必须走项目契约中声明的受管启动脚本，禁止直接起裸 `java -jar`；调本地接口加 `curl --noproxy '*'`。
 3. **严格保护外部正式环境**：绝不触发真实三方下单/提交/取消，遇到此类边界只能用只读/mock/单测覆盖并如实标明未覆盖原因。
 4. 自测完成后：**保留本地服务继续运行**、**保留自测数据痕迹不清理**（仅还原临时修改的存量基础商品字段并记录原值），方便用户亲自复核。
-5. 若需要页面截图，使用 `pshot` 压缩保存至 `{workspace.evidence_dir}`，绝不在报告或截图中泄露 token/密码/cookie。
+5. **改动页面必截 + 绿框与左上角标高亮改动元素**（核心实证要求）：
+   - 凡涉及 Web 页面或 PDA 界面改动（新增/修改按钮、表格列、筛选框、弹窗提示、文案或页面展示字段变化），**必须打开本次实际改动的测试页面并完成业务操作后截图**，保存到 `{workspace.evidence_dir}/selftest-<序号>-<场景简称>.jpg`（PDA 保存到 `{workspace.evidence_dir}/dt40/`、`dt50/`）；禁止截无关登录页凑数，纯后端无对应界面的改动在报告说明原因即可。
+   - **截图前必须把页面上本次涉及的改动元素用绿色粗边框圈出来，并在绿框左上角贴绿底白字小角标（如 `✓ 本次改动`）**：
+     - **Web 页面标准做法（Playwright + `pshot`）**：
+       1) 先用 `~/.codex/skills/playwright/scripts/playwright_cli.sh -s=st eval` 在 `document.body` 挂载高亮浮层（避免被表格 `overflow:hidden` 裁切）：
+          ```javascript
+          () => {{
+            document.querySelectorAll('.__mt_hl').forEach(e => e.remove());
+            // 将 targets 替换为定位本次改动元素的真实 DOM 节点列表：[ [el, '✓ 本次改动'], ... ]
+            const targets = [];
+            for (const [el, label] of targets) {{
+              if (!el) continue;
+              const r = el.getBoundingClientRect();
+              if (!r.width && !r.height) continue;
+              const box = document.createElement('div');
+              box.className = '__mt_hl';
+              box.style.cssText = `position:fixed;left:${{r.left - 4}}px;top:${{r.top - 4}}px;width:${{r.width + 8}}px;height:${{r.height + 8}}px;border:3px solid #16a34a;box-shadow:0 0 0 4px rgba(22,163,74,0.22);border-radius:5px;pointer-events:none;z-index:2147483647;box-sizing:border-box;`;
+              const tag = document.createElement('span');
+              const placeBottom = r.top < 26;
+              tag.textContent = label || '✓ 本次改动';
+              tag.style.cssText = `position:absolute;left:-3px;${{placeBottom ? 'bottom:-22px' : 'top:-22px'}};background:#16a34a;color:#fff;font-size:12px;font-weight:700;line-height:18px;padding:1px 7px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.18);`;
+              box.appendChild(tag);
+              document.body.appendChild(box);
+            }}
+          }}
+          ```
+       2) 立即执行压缩截图并落盘到证据目录（注意 `pshot` 默认写到 `.playwright-cli/` 并输出路径，**必须 `cp` 到 `{workspace.evidence_dir}`**）：
+          `SHOT="$(pshot -s=st)" && cp "$SHOT" "{workspace.evidence_dir}/selftest-01-main.jpg"`
+       3) 截完清理浮层：`playwright_cli.sh -s=st eval "() => document.querySelectorAll('.__mt_hl').forEach(e => e.remove())"`。
+     - **Android PDA 真机标准做法（ADB + Pillow）**：通过 `uiautomator dump` 获取本次改动控件的 `bounds="[x1,y1][x2,y2]"`，调用 `uv run --with pillow python3`（或预装 `Pillow` 的 Python 环境，可用 `fc-list :lang=zh` 取本机中文字体）使用 `PIL.ImageDraw` 在截图 `(x1-3, y1-3, x2+3, y2+3)` 画 `3px` `#16a34a` 绿框，并在左上角画 `#16a34a` 绿底白字角标 `✓ 本次改动` 后存入 `{workspace.evidence_dir}/dt40/` 与 `dt50/`。
+   - 绝不在报告或截图中泄露 token/密码/cookie。
 6. 禁止 `git commit` / `git push` / 建 MR / 写禅道。
 
 {harness_block}## 任务上下文
@@ -451,6 +594,12 @@ def build_review_prompt(
     out_of_scope_files: Optional[List[str]] = None,
 ) -> str:
     zentao_md = workspace.read_text(workspace.zentao_md_path)
+    req_md = workspace.read_text(workspace.requirement_path)
+    req_block = (
+        f"\n### 需求解读与业务流程图（requirement.md）\n{req_md[:2200]}\n"
+        if req_md.strip()
+        else ""
+    )
     plan_md = workspace.read_text(workspace.plan_path)
     build_md = workspace.read_text(workspace.build_test_report_path)
     harness_block = render_project_harness_block(config, task.get("project", ""))
@@ -461,7 +610,7 @@ def build_review_prompt(
         else "（程序预检未发现方案提及清单之外的非测试文件改动）"
     )
 
-    return f"""你是用户的独立代码审查与需求验收代理，当前处于【阶段 6：推送前独立代码审查 + 需求覆盖与越界检查（REVIEW）】。
+    return f"""你是用户的独立代码审查与需求验收代理，当前处于【阶段 7：推送前独立代码审查 + 需求覆盖与越界检查（REVIEW）】。
 
 ## 强约束（必须遵守）
 1. **严格只读**：不得修改任何代码文件、不切分支、不提交、不发布 GitLab 评论。
@@ -478,7 +627,7 @@ def build_review_prompt(
 
 ### 原始需求要点（zentao.md）
 {zentao_md[:2500]}
-
+{req_block}
 ### 已批准方案（plan.md）
 {plan_md[:5000]}
 
@@ -531,7 +680,7 @@ def build_draft_mr_prompt(
     files_text = "\n".join(f"- [{f['status']}] {f['path']}" for f in changed_files) or "（工作区无未提交改动）"
     commit_prefix = "fix" if task.get("item_type") == "bug" else "feat"
 
-    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 7：起草提交与 MR/禅道交付包（DRAFT_MR）】。
+    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 8：起草提交与 MR/禅道交付包（DRAFT_MR）】。
 
 ## 强约束（必须遵守）
 1. **严格只读起草**：禁止执行 `git add`、`git commit`、`git push`、`mr-create.sh` 正式提交或写禅道！

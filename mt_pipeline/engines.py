@@ -74,6 +74,36 @@ def detect_quota_or_rate_limit_error(text: str) -> str:
     return ""
 
 
+_AGY_TRANSIENT_ERR_KEYWORDS = (
+    "loadcodeassist",
+    "eligibility check failed",
+    ": eof",
+    "unexpected eof",
+    "connection reset by peer",
+    "tls handshake timeout",
+)
+_AGY_TRANSIENT_RETRY_DELAYS_SEC = (5, 10, 20, 30)
+
+_MISSING_SESSION_PATTERNS = (
+    re.compile(r"conversation\s+[\"']?[^\"'\n]+[\"']?\s+not\s+found", re.IGNORECASE),
+    re.compile(r"no\s+conversation\s+found", re.IGNORECASE),
+    re.compile(r"session\s+[\"']?[^\"'\n]+[\"']?\s+not\s+found", re.IGNORECASE),
+)
+
+
+def _is_agy_transient_err_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in _AGY_TRANSIENT_ERR_KEYWORDS)
+
+
+def is_missing_session_error(text: str) -> bool:
+    """检测 AI CLI 续聊时因会话不存在/跨引擎不兼容导致的失败错误。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    return any(pat.search(s) for pat in _MISSING_SESSION_PATTERNS)
+
+
 def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
@@ -435,7 +465,7 @@ def parse_stream_line(engine: str, line: str) -> Dict[str, Any]:
                     **base_meta,
                     "log_line": f"[错误] {err[:300]}",
                     "progress": f"错误: {err[:100]}",
-                    "is_eof_err": "loadCodeAssist" in err,
+                    "is_eof_err": _is_agy_transient_err_text(err),
                     "trace_kind": "error",
                 }
             text = str(nested_res.get("response") or "")
@@ -503,7 +533,7 @@ def parse_stream_line(engine: str, line: str) -> Dict[str, Any]:
                 **base_meta,
                 "log_line": f"[错误] {err[:300]}",
                 "progress": f"错误: {err[:100]}",
-                "is_eof_err": "loadCodeAssist" in err,
+                "is_eof_err": _is_agy_transient_err_text(err),
                 "trace_kind": "error",
             }
 
@@ -634,7 +664,37 @@ def _run_mock_stage(
             f"mock 引擎启动 ({stage})" + (f" [续聊 {mock_sid}]" if resume_session_id else ""),
         )
 
-    if stage == "analyze":
+    if stage == "clarify":
+        extra_note = (
+            "\n- 已按用户补充说明同步刷新需求解读口径。\n"
+            if resume_session_id
+            else ""
+        )
+        req_doc = (
+            f"# 需求解读：{title}（#{zentao_id}）\n\n"
+            "## 1. 几句大白话讲透\n"
+            f"- **原来痛点**：当前业务在处理「{title}」场景时缺少统一入口或状态展示，人工核对费时易错。\n"
+            f"- **这次改什么**：围绕禅道 #{zentao_id} 的业务诉求，在目标页面/流程中补齐操作动作与信息展示。\n"
+            "- **最终效果**：业务人员按标准流程操作后即可直接看到准确结果，且不影响历史存量单据。\n\n"
+            "## 2. 业务流程图\n"
+            "```mermaid\n"
+            "flowchart TD\n"
+            f'    A["用户进入目标业务页面 (#{zentao_id})"] --> B["触发本次需求操作 / 查询"]\n'
+            '    B --> C{"业务前置条件校验"}\n'
+            '    C -- "满足条件" --> D["执行核心业务处理并更新状态"]\n'
+            '    C -- "不满足" --> E["页面给出明确业务提示"]\n'
+            '    D --> F["页面展示最新结果 / 下游同步生效"]\n'
+            "```\n\n"
+            "## 3. 核心规则与边界要点\n"
+            "- 仅针对满足业务前置条件的单据/记录生效，异常分支需给出清晰提示。\n"
+            "- 历史存量数据保持兼容，不破坏既有流转。"
+            + ("\n" + extra_note.strip() if extra_note else "")
+            + "\n"
+        )
+        workspace.write_text(workspace.requirement_path, req_doc)
+        out = f"[mock] 已生成大白话需求解读与流程图 {workspace.requirement_path}"
+
+    elif stage == "analyze":
         extra_note = ""
         if resume_session_id:
             extra_note = "\n\n> 已基于原会话续聊吸收用户最新回复并更新方案。\n"
@@ -824,7 +884,9 @@ def run_engine(
         if k in env:
             env[k] = env[k].rstrip("\r\n")
 
-    max_attempts = 3 if cmd_info.engine == "agy" else 1
+    max_attempts = (
+        len(_AGY_TRANSIENT_RETRY_DELAYS_SEC) + 1 if cmd_info.engine == "agy" else 1
+    )
     last_rc = -1
     final_text = ""
     assistant_chunks: List[str] = []
@@ -1072,30 +1134,44 @@ def run_engine(
 
             combined_err = "\n".join(stderr_lines)
             combined_low = f"{combined_err}\n{final_text}".lower()
-            is_transient_agy_eof = saw_eof_err or any(
-                k in combined_low
-                for k in (
-                    "loadcodeassist",
-                    "eligibility check failed",
-                    ": eof",
-                    "unexpected eof",
-                    "connection reset by peer",
-                    "tls handshake timeout",
-                )
+            is_transient_agy_eof = saw_eof_err or _is_agy_transient_err_text(combined_low)
+            has_started_work = bool(
+                tool_calls_count > 0 or final_text.strip() or assistant_chunks
             )
             if (
                 cmd_info.engine == "agy"
                 and last_rc != 0
                 and is_transient_agy_eof
+                and not has_started_work
                 and attempt < max_attempts
             ):
-                lf.write(f"[{_ts()}] 检测到 agy 偶发网络/EOF 异常，10 秒后重试...\n")
+                wait_sec = _AGY_TRANSIENT_RETRY_DELAYS_SEC[
+                    min(attempt - 1, len(_AGY_TRANSIENT_RETRY_DELAYS_SEC) - 1)
+                ]
+                lf.write(
+                    f"[{_ts()}] 检测到 agy 偶发网络/EOF 异常，{wait_sec} 秒后第 {attempt + 1}/{max_attempts} 次重试...\n"
+                )
                 lf.flush()
                 if trace_writer:
-                    trace_writer.emit("system", f"agy 偶发网络/EOF，10 秒后第 {attempt + 1} 次重试")
+                    trace_writer.emit(
+                        "system",
+                        f"agy 偶发网络/EOF，{wait_sec} 秒后第 {attempt + 1}/{max_attempts} 次重试",
+                    )
                 if on_progress:
-                    on_progress(f"agy 偶发网络/EOF，10 秒后进行第 {attempt + 1} 次重试...")
-                time.sleep(10)
+                    on_progress(
+                        f"agy 偶发网络/EOF，{wait_sec} 秒后进行第 {attempt + 1}/{max_attempts} 次重试..."
+                    )
+                if cancel_event:
+                    if cancel_event.wait(wait_sec):
+                        cancelled = True
+                        last_rc = 130
+                        lf.write(f"[{_ts()}] [中止] 等待重试期间收到人工中止请求\n")
+                        lf.flush()
+                        if trace_writer:
+                            trace_writer.emit("error", "等待重试期间收到人工中止请求")
+                        break
+                else:
+                    time.sleep(wait_sec)
                 continue
             break
 
