@@ -2026,14 +2026,17 @@ th { background: #f8fafc; color: var(--muted); font-weight: 600; }
 .cron-table th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .cron-table td { padding: 8px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
 .cron-table tr.paused td { background: #fafafa; color: #64748b; }
-.cron-title { min-width: 200px; max-width: 320px; }
-.cron-cmd { display: block; font-family: var(--mono); font-size: 11.5px; word-break: break-all; max-width: 380px; max-height: 4.6em; overflow: hidden; color: #334155; }
-.cron-last { min-width: 160px; max-width: 260px; }
-.cron-tail { font-family: var(--mono); font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.cron-title { min-width: 280px; }
+.cron-sched { width: 150px; min-width: 150px; }
+.cron-next { margin-top: 4px; font-size: 12.5px; }
+.cron-expr { white-space: nowrap; }
+.cron-cmd { display: block; margin-top: 5px; font-family: var(--mono); font-size: 11.5px; word-break: break-all; line-height: 1.5; max-height: calc(4.5em + 6px); overflow: hidden; color: #475569; background: #f8fafc; border-radius: 4px; padding: 3px 6px; }
+.cron-last { width: 210px; min-width: 180px; max-width: 240px; }
+.cron-tail { font-family: var(--mono); font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 230px; }
 .cron-manual { font-size: 12px; color: #64748b; margin-top: 3px; }
 .cron-manual.running { color: var(--primary); }
-.cron-ops { white-space: nowrap; }
-.cron-ops .mini-btn { margin: 0 2px 4px 0; }
+.cron-ops { width: 190px; min-width: 190px; }
+.cron-ops .mini-btn { margin: 0 2px 4px 0; white-space: nowrap; }
 .cron-ops .cron-del { color: var(--danger); }
 .cron-badge { display: inline-block; font-size: 11.5px; padding: 1px 8px; border-radius: 99px; white-space: nowrap; }
 .cron-badge.on { background: #dcfce7; color: #166534; }

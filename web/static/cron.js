@@ -79,10 +79,9 @@ function renderCronPage() {
     return `
       <tr class="${j.paused ? 'paused' : ''}">
         <td><span class="cron-badge ${j.paused ? 'off' : 'on'}">${j.paused ? '已暂停' : '生效'}</span></td>
-        <td class="cron-title"><div><b>${esc(j.title)}</b>${guess}</div>${notes}</td>
-        <td><div>${esc(j.schedule_text)}</div><code class="cron-expr">${esc(j.schedule)}</code></td>
-        <td>${j.next_run ? `<div>${esc(j.next_run)}</div><div class="hint">${esc(cronRel(j.next_run_ts))}</div>` : '<span class="hint">—</span>'}</td>
-        <td><code class="cron-cmd" title="${esc(j.command)}">${esc(j.command)}</code></td>
+        <td class="cron-title"><div><b>${esc(j.title)}</b>${guess}</div>${notes}<code class="cron-cmd" title="${esc(j.command)}">${esc(j.command)}</code></td>
+        <td class="cron-sched"><div>${esc(j.schedule_text)}</div><code class="cron-expr">${esc(j.schedule)}</code>
+          ${j.next_run ? `<div class="cron-next">下次 ${esc(j.next_run)}<br><span class="hint">${esc(cronRel(j.next_run_ts))}</span></div>` : '<div class="hint">暂停中，不会运行</div>'}</td>
         <td class="cron-last">${renderCronLastRun(j)}</td>
         <td class="cron-ops">
           <button class="mini-btn" onclick="cronToggle(${j.line})">${j.paused ? '▶ 恢复' : '⏸ 暂停'}</button>
@@ -120,8 +119,8 @@ function renderCronPage() {
       ${unknown}
       <div class="cron-table-wrap">
         <table class="cron-table">
-          <thead><tr><th>状态</th><th>用途</th><th>调度</th><th>下次运行</th><th>命令</th><th>最近运行</th><th>操作</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="7" class="hint">crontab 里还没有任务</td></tr>'}</tbody>
+          <thead><tr><th>状态</th><th>用途 / 命令</th><th>调度 / 下次运行</th><th>最近运行</th><th>操作</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="5" class="hint">crontab 里还没有任务</td></tr>'}</tbody>
         </table>
       </div>
       <div class="hint">每次写入前会备份当前 crontab 到 <code>${esc(s.backup_dir)}</code></div>
