@@ -15,6 +15,24 @@ class DeliverError(RuntimeError):
     pass
 
 
+def zentao_note_delivered(step_runs: List[Dict]) -> bool:
+    """本单是否已有一次带禅道备注的正式交付执行成功。
+
+    只认 deliver 阶段 SUCCESS、命令带 `--zentao` 且非 `--dry-run` 的记录；
+    交付失败（如 git diff --check 拦截）时备注并未写入，不能算“写过”。
+    """
+    for r in step_runs or []:
+        cmd = str(r.get("command") or "")
+        if (
+            r.get("stage") == "deliver"
+            and r.get("status") == "SUCCESS"
+            and " --zentao " in f" {cmd} "
+            and "--dry-run" not in cmd
+        ):
+            return True
+    return False
+
+
 def _build_deliver_env(config: Optional[AppConfig] = None) -> Dict[str, str]:
     env = dict(os.environ)
     for k in ("ZENTAO_URL", "ZENTAO_ACCOUNT", "ZENTAO_PASSWORD"):

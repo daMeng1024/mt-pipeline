@@ -90,30 +90,88 @@ def parse_item_line(line: str) -> Optional[Dict[str, str]]:
     return {"id": item_id, "scenario": scenario, "title": title}
 
 
-def init_progress(path: Path | str, items: List[Dict[str, str]]) -> Dict[str, Any]:
-    """重置进度文件为全新检查点列表（全部 todo）。"""
+def init_progress(
+    path: Path | str, items: List[Dict[str, str]], *, force: bool = False
+) -> Dict[str, Any]:
+    """重置进度文件为全新检查点列表（全部 todo）。
+
+    若当前处于续测保护态（`resuming=True`）且未传 `force=True`，保留已 `pass`/`skip`
+    的检查点结论与证据，避免 AI 在续聊重跑时误调 `init` 把已有进度清空。
+    """
     if not items:
         raise ValueError("至少需要一个检查点")
     seen = set()
     now = _now_str()
+    existing = None if force else load_progress(path)
+    preserved_by_id: Dict[str, Dict[str, Any]] = {}
+    if existing and existing.get("resuming"):
+        for old in existing.get("items") or []:
+            oid = str(old.get("id") or "")
+            if oid and old.get("status") in ("pass", "skip"):
+                preserved_by_id[oid] = dict(old)
+
     out_items = []
     for it in items:
         if it["id"] in seen:
             raise ValueError(f"检查点编号重复：{it['id']}")
         seen.add(it["id"])
-        out_items.append(
-            {
-                "id": it["id"],
-                "scenario": it.get("scenario", ""),
-                "title": it.get("title", ""),
-                "status": "todo",
-                "note": "",
-                "evidence": [],
-                "started_at": "",
-                "updated_at": "",
-            }
-        )
-    data = {"version": 1, "started_at": now, "updated_at": now, "current": "", "items": out_items}
+        if it["id"] in preserved_by_id:
+            kept = preserved_by_id.pop(it["id"])
+            if it.get("scenario"):
+                kept["scenario"] = it["scenario"]
+            if it.get("title"):
+                kept["title"] = it["title"]
+            out_items.append(kept)
+        else:
+            out_items.append(
+                {
+                    "id": it["id"],
+                    "scenario": it.get("scenario", ""),
+                    "title": it.get("title", ""),
+                    "status": "todo",
+                    "note": "",
+                    "evidence": [],
+                    "started_at": "",
+                    "updated_at": "",
+                }
+            )
+    # 若旧进度里还有本次 init 未列出的已通过项，也一并保留在末尾防丢
+    for leftover in preserved_by_id.values():
+        out_items.append(leftover)
+
+    data: Dict[str, Any] = {
+        "version": 1,
+        "started_at": (existing.get("started_at") or now) if (existing and existing.get("resuming")) else now,
+        "updated_at": now,
+        "current": "",
+        "items": out_items,
+    }
+    if existing and existing.get("resuming"):
+        data["resuming"] = True
+    save_progress(path, data)
+    return data
+
+
+def prepare_resume_progress(path: Path | str) -> Optional[Dict[str, Any]]:
+    """为续聊重跑准备进度文件：保留 `pass`/`skip` 项，将未完成/失败项重置为 `todo` 并加续测保护标记。
+
+    若文件不存在或没有任何已通过/跳过的检查点，返回 None（按全新自测处理）。
+    """
+    data = load_progress(path)
+    if not data or not data.get("items"):
+        return None
+    kept_cnt = sum(1 for it in data["items"] if it.get("status") in ("pass", "skip"))
+    if kept_cnt == 0:
+        return None
+    now = _now_str()
+    for it in data["items"]:
+        if it.get("status") not in ("pass", "skip"):
+            it["status"] = "todo"
+            it["started_at"] = ""
+            it["updated_at"] = now
+    data["resuming"] = True
+    data["current"] = ""
+    data["updated_at"] = now
     save_progress(path, data)
     return data
 
@@ -218,6 +276,7 @@ class SelftestProgressWatcher:
         on_alert: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         poll_sec: float = 15.0,
         clock: Callable[[], float] = time.time,
+        seed_existing: bool = False,
     ) -> None:
         self.path = Path(path)
         self.stall_sec = max(0.0, float(stall_alert_min) * 60.0)
@@ -228,6 +287,12 @@ class SelftestProgressWatcher:
         self._start_ts = clock()
         self._last_mtime: Optional[float] = None
         self._last_status: Dict[str, str] = {}
+        if seed_existing:
+            existing = load_progress(self.path)
+            for it in (existing or {}).get("items") or []:
+                iid = str(it.get("id") or "")
+                if iid:
+                    self._last_status[iid] = str(it.get("status") or "")
         self._stall_alerted = False
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -288,6 +353,7 @@ def _cli(argv: Optional[List[str]] = None) -> int:
 
     p_init = sub.add_parser("init", help="重置检查点；--item 或 stdin 每行 `编号|场景|检查点`")
     p_init.add_argument("--item", action="append", default=[])
+    p_init.add_argument("--force", action="store_true", help="强制清空已有续测进度")
 
     p_set = sub.add_parser("set", help="更新检查点状态")
     p_set.add_argument("item_id")
@@ -306,7 +372,7 @@ def _cli(argv: Optional[List[str]] = None) -> int:
             if not lines and not sys.stdin.isatty():
                 lines = sys.stdin.read().splitlines()
             items = [x for x in (parse_item_line(ln) for ln in lines) if x]
-            data = init_progress(args.file, items)
+            data = init_progress(args.file, items, force=args.force)
         elif args.cmd == "set":
             data = set_item(
                 args.file,

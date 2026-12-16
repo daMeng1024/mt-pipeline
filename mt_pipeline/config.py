@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 DEFAULT_CLAUDE_READONLY_TOOLS = (
     "Read,Glob,Grep,"
-    "Bash(git *),Bash(codegraph *),Bash(python3 *),Bash(ls *),Bash(cat *),Bash(head *),Bash(tail *),Bash(wc *),"
+    "Bash(git *),Bash(codegraph *),Bash(python3 *),Bash(python *),Bash(ls *),Bash(cat *),Bash(head *),Bash(tail *),Bash(wc *),"
     "mcp__*"
 )
 DEFAULT_CLAUDE_WRITE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash,mcp__*"
@@ -124,6 +124,8 @@ class PipelineBehaviorConfig(BaseModel):
     plan_chat_fresh_hint_rounds: int = 3  # 闸门 A 续聊超过 N 轮在页面提示建议开新会话
     proof_of_work_strict: bool = False  # 默认软门禁：红/黄灯置顶展示，可勾选理由强制放行
     selftest_stall_alert_min: int = 5  # 自动自测超过 N 分钟未打卡即控制群告警「可能卡住」（0 关闭）
+    selftest_idle_timeout_min: int = 15  # 自动自测连续 N 分钟无打卡进展才判定卡住终止（取代固定 1800s 硬顶；0 回退固定 timeout_sec）
+    selftest_long_run_alert_min: int = 60  # 自动自测总耗时每满 N 分钟发控制群提醒但不终止（0 关闭）
 
 
 class GitConfig(BaseModel):

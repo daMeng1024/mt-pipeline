@@ -6,6 +6,7 @@ from pathlib import Path
 
 from mt_pipeline.config import StageEngineConfig
 from mt_pipeline.engines import (
+    _clean_engine_env,
     _extract_engine_text,
     build_engine_command,
     format_takeover_command,
@@ -315,3 +316,27 @@ def test_load_zentao_api_module_preserves_stdout_across_reloads(tmp_path: Path) 
     finally:
         sys.stdout = orig
         _ZENTAO_MOD_CACHE.pop(str(fake_script.resolve()), None)
+
+
+def test_clean_engine_env_strips_outer_virtualenv() -> None:
+    """AI 子进程环境应剥离外层 uv run 注入的 VIRTUAL_ENV 与 .venv/bin，保留宿主机 PATH。"""
+    raw_env = {
+        "VIRTUAL_ENV": "/home/epean/code/epean/mt/.venv/",
+        "PATH": "/home/epean/code/epean/mt/.venv/bin:/home/epean/.local/bin:/usr/bin",
+        "ZENTAO_URL": "https://zentao.example.com\r\n",
+        "HOME": "/home/epean",
+    }
+    cleaned = _clean_engine_env(raw_env)
+    assert "VIRTUAL_ENV" not in cleaned
+    assert cleaned["PATH"] == "/home/epean/.local/bin:/usr/bin"
+    assert cleaned["ZENTAO_URL"] == "https://zentao.example.com"
+    assert cleaned["HOME"] == "/home/epean"
+
+    c_ro = build_engine_command(
+        StageEngineConfig(engine="claude", readonly=True),
+        prompt="check db",
+        cwd=Path("/tmp"),
+    )
+    allowed_idx = c_ro.cmd.index("--allowedTools") + 1
+    assert "Bash(python3 *)" in c_ro.cmd[allowed_idx]
+    assert "Bash(python *)" in c_ro.cmd[allowed_idx]

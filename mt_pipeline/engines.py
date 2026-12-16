@@ -840,6 +840,21 @@ def _run_mock_stage(
     )
 
 
+def _clean_engine_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """剥离外层 uv run 注入的 VIRTUAL_ENV 与 .venv/bin，使 AI 子进程恢复宿主机原生系统环境变量。"""
+    env = dict(os.environ if base_env is None else base_env)
+    venv = env.pop("VIRTUAL_ENV", "").rstrip("/")
+    if venv:
+        venv_bin = f"{venv}/bin"
+        env["PATH"] = os.pathsep.join(
+            p for p in env.get("PATH", "").split(os.pathsep) if p.rstrip("/") != venv_bin
+        )
+    for k in ("ZENTAO_URL", "ZENTAO_ACCOUNT", "ZENTAO_PASSWORD"):
+        if k in env:
+            env[k] = env[k].rstrip("\r\n")
+    return env
+
+
 def run_engine(
     engine_cfg: StageEngineConfig,
     *,
@@ -856,6 +871,7 @@ def run_engine(
     on_session: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     prior_session_cost_usd: float = 0.0,
+    timeout_policy: Optional[Callable[[float], Optional[str]]] = None,
 ) -> EngineResult:
     """流式运行无头 AI 引擎，支持会话续聊、实时轨迹写入、增量成本与权限拦截检测。"""
     if (engine_cfg.engine or "").strip().lower() == "mock":
@@ -890,10 +906,7 @@ def run_engine(
     )
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
-    env = dict(os.environ)
-    for k in ("ZENTAO_URL", "ZENTAO_ACCOUNT", "ZENTAO_PASSWORD"):
-        if k in env:
-            env[k] = env[k].rstrip("\r\n")
+    env = _clean_engine_env()
 
     max_attempts = (
         len(_AGY_TRANSIENT_RETRY_DELAYS_SEC) + 1 if cmd_info.engine == "agy" else 1
@@ -907,6 +920,7 @@ def run_engine(
     captured_cost = 0.0
     tool_calls_count = 0
     fuse_reason = ""
+    timeout_reason = ""
     cancelled = False
     overall_start = time.monotonic()
 
@@ -987,7 +1001,7 @@ def run_engine(
             timed_out = False
 
             def _watchdog() -> None:
-                nonlocal timed_out, cancelled
+                nonlocal timed_out, cancelled, timeout_reason
                 while proc.poll() is None:
                     if cancel_event and cancel_event.is_set():
                         cancelled = True
@@ -1002,7 +1016,24 @@ def run_engine(
                         if proc.poll() is None:
                             proc.kill()
                         return
-                    if time.monotonic() - start_ts > engine_cfg.timeout_sec:
+                    elapsed_now = time.monotonic() - start_ts
+                    if timeout_policy is not None:
+                        pol_reason = timeout_policy(elapsed_now)
+                        if pol_reason:
+                            timed_out = True
+                            timeout_reason = pol_reason
+                            lf.write(
+                                f"[{_ts()}] [超时] {pol_reason}，正在终止 PID={proc.pid}\n"
+                            )
+                            lf.flush()
+                            if trace_writer:
+                                trace_writer.emit("error", f"{pol_reason}，已强制终止")
+                            proc.terminate()
+                            time.sleep(2)
+                            if proc.poll() is None:
+                                proc.kill()
+                            return
+                    elif elapsed_now > engine_cfg.timeout_sec:
                         timed_out = True
                         lf.write(
                             f"[{_ts()}] [超时] 超过 {engine_cfg.timeout_sec}s，正在终止 PID={proc.pid}\n"
@@ -1221,7 +1252,7 @@ def run_engine(
             f"AI 引擎触发额度/限流限制（已保护现有产物不被覆盖，建议切换其他引擎后重跑）：{quota_err}"
         )
     elif last_rc == 124:
-        err_summary = f"引擎执行超时（>{engine_cfg.timeout_sec}s）"
+        err_summary = timeout_reason or f"引擎执行超时（>{engine_cfg.timeout_sec}s）"
     elif last_rc != 0:
         err_summary = (
             "\n".join(stderr_lines[-5:]) or output_text or f"exit={last_rc}"

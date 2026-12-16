@@ -64,6 +64,10 @@ pipeline:
   proof_of_work_strict: false
   # 自动自测超过 N 分钟未打卡即控制群告警「可能卡住」（0 关闭）
   selftest_stall_alert_min: 5
+  # 自动自测按打卡续期：连续 N 分钟无新打卡进展才判定卡住终止（取代固定 timeout_sec 硬顶；0 回退固定 timeout_sec）
+  selftest_idle_timeout_min: 15
+  # 自动自测总耗时每满 N 分钟在控制群提醒一次但不终止（0 关闭）
+  selftest_long_run_alert_min: 60
 
 mr_watch:
   enabled: true

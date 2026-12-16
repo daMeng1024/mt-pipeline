@@ -518,6 +518,7 @@ def build_selftest_prompt(
     task: Dict[str, Any],
     workspace: TaskWorkspace,
     repo_path: Path,
+    feedback: str = "",
 ) -> str:
     plan_md = workspace.read_text(workspace.plan_path)
     build_md = workspace.read_text(workspace.build_test_report_path)
@@ -527,6 +528,11 @@ def build_selftest_prompt(
         f"--file {workspace.selftest_progress_path}"
     )
     stall_min = config.pipeline.selftest_stall_alert_min
+    feedback_block = (
+        f"\n## 用户重跑补充要求（最高优先级）\n{feedback.strip()}\n"
+        if feedback.strip()
+        else ""
+    )
 
     return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 6：本地受管自测与证据采集（SELFTEST）】。
 
@@ -592,7 +598,7 @@ def build_selftest_prompt(
 
 ## 方案中的自测清单
 {plan_md[:4500]}
-
+{feedback_block}
 ## 输出要求
 请把结构化自测报告写入 `{workspace.selftest_report_path}`（并在回复中给出摘要），包含：
 - 测试环境（本地服务端口/访问地址/数据库）
@@ -601,6 +607,82 @@ def build_selftest_prompt(
 - 未覆盖项及原因
 - 各检查点结论须与进度文件 `{workspace.selftest_progress_path}` 的最终状态一致（报告写完前不得残留 `doing` / `investigating`）
 """
+
+
+def build_selftest_resume_prompt(
+    *,
+    config: AppConfig,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    repo_path: Path,
+    progress_data: Dict[str, Any],
+    feedback: str = "",
+    is_same_session: bool = True,
+) -> str:
+    """续测提示词：保留已 pass/skip 的检查点，只补测未完成项并汇总完整报告。"""
+    progress_cli = (
+        f"python3 {Path(__file__).resolve().parent / 'selftest_progress.py'} "
+        f"--file {workspace.selftest_progress_path}"
+    )
+    stall_min = config.pipeline.selftest_stall_alert_min
+    items = progress_data.get("items") or []
+    done_lines: List[str] = []
+    todo_lines: List[str] = []
+    for it in items:
+        iid = it.get("id", "")
+        sc = it.get("scenario", "")
+        tt = it.get("title", "")
+        st = it.get("status", "todo")
+        note = (it.get("note") or "").strip()
+        evs = ", ".join(it.get("evidence") or [])
+        head = f"[{iid}] {f'{sc} · ' if sc else ''}{tt}"
+        tail = (f" — {note}" if note else "") + (f" (证据: {evs})" if evs else "")
+        if st in ("pass", "skip"):
+            tag = "PASS" if st == "pass" else "SKIP"
+            done_lines.append(f"- [{tag}] {head}{tail}")
+        else:
+            todo_lines.append(f"- [TODO] {head}{tail}")
+
+    done_block = "\n".join(done_lines) or "- （无）"
+    todo_block = "\n".join(todo_lines) or "- （全部检查点已完成，请直接核对证据并补齐最终自测报告）"
+    feedback_block = (
+        f"\n## 用户重跑补充要求（最高优先级）\n{feedback.strip()}\n"
+        if feedback.strip()
+        else ""
+    )
+
+    context_tail = ""
+    if not is_same_session:
+        plan_md = workspace.read_text(workspace.plan_path)
+        harness_block = render_project_harness_block(config, task.get("project", ""))
+        context_tail = f"""
+{harness_block}## 任务上下文（新会话续测补充）
+- 禅道：{task['item_type']}-{task['zentao_id']} | 项目：{task['project']}
+- 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
+- 证据目录：`{workspace.evidence_dir}`
+- Web/PDA 改动页面截图前必须给改动元素加 `#16a34a` 绿框与左上角 `✓ 本次改动` 角标，保存到 `{workspace.evidence_dir}/selftest-<序号>-<场景简称>.jpg`（禁止直启裸 `java -jar`，调本地接口加 `curl --noproxy '*'`，严格保护外部正式环境）。
+
+## 方案中的自测清单
+{plan_md[:4500]}
+"""
+
+    return f"""当前处于【阶段 6：本地受管自测（SELFTEST · 断点续测）】。
+上一轮自测中途结束，进度文件 `{workspace.selftest_progress_path}` 已开启续测保护（已完成 {len(done_lines)}/{len(items)} 项，剩余 {len(todo_lines)} 项待补测）。
+
+## 断点续测硬规则（必须遵守）
+1. **禁止重置或重测已完成项**：严禁执行 `selftest_progress.py init` 清空进度，**严禁把上方已 PASS/SKIP 的 {len(done_lines)} 个检查点从头再跑一遍**！
+2. **先确认本地受管服务存活**：上一轮进程退出后本地服务可能已停止；开测前先检查端口/健康状态，若未运行请按项目受管启动脚本重新拉起并登录（不要把已 PASS 的 `0.x` 改回 `todo`）。
+3. **只补测下方 `[TODO]` 检查点**：每个待测点开始与结束时打卡（超过 {stall_min} 分钟未打卡会告警，长耗时步骤中途可重复打卡更新进展）：
+   `{progress_cli} set <编号> doing "<当前动作>"`
+   `{progress_cli} set <编号> pass "<验证结论>" --evidence selftest-xx.jpg`
+4. **汇总完整自测报告**：待补测项全部完成后，**必须完整重写 `{workspace.selftest_report_path}`**（并在回复中给摘要），覆盖本单全部 {len(items)} 个检查点（合并前序已通过项的结论/证据与本轮补测结果，包含测试环境、逐场景操作+证据、自测数据痕迹清单、未覆盖项及原因；保留本地服务运行与自测数据痕迹，禁止 commit/push/写禅道，报告写完前进度文件不得残留 `doing` / `investigating`）。
+
+## 已完成检查点（共 {len(done_lines)} 项，直接沿用结论与 `{workspace.evidence_dir}` 中已有截图，勿重测）
+{done_block}
+
+## 本轮待补测检查点（共 {len(todo_lines)} 项，仅测这些）
+{todo_block}
+{feedback_block}{context_tail}"""
 
 
 def build_review_prompt(
@@ -681,6 +763,8 @@ def build_draft_mr_prompt(
     repo_path: Path,
     changed_files: List[Dict[str, str]],
     dry_run_output: str,
+    fixing_comments: Optional[List[Dict[str, Any]]] = None,
+    product_answers: str = "",
 ) -> str:
     plan_md = workspace.read_text(workspace.plan_path)
     impl_md = workspace.read_text(workspace.implement_report_path)
@@ -699,6 +783,32 @@ def build_draft_mr_prompt(
 
     files_text = "\n".join(f"- [{f['status']}] {f['path']}" for f in changed_files) or "（工作区无未提交改动）"
     commit_prefix = "fix" if task.get("item_type") == "bug" else "feat"
+
+    fixing_list = [c for c in (fixing_comments or []) if c.get("note_id") is not None]
+    fixing_section = ""
+    fixing_json_field = ""
+    if fixing_list:
+        c_lines = []
+        for c in fixing_list:
+            loc = f"{c.get('file_path')}:{c.get('line')}" if c.get("file_path") else "全局"
+            body_one = " ".join(str(c.get("body") or "").split())[:260]
+            c_lines.append(f"- note_id=`{c['note_id']}`（{c.get('author') or '审核人'} · {loc}）：{body_one}")
+        ans_tail = (
+            f"\n产品已确认口径：{product_answers.strip()[:600]}"
+            if product_answers.strip()
+            else ""
+        )
+        fixing_section = (
+            "\n## 本轮已合并修复的 GitLab MR 评审评论（请按实际已落地的代码生成最终回复）\n"
+            + "\n".join(c_lines)
+            + ans_tail
+            + "\n"
+        )
+        fixing_json_field = (
+            ',\n  "mr_comment_replies": {\n'
+            '    "<note_id字符串>": "按本次实际已修改代码给审核人的一句话专业回复（不写提交号前缀，推送后系统自动补 commit SHA；严禁写正在和产品确认等旧过程话术）"\n'
+            "  }"
+        )
 
     return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 8：起草提交与 MR/禅道交付包（DRAFT_MR）】。
 
@@ -740,7 +850,7 @@ def build_draft_mr_prompt(
 
 ### 审查
 {review_md[:1500]}
-
+{fixing_section}
 ## 模板参考
 ### MR 描述模板
 {mr_tpl}
@@ -754,6 +864,6 @@ def build_draft_mr_prompt(
   "commit_message": "完整 commit 信息（首行 + 空行 + 正文）",
   "mr_title": "MR 标题（同 commit 首行，不带 Draft:）",
   "mr_description": "完整 MR 描述 Markdown",
-  "zentao_note": "完整禅道纯文本备注"
+  "zentao_note": "完整禅道纯文本备注"{fixing_json_field}
 }}
 """

@@ -167,11 +167,20 @@ class UpdateDraftRequest(BaseModel):
     mr_title: Optional[str] = None
     mr_description: Optional[str] = None
     zentao_note: Optional[str] = None
+    mr_comment_replies: Optional[Dict[str, str]] = None
 
 
 class ApproveMrRequest(BaseModel):
     files: List[str] = Field(default_factory=list)
     write_zentao_note: bool = Field(default=True)
+    auto_reply_mr_comments: bool = Field(
+        default=True,
+        description="推送成功后是否自动向 GitLab 回复并标记 Resolved 本轮待收口的 MR 评审评论",
+    )
+    mr_comment_replies: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="可选：用户在闸门 B 微调后的各评论回复文案（note_id -> 回复正文）",
+    )
     commit_message: Optional[str] = None
     mr_title: Optional[str] = None
     mr_description: Optional[str] = None

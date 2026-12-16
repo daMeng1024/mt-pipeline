@@ -244,6 +244,7 @@ class TaskWorkspace:
             "zentao_note": self.read_text(self.zentao_note_path),
             "dry_run_output": "",
             "suggested_files": [],
+            "mr_comment_replies": {},
         }
         if self.mr_draft_json_path.exists():
             try:
@@ -317,6 +318,7 @@ class TaskWorkspace:
             "zentao_note",
             "dry_run_output",
             "suggested_files",
+            "mr_comment_replies",
         ):
             if key in draft and draft[key] is not None:
                 merged[key] = draft[key]

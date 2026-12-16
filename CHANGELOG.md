@@ -14,8 +14,20 @@
 - 新增 `AGENTS.md`（`CLAUDE.md` 引用）。
 
 ### Changed
+- **自动自测改为「按打卡续期」+ 断点续测不清空进度**：
+  - 续聊重跑 `selftest` 时保留 `docs/selftest-progress.json` 中已 `pass`/`skip` 的检查点与截图证据，仅将未完成项置为 `todo`，切换断点续测提示词并续接原会话（同时开启 CLI `resuming` 保护，防止 AI 误调 `init` 把已有进度清空；传 `--force` 或代码重编后才重置）。
+  - 自测阶段不再按固定 `1800s` 总时长硬杀：连续 `pipeline.selftest_idle_timeout_min`（默认 15）分钟无新打卡/报告进展才判定卡住终止；总耗时每满 `pipeline.selftest_long_run_alert_min`（默认 60）分钟在控制群提醒一次但不中断。
+- **闸门 B 推送后自动回复并 Resolve MR 评审评论**：
+  - 保存产品确认口径后，前端自动将「需问产品」条目纳入默认勾选，避免合并修复时漏勾；`trigger_batch_fix` 默认自动跳过已核实为「建议不改」的误报项。
+  - `draft_mr` 阶段在存在本轮修复评论时顺带按实际已修改代码生成 `mr_comment_replies`，淘汰问产品前的“正在和产品确认”旧草稿。
+  - 闸门 B 新增默认勾选的「推送成功后自动回复并标记 Resolved 本轮 MR 评审评论」（可展开微调每条文案），批准交付推送成功后一步完成 GitLab 回复与 Resolve；超时熔断排除 `wontfix` 项，待修复项归零时自动清除熔断红条。
+- **顶部套餐额度拆分为 3 个独立标签**：将 Antigravity (AGY) 下的 `Gemini` 与 `Claude / GPT` 两个模型池拆成独立额度 pill（`Claude`、`AGY · Gemini`、`AGY · Claude / GPT`），各自独立计算绿/黄/红预警色与悬停详情，避免其中一个池耗尽把整个 AGY 标红。
 - **顶部页签各管各的内容**：AI 套餐额度改为标题栏下一行的常驻单行概览（不再折叠，悬停 pill 看各窗口剩余与重置时间），所有页签可见；KPI 卡片、仓库池总览和顶部任务按钮（禅道待办 / 仓库池详情 / 刷新 / 手工录单）只在「任务工作台」显示。
 - 定时任务列表按状态排序：生效在前、已暂停沉底（同状态保持 crontab 原顺序）。
+
+### Fixed
+- **AI 子进程继承 `mt/.venv` 导致外部 Skill 查库报缺 `PyMySQL`**：`run.sh` 改为 `uv sync --frozen -q` 后直接 `exec .venv/bin/uvicorn`（保持原生系统环境变量并消除 `uv run` 双层父进程包装），同时 `engines.py` 与 `cron_ai.py` 增加 `_clean_engine_env()` 兜底剥离外层 `VIRTUAL_ENV` 与 `$VIRTUAL_ENV/bin`，并在 `DEFAULT_CLAUDE_READONLY_TOOLS` 补齐 `Bash(python *)`，使 Claude / AGY 子进程调用 `ep-mysql-search` 等公共 Skill 时直接命中宿主机 Python 环境。
+- **闸门 B「同步写入禅道备注」误判已写过**：原来只要 `deliver_result` 落盘（交付失败也会写）或 MR 有修复轮次就默认不勾，导致首次交付被 `git diff --check` 拦截后重新批准时漏写禅道备注；改为仅当存在「带 `--zentao` 的正式交付执行成功」记录时才默认不勾（详情接口新增 `zentao_note_delivered`）。
 
 ## [0.4.0] - 2026-12-15
 

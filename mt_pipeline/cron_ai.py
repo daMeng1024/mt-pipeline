@@ -43,7 +43,7 @@ from .cron_admin import (
     text_hash,
     validate_new_text,
 )
-from .engines import _extract_engine_text, build_engine_command, parse_stream_line
+from .engines import _clean_engine_env, _extract_engine_text, build_engine_command, parse_stream_line
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 10
@@ -200,7 +200,7 @@ def default_analyze_runner(engine_cfg: StageEngineConfig, prompt: str, cwd: Path
     cmd_info = build_engine_command(engine_cfg, prompt=prompt, cwd=cwd, add_dirs=add_dirs)
     try:
         r = subprocess.run(
-            cmd_info.cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            cmd_info.cmd, cwd=str(cwd), env=_clean_engine_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=max(30, int(engine_cfg.timeout_sec or 240)),
         )
     except FileNotFoundError as exc:
@@ -233,7 +233,7 @@ def default_exec_runner(
     tool_calls = 0
     try:
         proc = subprocess.Popen(
-            cmd_info.cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            cmd_info.cmd, cwd=str(cwd), env=_clean_engine_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
     except FileNotFoundError as exc:

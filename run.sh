@@ -14,4 +14,5 @@ if ss -tln 2>/dev/null | grep -q ":${PORT} "; then
 fi
 
 echo "启动 mt-pipeline 研发流水台: http://${HOST}:${PORT}"
-exec uv run uvicorn mt_pipeline.app:app --host "$HOST" --port "$PORT"
+uv sync --frozen -q
+exec "$SCRIPT_DIR/.venv/bin/uvicorn" mt_pipeline.app:app --host "$HOST" --port "$PORT"

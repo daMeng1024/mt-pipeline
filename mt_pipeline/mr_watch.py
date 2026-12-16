@@ -627,17 +627,29 @@ def extract_mr_product_questions(
     return questions
 
 
+def _actionable_pending_comments(comments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """筛出仍需代码修改或产品确认的待处理评论（排除已核实为 wontfix 的仅解释项）。"""
+    return [
+        c
+        for c in (comments or [])
+        if str(((c.get("triage") if isinstance(c.get("triage"), dict) else {}) or {}).get("decision") or "")
+        != "wontfix"
+    ]
+
+
 def mark_watch_fixing_delivered(
     watch: Dict[str, Any],
     *,
     commit_sha: str = "",
     commit_title: str = "",
+    draft_replies: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """交付推送 MR 后，把本轮 fixing 状态的评论升级为 fixed_pending_reply 并预填回复草稿。"""
     new_watch = dict(watch or {})
     handled = [dict(c) for c in (new_watch.get("handled_comments") or [])]
     sha_part = f"在提交 `{commit_sha}` 中" if commit_sha else ""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    replies_map = {str(k): str(v).strip() for k, v in (draft_replies or {}).items() if str(v or "").strip()}
     updated_cnt = 0
     for c in handled:
         if c.get("resolution_status") != "fixing":
@@ -646,7 +658,14 @@ def mark_watch_fixing_delivered(
         c["delivered_at"] = now_str
         if commit_sha:
             c["fix_commit_sha"] = commit_sha
-        if not str(c.get("reply_draft") or "").strip():
+        fresh_reply = replies_map.get(str(c.get("note_id") or ""), "")
+        if fresh_reply:
+            c["reply_draft"] = (
+                fresh_reply
+                if (not commit_sha or commit_sha in fresh_reply)
+                else f"已{sha_part}修复：{fresh_reply}"
+            )
+        elif not str(c.get("reply_draft") or "").strip():
             tr = c.get("triage") if isinstance(c.get("triage"), dict) else {}
             tr_reply = str(tr.get("reply_draft") or "").strip()
             tr_summary = str(tr.get("summary") or "").strip()
@@ -857,11 +876,18 @@ class MrReviewPoller:
                 {"new_note_ids": [c["note_id"] for c in new_comments]},
             )
 
-        # 检查是否命中熔断
+        # 检查是否命中熔断（仅统计仍需改代码/确认的条目，wontfix 不触发返工超时熔断）
+        actionable_pending = _actionable_pending_comments(pending)
+        if not actionable_pending and watch.get("escalated"):
+            watch["escalated"] = False
+            watch["escalate_reason"] = ""
+            extra["mr_watch"] = watch
+            self.db.update_task(task_id, extra_context=extra)
+
         should_esc, esc_reason = evaluate_mr_watch_escalation(self.config, task, watch)
         auto_triggered = False
 
-        if should_esc and pending:
+        if should_esc and actionable_pending:
             already_esc = bool(watch.get("escalated"))
             watch["escalated"] = True
             watch["escalate_reason"] = esc_reason
@@ -876,14 +902,14 @@ class MrReviewPoller:
                     task_id,
                     f"【MR 评审修复熔断叫人】#{task['zentao_id']} {task['title']}\n"
                     f"原因：{esc_reason}\n"
-                    f"待处理评论：{len(pending)} 条，请人工介入：{self._task_url(task_id)}",
+                    f"待修复评论：{len(actionable_pending)} 条，请人工介入：{self._task_url(task_id)}",
                 )
             return {"new_count": len(new_comments), "mr_watch": watch, "auto_triggered": False}
 
         # 未命中熔断：半自动模式打包发汇总提醒；自动模式等静默窗口满后一次性打包触发
-        if self.config.mr_watch.auto_fix and pending and not is_busy and task.get("status") == "DELIVERED":
+        if self.config.mr_watch.auto_fix and actionable_pending and not is_busy and task.get("status") == "DELIVERED":
             in_quiet, remain = is_within_quiet_window(
-                pending, self.config.mr_watch.quiet_window_sec
+                actionable_pending, self.config.mr_watch.quiet_window_sec
             )
             if in_quiet:
                 watch["waiting_quiet_sec"] = remain
@@ -1109,6 +1135,10 @@ class MrReviewPoller:
         if moved_from_pending:
             pending = [c for c in pending if int(c["note_id"]) not in moved_from_pending]
 
+        if not _actionable_pending_comments(pending) and watch.get("escalated"):
+            watch["escalated"] = False
+            watch["escalate_reason"] = ""
+
         watch["pending_comments"] = pending
         watch["handled_comments"] = handled[-100:]
         extra["mr_watch"] = watch
@@ -1134,6 +1164,84 @@ class MrReviewPoller:
             "results": results,
             "mr_watch": watch,
         }
+
+    def auto_reply_after_deliver(
+        self,
+        task_id: int,
+        *,
+        commit_sha: str = "",
+        draft_replies: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """闸门 B 勾选授权后，在推送成功后自动将本轮已修评论与『建议不改』评论回复 GitLab 并标记 Resolved。"""
+        task = self.db.get_task(task_id)
+        if not task:
+            return {"ok": True, "ok_count": 0, "replied_count": 0, "resolved_count": 0, "fail_count": 0}
+        watch = dict((task.get("extra_context") or {}).get("mr_watch") or {})
+        if not watch:
+            return {"ok": True, "ok_count": 0, "replied_count": 0, "resolved_count": 0, "fail_count": 0}
+
+        replies_map = {
+            str(k): str(v).strip()
+            for k, v in (draft_replies or {}).items()
+            if v is not None
+        }
+        sha_part = f"在提交 `{commit_sha}` 中" if commit_sha else ""
+        items: List[Dict[str, Any]] = []
+
+        for c in watch.get("handled_comments") or []:
+            if c.get("resolution_status") != "fixed_pending_reply" or c.get("note_id") is None:
+                continue
+            nid = int(c["note_id"])
+            key = str(nid)
+            if key in replies_map:
+                raw = replies_map[key]
+                if not raw:
+                    continue  # 用户在闸门 B 清空了该条文本则跳过不发
+                body = raw if (not commit_sha or commit_sha in raw) else f"已{sha_part}修复：{raw}"
+            else:
+                body = str(c.get("reply_draft") or f"已{sha_part}按评审意见修复，请复核。").strip()
+            if body:
+                items.append(
+                    {
+                        "note_id": nid,
+                        "reply_body": body,
+                        "resolve": c.get("resolvable") is not False,
+                        "mark_handled": True,
+                    }
+                )
+
+        for c in watch.get("pending_comments") or []:
+            if c.get("note_id") is None:
+                continue
+            tr = c.get("triage") if isinstance(c.get("triage"), dict) else {}
+            if str(tr.get("decision") or "") != "wontfix":
+                continue
+            nid = int(c["note_id"])
+            key = str(nid)
+            if key in replies_map:
+                body = replies_map[key]
+                if not body:
+                    continue
+            else:
+                tr_sum = str(tr.get("summary") or "").strip()
+                body = str(
+                    c.get("reply_draft")
+                    or tr.get("reply_draft")
+                    or (f"核实说明：{tr_sum}" if tr_sum else "")
+                ).strip()
+            if body:
+                items.append(
+                    {
+                        "note_id": nid,
+                        "reply_body": body,
+                        "resolve": c.get("resolvable") is not False,
+                        "mark_handled": True,
+                    }
+                )
+
+        if not items:
+            return {"ok": True, "ok_count": 0, "replied_count": 0, "resolved_count": 0, "fail_count": 0}
+        return self.reply_and_resolve_comments(task_id, items)
 
     def trigger_batch_fix(
         self,
@@ -1167,10 +1275,17 @@ class MrReviewPoller:
             raise MrWatchError(f"已触发熔断升级：{esc_reason}（如确认需再修一轮请勾选人工放行）")
 
         wanted = {int(x) for x in note_ids} if note_ids else None
+        actionable_ids = {
+            int(c["note_id"])
+            for c in _actionable_pending_comments(pending)
+            if c.get("note_id") is not None
+        }
         chosen: List[Dict[str, Any]] = []
         remaining: List[Dict[str, Any]] = []
         for c in pending:
-            if wanted is None or int(c["note_id"]) in wanted:
+            cid = int(c["note_id"])
+            pick = (cid in wanted) if wanted is not None else (cid in actionable_ids or not actionable_ids)
+            if pick:
                 chosen.append(dict(c))
             else:
                 remaining.append(c)

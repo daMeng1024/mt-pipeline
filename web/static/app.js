@@ -631,38 +631,49 @@ function renderQuotaOverview() {
     strip.innerHTML = '<span class="muted-sm">暂未配置额度提供商</span>';
     return;
   }
-  strip.innerHTML = providers.map(p => {
-    const name = p.title || p.provider || '';
-    const planText = p.plan ? `（${p.plan}）` : '';
-    if (!p.ok && !(p.groups || []).length) {
-      return `<span class="ov-pill err" title="${esc(name + '：' + (p.error || '异常'))}">${esc(name)}: 异常</span>`;
-    }
-    const parts = [];
+  const renderGroupPill = (pillName, titleHead, g, p) => {
+    const buckets = g?.buckets || [];
     const tips = [];
+    if (g?.description) tips.push(`包含模型：${g.description}`);
     let worst = 'ok';
-    const groups = p.groups || [];
-    groups.forEach(g => {
-      const buckets = g.buckets || [];
-      if (!buckets.length) return;
-      const gLabel = groups.length > 1 ? (g.name || '').replace(/模型池$/, '').trim() : '';
-      const bTexts = buckets.map(b => {
-        const rem = Number(b.remaining_pct ?? 0);
-        const st = b.status || (rem < 15 ? 'critical' : (rem < 30 ? 'warn' : 'ok'));
-        if (st === 'critical') worst = 'err';
-        else if (st === 'warn' && worst !== 'err') worst = 'warn';
-        const shortLbl = String(b.label || '').replace('小时窗口', 'h').replace('天窗口', 'd').replace('窗口', '').trim();
-        const reset = [b.reset_at_local && `重置 ${b.reset_at_local}`, b.reset_in_text].filter(Boolean).join(' · ');
-        tips.push(`${gLabel ? gLabel + ' ' : ''}${b.label || ''} 剩余 ${rem.toFixed(1)}%${reset ? '，' + reset : ''}`);
-        return `${shortLbl ? shortLbl + ' ' : ''}${Math.round(rem)}%`;
-      });
-      parts.push((gLabel ? `${gLabel} ` : '') + bTexts.join('/'));
+    const bTexts = buckets.map(b => {
+      const rem = Number(b.remaining_pct ?? 0);
+      const st = b.status || (rem < 15 ? 'critical' : (rem < 30 ? 'warn' : 'ok'));
+      if (st === 'critical') worst = 'err';
+      else if (st === 'warn' && worst !== 'err') worst = 'warn';
+      const shortLbl = String(b.label || '').replace('小时窗口', 'h').replace('天窗口', 'd').replace('窗口', '').trim();
+      const reset = [b.reset_at_local && `重置 ${b.reset_at_local}`, b.reset_in_text].filter(Boolean).join(' · ');
+      tips.push(`${b.label || ''} 剩余 ${rem.toFixed(1)}%${reset ? '，' + reset : ''}`);
+      return `${shortLbl ? shortLbl + ' ' : ''}${Math.round(rem)}%`;
     });
     if (!p.ok) {
       if (worst === 'ok') worst = 'warn';
       if (p.error) tips.push(`${p.stale ? '本次刷新失败（保留旧值）：' : ''}${p.error}`);
     }
-    const title = `${name}${planText}\n${tips.join('\n')}`;
-    return `<span class="ov-pill ${worst}" title="${esc(title)}"><strong>${esc(name)}</strong> ${esc(parts.join(' · ') || '正常')}</span>`;
+    const title = [titleHead, ...tips].filter(Boolean).join('\n');
+    return `<span class="ov-pill ${worst}" title="${esc(title)}"><strong>${esc(pillName)}</strong> ${esc(bTexts.join('/') || '正常')}</span>`;
+  };
+
+  strip.innerHTML = providers.flatMap(p => {
+    const name = p.title || p.provider || '';
+    const planText = p.plan ? `（${p.plan}）` : '';
+    const validGroups = (p.groups || []).filter(g => (g.buckets || []).length > 0);
+    if (!p.ok && !validGroups.length) {
+      return [`<span class="ov-pill err" title="${esc(name + '：' + (p.error || '异常'))}">${esc(name)}: 异常</span>`];
+    }
+    if (!validGroups.length) {
+      return [`<span class="ov-pill ok" title="${esc(name + planText)}"><strong>${esc(name)}</strong> 正常</span>`];
+    }
+    if (validGroups.length > 1) {
+      const prefix = p.provider === 'agy' ? 'AGY' : name;
+      return validGroups.map(g => {
+        const gShort = (g.name || '').replace(/模型池$/, '').trim();
+        const pillName = gShort ? `${prefix} · ${gShort}` : prefix;
+        const titleHead = `${name}${planText}${g.name ? ' · ' + g.name : ''}`;
+        return renderGroupPill(pillName, titleHead, g, p);
+      });
+    }
+    return [renderGroupPill(name, `${name}${planText}`, validGroups[0], p)];
   }).join('');
 }
 
@@ -1673,9 +1684,54 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
       </label>
     `).join('') : '<div class="hint">当前仓库没有未提交变更文件</div>';
 
-    const mw = d.mr_watch;
     const deliveredBadge = isDelivered ? '<span class="status-badge st-DELIVERED">✓ 已交付</span>' : '';
-    const previouslyDelivered = Boolean(art.deliver_result) || Number(mw?.fix_rounds || 0) > 0;
+    // 只有「带禅道备注的交付真正执行成功过」才默认不勾；交付失败时 deliver_result 也会落盘，不能据此判断
+    const previouslyDelivered = Boolean(d.zentao_note_delivered);
+    const mwGate = d.mr_watch || {};
+    const draftReplyMap = (draft && typeof draft.mr_comment_replies === 'object' && draft.mr_comment_replies) || {};
+    const gateMrReplyItems = [
+      ...(mwGate.handled_comments || [])
+        .filter(c => (c.resolution_status === 'fixing' || c.resolution_status === 'fixed_pending_reply') && c.note_id != null)
+        .map(c => {
+          const nid = String(c.note_id);
+          const tr = c.triage || {};
+          const defTxt = draftReplyMap[nid]
+            || c.reply_draft
+            || (tr.decision === 'fix' && tr.reply_draft ? tr.reply_draft : '')
+            || (tr.summary ? `已按评审意见与确认口径修复（${String(tr.summary).slice(0, 120)}），请复核。` : '已按评审意见修复，请复核。');
+          return { comment: c, tag: '已修复', defaultText: defTxt };
+        }),
+      ...(mwGate.pending_comments || [])
+        .filter(c => c?.triage?.decision === 'wontfix' && c.note_id != null)
+        .map(c => {
+          const nid = String(c.note_id);
+          const tr = c.triage || {};
+          const defTxt = draftReplyMap[nid]
+            || c.reply_draft
+            || tr.reply_draft
+            || (tr.summary ? `核实说明：${tr.summary}` : '');
+          return { comment: c, tag: '建议不改', defaultText: defTxt };
+        }),
+    ];
+    const gateMrReplyHtml = gateMrReplyItems.length ? `
+        <label class="check-row">
+          <input type="checkbox" id="chkAutoReplyMr" checked /> 推送成功后自动回复并标记 Resolved 本轮 MR 评审评论（共 ${gateMrReplyItems.length} 条）
+        </label>
+        <details style="margin:4px 0 8px 22px;font-size:12px;">
+          <summary style="cursor:pointer;color:var(--primary);">预览 / 微调各条 GitLab 回复内容（已修复项推送后自动补 commit 号；清空某条则跳过）</summary>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+            ${gateMrReplyItems.map(({ comment: c, tag, defaultText }) => `
+              <div style="padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
+                <div class="muted-sm" style="margin-bottom:3px;">
+                  <strong>[${esc(tag)}]</strong> <strong>${esc(c.author || '')}</strong>
+                  [!${esc(c.mr_iid)} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}
+                  · ${esc(String(c.body || '').replace(/\s+/g, ' ').slice(0, 90))}
+                </div>
+                <textarea class="gate-mr-reply-ta" data-note-id="${esc(String(c.note_id))}" rows="2" style="width:100%;font-size:12px;">${esc(defaultText)}</textarea>
+              </div>
+            `).join('')}
+          </div>
+        </details>` : '';
 
     tabBody = `
       ${renderPowCard('mr_pow', !(isDelivered && pow?.overall === 'pass'))}
@@ -1688,8 +1744,8 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           <div class="file-list">${fileChecks}</div>
         </div>
         <label class="check-row">
-          <input type="checkbox" id="chkWriteZentao" ${previouslyDelivered ? '' : 'checked'} /> 同步写入禅道备注（禅道备注删不掉${previouslyDelivered ? '，检测到本单曾交付过，默认不重复勾选' : '，请核对下方纯文本内容'}）
-        </label>
+          <input type="checkbox" id="chkWriteZentao" ${previouslyDelivered ? '' : 'checked'} /> 同步写入禅道备注（禅道备注删不掉${previouslyDelivered ? '，检测到本单已成功写过禅道备注，默认不重复勾选' : '，请核对下方纯文本内容'}）
+        </label>${gateMrReplyHtml}
         ${pow?.has_blocking_issues ? `
         <div style="margin:8px 0;padding:8px;border:1px dashed #dc2626;border-radius:6px;background:#fff;">
           <label class="check-row" style="color:#991b1b;">
@@ -4244,8 +4300,11 @@ function isMrCommentChecked(c) {
     return Boolean(state.mrCheckedNotes[nid]);
   }
   const dec = c?.triage?.decision;
-  if (!dec) return true;
-  return dec === 'fix';
+  if (!dec || dec === 'fix') return true;
+  if (dec === 'ask_product' || dec === 'partial_ask') {
+    return Boolean(getEffectiveMrAnswers(state.selectedDetail?.mr_watch).trim());
+  }
+  return false;
 }
 
 function getMrReplyDraft(c, fallback = '') {
@@ -4314,7 +4373,15 @@ async function saveMrProductAnswers(taskId) {
     });
     state.mrAnswersDraft = val;
     state.mrAnswersDirty = false;
-    toast('已保存产品确认口径（点击合并修复时将自动带入）');
+    if (val) {
+      (state.selectedDetail?.mr_watch?.pending_comments || []).forEach(c => {
+        const dec = c?.triage?.decision;
+        if (dec === 'ask_product' || dec === 'partial_ask') {
+          delete state.mrCheckedNotes[c.note_id];
+        }
+      });
+    }
+    toast('已保存产品确认口径（需问产品条目已自动勾选，点击合并修复即可一并处理）');
     await reloadSelectedDetail(true);
   } catch (e) { alert('保存产品口径失败：' + e.message); }
 }
@@ -5138,12 +5205,22 @@ function raiseBudgetPrompt(taskId) {
 }
 
 function readDraftForm() {
-  return {
+  const form = {
     mr_title: document.getElementById('draftMrTitle')?.value || '',
     commit_message: document.getElementById('draftCommitMsg')?.value || '',
     mr_description: document.getElementById('draftMrDesc')?.value || '',
     zentao_note: document.getElementById('draftZentaoNote')?.value || '',
   };
+  const replyEls = Array.from(document.querySelectorAll('.gate-mr-reply-ta'));
+  if (replyEls.length) {
+    const replies = {};
+    replyEls.forEach(el => {
+      const nid = el.getAttribute('data-note-id');
+      if (nid) replies[nid] = el.value || '';
+    });
+    form.mr_comment_replies = replies;
+  }
+  return form;
 }
 
 async function saveDraft(taskId) {
@@ -5159,13 +5236,20 @@ async function saveDraft(taskId) {
 async function approveMr(taskId, dryRunOnly) {
   const files = Array.from(document.querySelectorAll('.mr-file-cb:checked')).map(c => c.value);
   const write_zentao_note = !!document.getElementById('chkWriteZentao')?.checked;
+  const autoReplyEl = document.getElementById('chkAutoReplyMr');
+  const auto_reply_mr_comments = autoReplyEl ? !!autoReplyEl.checked : true;
+  const replyTaCnt = document.querySelectorAll('.gate-mr-reply-ta').length;
   const force_ignore_pow = !!document.getElementById('chkForcePow')?.checked;
   const force_reason = (document.getElementById('powForceReason')?.value || '').trim();
   if (!dryRunOnly) {
     if (!files.length) { alert('请至少勾选 1 个要提交的文件'); return; }
+    const mrReplyTip = autoReplyEl
+      ? (auto_reply_mr_comments ? `，并自动回复/Resolve ${replyTaCnt} 条 MR 评论` : '（不自动回复 MR 评论）')
+      : '';
     const ok = confirm(
       `确认执行真实交付吗？\n\n将执行 git add（${files.length} 个文件）、commit、push、创建 MR` +
-      (write_zentao_note ? ' 并写入禅道备注（删不掉）' : '（不写禅道备注）') + '。'
+      (write_zentao_note ? ' 并写入禅道备注（删不掉）' : '（不写禅道备注）') +
+      mrReplyTip + '。'
     );
     if (!ok) return;
   }
@@ -5175,6 +5259,7 @@ async function approveMr(taskId, dryRunOnly) {
       body: JSON.stringify({
         files,
         write_zentao_note,
+        auto_reply_mr_comments,
         dry_run_only: dryRunOnly,
         force_ignore_pow,
         force_reason,

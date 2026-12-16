@@ -69,6 +69,7 @@ from mt_pipeline.prompts import (
     build_plan_chat_resume_prompt,
     build_review_prompt,
     build_selftest_prompt,
+    build_selftest_resume_prompt,
     split_chat_reply_and_plan,
 )
 from mt_pipeline.repo_pool import (
@@ -77,7 +78,13 @@ from mt_pipeline.repo_pool import (
     build_branch_name,
     list_changed_relative_paths,
 )
-from mt_pipeline.selftest_progress import STATUS_LABELS, SelftestProgressWatcher
+from mt_pipeline.selftest_progress import (
+    STATUS_LABELS,
+    SelftestProgressWatcher,
+    prepare_resume_progress,
+    summarize as summarize_selftest_progress,
+)
+from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline.zentao import (
@@ -125,6 +132,7 @@ class PipelineRunner:
         self.repo_pool = repo_pool
         self.notifier = notifier
         self.bus = event_bus or TaskEventBus()
+        self.mr_poller: Optional[Any] = None
         self._active_lock = threading.Lock()
         self._active_tasks: Dict[int, threading.Thread] = {}
         self._cancel_events: Dict[int, threading.Event] = {}
@@ -453,6 +461,7 @@ class PipelineRunner:
         *,
         files: List[str],
         write_zentao_note: bool,
+        auto_reply_mr_comments: bool = True,
         dry_run_only: bool = False,
         sync: bool = False,
     ) -> None:
@@ -461,6 +470,7 @@ class PipelineRunner:
                 task_id,
                 files=files,
                 write_zentao_note=write_zentao_note,
+                auto_reply_mr_comments=auto_reply_mr_comments,
                 dry_run_only=dry_run_only,
             )
         else:
@@ -469,6 +479,7 @@ class PipelineRunner:
                 self._run_deliver,
                 files=files,
                 write_zentao_note=write_zentao_note,
+                auto_reply_mr_comments=auto_reply_mr_comments,
                 dry_run_only=dry_run_only,
             )
 
@@ -1094,7 +1105,9 @@ class PipelineRunner:
             elif start_stage == "build_test":
                 self._continue_from_build_test(task_id)
             elif start_stage == "selftest":
-                paused = self._stage_selftest(task_id)
+                paused = self._stage_selftest(
+                    task_id, feedback=feedback, resume=resume_session
+                )
                 if not paused:
                     paused_rev = self._stage_review(task_id)
                     if not paused_rev:
@@ -1302,6 +1315,7 @@ class PipelineRunner:
         task: Dict[str, Any],
         workspace: TaskWorkspace,
         resume_session_id: Optional[str] = None,
+        timeout_policy: Optional[Callable[[float], Optional[str]]] = None,
     ) -> tuple[int, EngineResult]:
         self._check_task_budget_fuse(task_id, stage)
         run_id = self.db.create_step_run(
@@ -1381,6 +1395,7 @@ class PipelineRunner:
             on_session=_on_session,
             cancel_event=self._get_cancel_event(task_id),
             prior_session_cost_usd=prior_session_cost,
+            timeout_policy=timeout_policy,
         )
         if result.session_id:
             _save_session_if_engine_matches(result.session_id)
@@ -2485,12 +2500,17 @@ class PipelineRunner:
             )
 
     def _start_selftest_progress_watcher(
-        self, task_id: int, task: Dict[str, Any], ws: TaskWorkspace
+        self,
+        task_id: int,
+        task: Dict[str, Any],
+        ws: TaskWorkspace,
+        *,
+        preserve_existing: bool = False,
     ) -> SelftestProgressWatcher:
         """自动自测期间监控打卡文件：变化推看板摘要；失败/排查/超时未打卡发控制群。"""
         path = ws.selftest_progress_path
-        if path.exists():
-            # 重跑自测时旧进度另存，避免旧的失败状态被误报
+        if path.exists() and not preserve_existing:
+            # 全新自测时旧进度另存，避免旧的失败状态被误报；续测时保留已有 pass 项
             try:
                 path.replace(path.with_name("selftest-progress.prev.json"))
             except OSError:
@@ -2547,11 +2567,55 @@ class PipelineRunner:
             stall_alert_min=self.config.pipeline.selftest_stall_alert_min,
             on_change=_on_change,
             on_alert=_on_alert,
+            seed_existing=preserve_existing,
         )
         watcher.start()
         return watcher
 
-    def _stage_selftest(self, task_id: int) -> bool:
+    def _build_selftest_timeout_policy(
+        self, task_id: int, task: Dict[str, Any], ws: TaskWorkspace
+    ) -> Optional[SelftestTimeoutPolicy]:
+        idle_min = self.config.pipeline.selftest_idle_timeout_min
+        if not idle_min or idle_min <= 0:
+            return None
+        head = f"#{task.get('zentao_id', '')} {task.get('title', '')}".strip()
+        task_url = self._task_url(task_id)
+
+        def _on_long_run(elapsed_min: int, summary: Dict[str, Any]) -> None:
+            prog = f"进度 {summary.get('done', 0)}/{summary.get('total', 0)}"
+            cur = summary.get("current") or {}
+            cur_line = (
+                f"当前：{cur.get('id', '')}「{cur.get('title', '')}」"
+                if cur.get("id")
+                else "当前：正在推进"
+            )
+            title = f"【自测长耗时提醒】{head}"
+            text = (
+                f"{title}\n自测已持续运行 {elapsed_min} 分钟（仍有打卡进展，未中断）\n"
+                f"{prog} · {cur_line}\n控制台：{task_url}"
+            )
+            try:
+                ok, msg, _ = self.notifier.send_to_control_group(text, title=title[:48])
+            except Exception as exc:
+                ok, msg = False, f"控制群发送异常: {exc}"
+            self.db.add_event(
+                task_id,
+                "SELFTEST_LONG_RUN_ALERT",
+                msg,
+                {"preview": text[:200], "elapsed_min": elapsed_min, "sent": ok},
+            )
+
+        return SelftestTimeoutPolicy(
+            ws.selftest_progress_path,
+            idle_kill_min=idle_min,
+            long_run_alert_min=self.config.pipeline.selftest_long_run_alert_min,
+            report_path=ws.selftest_report_path,
+            on_long_run=_on_long_run,
+        )
+
+    def _stage_selftest(
+        self, task_id: int, *, feedback: str = "", resume: bool = False
+    ) -> bool:
         """按 selftest_mode 分流。返回 True 表示任务暂停等待人工自测确认。"""
         task = self.db.get_task(task_id)
         assert task is not None
@@ -2603,15 +2667,59 @@ class PipelineRunner:
         eng_cfg = self.resolve_stage_engine(task, "selftest")
         eng_cfg.readonly = False
 
-        prompt = build_selftest_prompt(
-            config=self.config, task=task, workspace=ws, repo_path=repo_path
+        raw_prev_sid = (task.get("session_map") or {}).get("selftest") if resume else None
+        prev_sid = self._resolve_reusable_session_id(
+            task_id,
+            stage="selftest",
+            target_engine=eng_cfg.engine,
+            raw_sid=raw_prev_sid,
         )
+        resumed_prog = (
+            prepare_resume_progress(ws.selftest_progress_path) if resume else None
+        )
+        if resumed_prog:
+            prog_sum = summarize_selftest_progress(resumed_prog)
+            done_cnt = prog_sum.get("done", 0)
+            total_cnt = prog_sum.get("total", 0)
+            rem_cnt = max(0, total_cnt - done_cnt)
+            self.db.add_event(
+                task_id,
+                "SELFTEST_RESUME_PROGRESS",
+                f"断点续测：保留已完成的 {done_cnt}/{total_cnt} 个检查点，本轮仅补测剩余 {rem_cnt} 项"
+                + ("（续聊原会话）" if prev_sid else "（新会话沿用进度）"),
+            )
+            prompt = build_selftest_resume_prompt(
+                config=self.config,
+                task=task,
+                workspace=ws,
+                repo_path=repo_path,
+                progress_data=resumed_prog,
+                feedback=feedback,
+                is_same_session=bool(prev_sid),
+            )
+            preserve_existing = True
+        else:
+            if not feedback.strip():
+                # 无已有进度且无补充指令时按全新自测开跑，避免原会话残留旧 init 上下文干扰
+                prev_sid = None
+            prompt = build_selftest_prompt(
+                config=self.config,
+                task=task,
+                workspace=ws,
+                repo_path=repo_path,
+                feedback=feedback,
+            )
+            preserve_existing = False
+
         before_mtime = (
             ws.selftest_report_path.stat().st_mtime
             if ws.selftest_report_path.exists()
             else 0.0
         )
-        watcher = self._start_selftest_progress_watcher(task_id, task, ws)
+        watcher = self._start_selftest_progress_watcher(
+            task_id, task, ws, preserve_existing=preserve_existing
+        )
+        timeout_policy = self._build_selftest_timeout_policy(task_id, task, ws)
         try:
             run_id, result = self._execute_ai_step(
                 task_id=task_id,
@@ -2621,6 +2729,8 @@ class PipelineRunner:
                 repo_path=repo_path,
                 task=task,
                 workspace=ws,
+                resume_session_id=prev_sid,
+                timeout_policy=timeout_policy,
             )
         finally:
             watcher.stop()
@@ -2815,6 +2925,12 @@ class PipelineRunner:
 
         eng_cfg = self.resolve_stage_engine(task, "draft_mr")
         eng_cfg.readonly = True
+        mw_draft = dict((task.get("extra_context") or {}).get("mr_watch") or {})
+        fixing_for_draft = [
+            c
+            for c in (mw_draft.get("handled_comments") or [])
+            if c.get("resolution_status") == "fixing"
+        ]
         prompt = build_draft_mr_prompt(
             config=self.config,
             task=task,
@@ -2822,6 +2938,8 @@ class PipelineRunner:
             repo_path=repo_path,
             changed_files=changed_files,
             dry_run_output=dry_run_out,
+            fixing_comments=fixing_for_draft,
+            product_answers=str(mw_draft.get("product_answers") or ""),
         )
         run_id, result = self._execute_ai_step(
             task_id=task_id,
@@ -2857,6 +2975,15 @@ class PipelineRunner:
             for k in ("commit_message", "mr_title", "mr_description", "zentao_note"):
                 if parsed.get(k):
                     update_payload[k] = str(parsed[k]).strip()
+            raw_replies = parsed.get("mr_comment_replies")
+            if isinstance(raw_replies, dict):
+                clean_replies = {
+                    str(nid): str(txt).strip()
+                    for nid, txt in raw_replies.items()
+                    if str(txt or "").strip()
+                }
+                if clean_replies:
+                    update_payload["mr_comment_replies"] = clean_replies
 
         merged_draft = ws.write_mr_draft(update_payload)
         if not (merged_draft.get("mr_title") or merged_draft.get("commit_message")):
@@ -2955,6 +3082,7 @@ class PipelineRunner:
         *,
         files: List[str],
         write_zentao_note: bool,
+        auto_reply_mr_comments: bool = True,
         dry_run_only: bool = False,
     ) -> None:
         task = self.db.get_task(task_id)
@@ -3065,15 +3193,39 @@ class PipelineRunner:
 
             refreshed_deliv = self.db.get_task(task_id) or task
             extra_deliv = dict(refreshed_deliv.get("extra_context") or {})
+            draft_replies = (ws.read_mr_draft().get("mr_comment_replies") or {})
+            if not isinstance(draft_replies, dict):
+                draft_replies = {}
             if extra_deliv.get("mr_watch"):
                 updated_w, delivered_fixed_cnt = mark_watch_fixing_delivered(
                     extra_deliv["mr_watch"],
                     commit_sha=commit_sha,
                     commit_title=commit_title,
+                    draft_replies=draft_replies,
                 )
                 if delivered_fixed_cnt > 0:
                     extra_deliv["mr_watch"] = updated_w
                     self.db.update_task(task_id, extra_context=extra_deliv)
+                if auto_reply_mr_comments and self.mr_poller is not None:
+                    try:
+                        rep_res = self.mr_poller.auto_reply_after_deliver(
+                            task_id,
+                            commit_sha=commit_sha,
+                            draft_replies=draft_replies,
+                        )
+                        if rep_res.get("fail_count"):
+                            self.db.add_event(
+                                task_id,
+                                "MR_AUTO_REPLY_WARN",
+                                f"自动回复 MR 评论部分失败（成功 {rep_res.get('ok_count', 0)} 条，失败 {rep_res.get('fail_count', 0)} 条，可在 9.交付 页签一键补发）",
+                            )
+                    except Exception as rep_exc:
+                        self.db.add_event(
+                            task_id,
+                            "MR_AUTO_REPLY_WARN",
+                            f"自动回复 MR 评论异常（已保留在 9.交付 页签供一键补发）: {str(rep_exc)[:200]}",
+                        )
+                elif delivered_fixed_cnt > 0:
                     self.db.add_event(
                         task_id,
                         "MR_FIX_READY_TO_REPLY",

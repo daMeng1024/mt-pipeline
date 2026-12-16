@@ -14,6 +14,7 @@ from mt_pipeline.selftest_progress import (
     init_progress,
     load_progress,
     parse_item_line,
+    prepare_resume_progress,
     set_item,
     summarize,
     summary_line,
@@ -188,3 +189,47 @@ def test_watcher_no_stall_when_all_finished_or_disabled(tmp_path):
                                  on_alert=lambda k, p: alerts.append(k))
     w2.check_once()
     assert alerts == []
+
+
+def test_prepare_resume_preserves_passed_and_protects_against_reinit(tmp_path):
+    f = tmp_path / "selftest-progress.json"
+    # 无进度或全 todo 时返回 None，走全新自测
+    assert prepare_resume_progress(f) is None
+    init_progress(f, _items())
+    assert prepare_resume_progress(f) is None
+
+    # 1.1 pass、1.2 skip、2.1 doing（超时中断）
+    set_item(f, "1.1", "pass", "默认数 3", evidence=["01.jpg"])
+    set_item(f, "1.2", "skip", "三方边界")
+    set_item(f, "2.1", "doing", "正在测改数量")
+
+    resumed = prepare_resume_progress(f)
+    assert resumed is not None and resumed.get("resuming") is True
+    by_id = {it["id"]: it for it in resumed["items"]}
+    assert by_id["1.1"]["status"] == "pass" and by_id["1.1"]["evidence"] == ["01.jpg"]
+    assert by_id["1.2"]["status"] == "skip"
+    assert by_id["2.1"]["status"] == "todo" and by_id["2.1"]["started_at"] == ""
+
+    # 即使 AI 在续测轮误调 CLI init，也不能把已 pass/skip 的项清空
+    stdin = "1.1|配货包装|默认数正确\n1.2|配货包装|超入库被拦截\n2.1|改数量少货|生成盘点亏损出库单\n"
+    r = subprocess.run(
+        [sys.executable, str(CLI), "--file", str(f), "init"],
+        input=stdin,
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0
+    after = {it["id"]: it for it in load_progress(f)["items"]}
+    assert after["1.1"]["status"] == "pass" and after["1.1"]["evidence"] == ["01.jpg"]
+    assert after["1.2"]["status"] == "skip"
+    assert after["2.1"]["status"] == "todo"
+
+    # 显式传 --force 才允许强制清空
+    r_force = subprocess.run(
+        [sys.executable, str(CLI), "--file", str(f), "init", "--force"],
+        input=stdin,
+        capture_output=True,
+        text=True,
+    )
+    assert r_force.returncode == 0
+    assert summarize(load_progress(f))["done"] == 0

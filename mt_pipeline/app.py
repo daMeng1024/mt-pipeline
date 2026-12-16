@@ -64,6 +64,7 @@ from mt_pipeline.models import (
     UploadAttachmentRequest,
 )
 from mt_pipeline.dingtalk_bot import DingTalkControlPoller
+from mt_pipeline.mr_deliver import zentao_note_delivered
 from mt_pipeline.mr_watch import MrReviewPoller, MrWatchError
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.quotas import QuotaService
@@ -104,6 +105,7 @@ class PipelineContext:
         self.mr_poller = MrReviewPoller(
             config, self.db, self.runner, self.notifier
         )
+        self.runner.mr_poller = self.mr_poller
         self.mr_poller.start()
         self.quota_service = QuotaService(config)
         self.dingtalk_poller = DingTalkControlPoller(
@@ -603,6 +605,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "proof_of_work": proof_of_work,
             "file_conflicts": extra_ctx.get("file_conflicts") or [],
             "mr_watch": mr_watch_data,
+            "zentao_note_delivered": zentao_note_delivered(step_runs),
             "mr_product_inquiry": mr_product_inquiry,
             "budget": {
                 "spent_usd": float(task.get("total_cost_usd") or 0.0),
@@ -1613,6 +1616,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     "mr_title": req.mr_title,
                     "mr_description": req.mr_description,
                     "zentao_note": req.zentao_note,
+                    "mr_comment_replies": req.mr_comment_replies,
                 }.items()
                 if v is not None
             }
@@ -1642,13 +1646,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         action_desc = (
             "人工触发 mr-create.sh --dry-run 预检"
             if req.dry_run_only
-            else f"人工批准交付（闸门 B 通过），勾选 {len(req.files)} 个文件，写禅道备注={req.write_zentao_note}"
+            else f"人工批准交付（闸门 B 通过），勾选 {len(req.files)} 个文件，写禅道备注={req.write_zentao_note}，自动回复MR评论={req.auto_reply_mr_comments}"
         )
         ctx.db.add_event(task_id, "MR_APPROVED", action_desc, {"files": req.files})
         ctx.runner.deliver_mr(
             task_id,
             files=req.files,
             write_zentao_note=req.write_zentao_note,
+            auto_reply_mr_comments=req.auto_reply_mr_comments,
             dry_run_only=req.dry_run_only,
         )
         return {"ok": True}
