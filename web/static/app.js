@@ -3113,16 +3113,20 @@ async function absorbProductReplies(taskId) {
 // ==================== 交互操作 ====================
 
 function switchMainPage(page) {
-  state.mainPage = page === 'flowmap' ? 'flowmap' : 'workbench';
+  state.mainPage = ['flowmap', 'cron'].includes(page) ? page : 'workbench';
   document.querySelectorAll('#topPageTabs .top-tab-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.page === state.mainPage);
   });
   const wb = document.getElementById('workbenchGrid');
   const fm = document.getElementById('flowmapPage');
+  const cp = document.getElementById('cronPage');
   if (wb) wb.style.display = state.mainPage === 'workbench' ? '' : 'none';
   if (fm) fm.style.display = state.mainPage === 'flowmap' ? 'block' : 'none';
+  if (cp) cp.style.display = state.mainPage === 'cron' ? 'block' : 'none';
   if (state.mainPage === 'flowmap') {
     renderFlowmapPage();
+  } else if (state.mainPage === 'cron') {
+    if (typeof loadCronPage === 'function') loadCronPage();
   } else {
     renderDetail();
   }

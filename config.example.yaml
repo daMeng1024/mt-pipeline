@@ -143,6 +143,21 @@ git:
     - ".gradle/"
     - ".idea/"
 
+# 定时任务工作台：只管当前用户 crontab；写入前备份到 backup_dir，日常查看 0 AI 额度
+cron_admin:
+  enabled: true
+  backup_dir: "data/crontab-backups"
+  run_log_dir: "data/cron-runs"
+  log_tail_lines: 3
+  # 自然语言改 crontab 的 AI（仅用户主动提问时调用，只读，结果需人工确认 diff 才写入）
+  ai:
+    engine: claude
+    model: sonnet
+    effort: low
+    timeout_sec: 240
+    readonly: true
+    allowed_tools: "Read,Grep,Glob"
+
 # 按流水线阶段配置默认 AI 引擎（可选: claude | agy | codex | mock）
 engines:
   clarify:

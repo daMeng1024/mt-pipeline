@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261215-4" />
+  <link rel="stylesheet" href="/static/style.css?v=20261216-1" />
 </head>
 <body>
   <header>
@@ -16,6 +16,7 @@
       <nav class="top-page-tabs" id="topPageTabs">
         <button type="button" class="top-tab-btn active" data-page="workbench" onclick="switchMainPage('workbench')">📋 任务工作台</button>
         <button type="button" class="top-tab-btn" data-page="flowmap" onclick="switchMainPage('flowmap')">🗺️ 任务流程流转图</button>
+        <button type="button" class="top-tab-btn" data-page="cron" onclick="switchMainPage('cron')">⏰ 定时任务</button>
       </nav>
     </div>
     <div class="header-actions">
@@ -111,6 +112,19 @@
 
   <!-- 项目级页签：任务全生命周期流程流转图 -->
   <div class="flowmap-page" id="flowmapPage" style="display:none;"></div>
+
+  <!-- 项目级页签：定时任务工作台（当前用户 crontab） -->
+  <div class="flowmap-page" id="cronPage" style="display:none;"></div>
+  <div class="modal-mask" id="cronModal">
+    <div class="modal modal-xl">
+      <div class="modal-head">
+        <span id="cronModalTitle">定时任务</span>
+        <button onclick="closeModal('cronModal')">关闭</button>
+      </div>
+      <div class="modal-body" id="cronModalBody"></div>
+      <div class="modal-foot" id="cronModalFoot"></div>
+    </div>
+  </div>
 
   <!-- 录单弹窗 -->
   <div class="modal-mask" id="createModal">
@@ -350,6 +364,7 @@
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/app.js?v=20261215-5"></script>
+  <script src="/static/app.js?v=20261216-1"></script>
+  <script src="/static/cron.js?v=20261216-1"></script>
 </body>
 </html>

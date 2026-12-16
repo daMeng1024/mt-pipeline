@@ -9,6 +9,7 @@ dependencies = [
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",
     "pyyaml>=6.0.2",
+    "croniter>=8.0.0",
 ]
 
 [dependency-groups]

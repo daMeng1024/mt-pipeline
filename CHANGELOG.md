@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **「⏰ 定时任务」页签（当前用户 crontab 工作台）**：列出每条任务的用途（上方注释）、调度大白话 + 下次运行、命令、日志文件与最近运行（mtime + 日志尾），识别注释掉的任务为「已暂停」；支持暂停/恢复、编辑、新增、删除（均先看 diff，确认后才写；写入前备份到 `data/crontab-backups/`，`base_hash` 防覆盖）、看日志、立即执行（二次确认 + 副作用提醒，独立会话运行）；AI 自然语言改 crontab（`cron_admin.ai`，默认 claude / sonnet / low，只读，仅点按钮时消耗额度，结果同样需确认 diff）。新增依赖 `croniter`。
 - **自测检查点打卡进度**：自测 Agent 按方案拆检查点并逐点打卡（`mt_pipeline/selftest_progress.py`，写 `docs/selftest-progress.json`）；看板显示分组进度清单（超时标黄、失败/排查中标红、手动刷新）；检查点失败/转排查、超过 `pipeline.selftest_stall_alert_min`（默认 5）分钟未打卡时控制群告警。
 - **引擎弹窗模型下拉 + 思考强度**：`GET /api/engines/models` 从 `agy models` / `codex debug models` 实时拉取（claude 内置别名，缓存 10 分钟），模型名可下拉可手填；新增按阶段 `effort`（claude/agy `--effort`，codex `-c model_reasoning_effort`）。
 - **每轮完整提示词可查看**：AI 执行时提示词落盘 `data/logs/task-*-*-*.prompt.md`，执行记录与模块栏新增「提示词」按钮（`GET /api/tasks/{id}/runs/{run_id}/prompt`）；`MR_FIX_STARTED` 事件附带用户补充说明。

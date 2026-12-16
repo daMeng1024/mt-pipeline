@@ -151,6 +151,26 @@ class StageEngineConfig(BaseModel):
     max_tool_calls: int = 80  # 单阶段工具调用轮次硬上限（0=不限；三引擎通用兜底）
 
 
+class CronAdminConfig(BaseModel):
+    """定时任务工作台（当前用户 crontab）。日常查看 0 AI 额度，AI 只在用户主动提问时调用。"""
+
+    enabled: bool = True
+    backup_dir: str = "data/crontab-backups"  # 每次写入前备份当前 crontab（相对路径按项目根目录）
+    run_log_dir: str = "data/cron-runs"  # 「立即执行」的输出日志
+    log_tail_lines: int = 3  # 列表里每条任务展示的日志末尾行数
+    ai: StageEngineConfig = Field(
+        default_factory=lambda: StageEngineConfig(
+            engine="claude",
+            model="sonnet",
+            effort="low",
+            timeout_sec=240,
+            readonly=True,
+            allowed_tools="Read,Grep,Glob",
+            max_tool_calls=10,
+        )
+    )
+
+
 def _default_projects() -> Dict[str, ProjectHarnessConfig]:
     return {}
 
@@ -175,6 +195,7 @@ class AppConfig(BaseModel):
     pipeline: PipelineBehaviorConfig = Field(default_factory=PipelineBehaviorConfig)
     projects: Dict[str, ProjectHarnessConfig] = Field(default_factory=_default_projects)
     git: GitConfig = Field(default_factory=GitConfig)
+    cron_admin: CronAdminConfig = Field(default_factory=CronAdminConfig)
     engines: Dict[str, StageEngineConfig] = Field(
         default_factory=lambda: {
             "clarify": StageEngineConfig(
