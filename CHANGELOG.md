@@ -5,12 +5,17 @@
 ## [Unreleased]
 
 ### Added
-- **「⏰ 定时任务」页签（当前用户 crontab 工作台）**：列出每条任务的用途（上方注释）、调度大白话 + 下次运行、命令、日志文件与最近运行（mtime + 日志尾），识别注释掉的任务为「已暂停」；支持暂停/恢复、编辑、新增、删除（均先看 diff，确认后才写；写入前备份到 `data/crontab-backups/`，`base_hash` 防覆盖）、看日志、立即执行（二次确认 + 副作用提醒，独立会话运行）；AI 自然语言改 crontab（`cron_admin.ai`，默认 claude / sonnet / low，只读，仅点按钮时消耗额度，结果同样需确认 diff）。新增依赖 `croniter`。
+- **「⏰ 定时任务」页签（当前用户 crontab 工作台）**：列出每条任务的用途（上方注释）、调度大白话 + 下次运行、命令、日志文件与最近运行（mtime + 日志尾），识别注释掉的任务为「已暂停」；支持暂停/恢复、编辑、新增、删除（均先看 diff，确认后才写；写入前备份到 `data/crontab-backups/`，`base_hash` 防覆盖）、看日志、立即执行（二次确认 + 副作用提醒，独立会话运行）。新增依赖 `croniter`。
+- **定时任务单条 AI 助手**（每行「🤖 AI」按钮，「+ 新增任务」同样走弹框）：描述需求 → AI 只读分析给执行计划（`cron_admin.ai`，默认 claude / sonnet / low）→ 计划与可改文件清单可编辑 → 确认后 AI 执行改动并做无副作用自测（`cron_admin.ai_exec`，默认 claude / sonnet / medium；只改 crontab 工作副本 + 确认的脚本，不新建文件、不真跑脚本）→ 展示报告、crontab 与脚本 diff、计划外变动提示，可一键回滚；执行前自动备份到 `data/cron-ai-runs/`。除 HOME 外可改的目录用 `cron_admin.ai_allowed_roots` 配置。
 - **自测检查点打卡进度**：自测 Agent 按方案拆检查点并逐点打卡（`mt_pipeline/selftest_progress.py`，写 `docs/selftest-progress.json`）；看板显示分组进度清单（超时标黄、失败/排查中标红、手动刷新）；检查点失败/转排查、超过 `pipeline.selftest_stall_alert_min`（默认 5）分钟未打卡时控制群告警。
 - **引擎弹窗模型下拉 + 思考强度**：`GET /api/engines/models` 从 `agy models` / `codex debug models` 实时拉取（claude 内置别名，缓存 10 分钟），模型名可下拉可手填；新增按阶段 `effort`（claude/agy `--effort`，codex `-c model_reasoning_effort`）。
 - **每轮完整提示词可查看**：AI 执行时提示词落盘 `data/logs/task-*-*-*.prompt.md`，执行记录与模块栏新增「提示词」按钮（`GET /api/tasks/{id}/runs/{run_id}/prompt`）；`MR_FIX_STARTED` 事件附带用户补充说明。
 - **MR 核实分流标签点击筛选**：「建议改 / 建议不改 / 需问产品」点击只看该类，隐藏项勾选状态保留。
 - 新增 `AGENTS.md`（`CLAUDE.md` 引用）。
+
+### Changed
+- **顶部页签各管各的内容**：AI 套餐额度改为标题栏下一行的常驻单行概览（不再折叠，悬停 pill 看各窗口剩余与重置时间），所有页签可见；KPI 卡片、仓库池总览和顶部任务按钮（禅道待办 / 仓库池详情 / 刷新 / 手工录单）只在「任务工作台」显示。
+- 定时任务列表按状态排序：生效在前、已暂停沉底（同状态保持 crontab 原顺序）。
 
 ## [0.4.0] - 2026-12-15
 

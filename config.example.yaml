@@ -149,7 +149,10 @@ cron_admin:
   backup_dir: "data/crontab-backups"
   run_log_dir: "data/cron-runs"
   log_tail_lines: 3
-  # 自然语言改 crontab 的 AI（仅用户主动提问时调用，只读，结果需人工确认 diff 才写入）
+  ai_run_dir: "data/cron-ai-runs"
+  # 除 HOME 外，AI 执行时还允许修改脚本的目录
+  ai_allowed_roots: []
+  # 单条任务 AI「分析给建议」（只读，仅点按钮时调用）
   ai:
     engine: claude
     model: sonnet
@@ -157,6 +160,15 @@ cron_admin:
     timeout_sec: 240
     readonly: true
     allowed_tools: "Read,Grep,Glob"
+  # 单条任务 AI「确认执行并自测」：只改 crontab 工作副本 + 确认的脚本（执行前备份、可回滚）
+  # 建议用 claude：allowed_tools 白名单会生效（不写则默认只允许编辑已有文件 + 语法检查类命令）
+  ai_exec:
+    engine: claude
+    model: sonnet
+    effort: medium
+    timeout_sec: 900
+    readonly: false
+    max_tool_calls: 60
 
 # 按流水线阶段配置默认 AI 引擎（可选: claude | agy | codex | mock）
 engines:

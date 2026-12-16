@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TB
   subgraph UI["交互入口层（双端等效控制）"]
-    WEB["Web 控制台 (web/index.html + app.js)\nSSE 实时轨迹 · 双闸门审批 · 贴图回复"]
+    WEB["Web 控制台 (web/index.html + app.js + cron.js)\n任务工作台 · 流转图 · 定时任务 三页签\nSSE 实时轨迹 · 双闸门审批 · 贴图回复"]
     READER["极简全文阅读页\nGET /api/tasks/{id}/docs/{kind}"]
     DT_GRP["钉钉专属控制群\n左侧自定义机器人 Webhook 回复\n右侧用户指令/引用/贴图"]
   end
@@ -20,6 +20,7 @@ flowchart TB
     DB[("SQLite 数据库\ndata/mt_pipeline.db\n6 张核心表")]
     POLLERS["0 AI 额度后台常驻轮询线程\n• DingTalkControlPoller (15s)\n• ProductQAPoller (5m)\n• MrWatchPoller (5m)"]
     QUOTA["AI 套餐额度缓存\nQuotaService (只读)"]
+    CRON["定时任务工作台\ncron_admin.py + cron_ai.py\n备份 · diff 确认 · AI 分析/执行/回滚"]
   end
 
   subgraph EXEC["编排与执行层（进程内后台线程 + 无头子进程）"]
@@ -35,6 +36,7 @@ flowchart TB
     GL["GitLab / mr-create.sh\n干跑预检 / 提 MR / 拉评审评论"]
     DWS["钉钉 dws-wrapper + Webhook\n群消息拉取 / 截图下载 / 产品群沟通"]
     CLIS["本地 AI CLI\nclaude · agy · codex"]
+    CRONTAB["当前用户 crontab\ncrontab -l / crontab <file>"]
   end
 
   WEB <-->|HTTP / SSE| API
@@ -44,6 +46,9 @@ flowchart TB
   API --> DB
   API --> RUNNER
   API --> QUOTA
+  API --> CRON
+  CRON --> CRONTAB
+  CRON --> CLIS
   API --> BUS
   BUS --> WEB
 
@@ -176,9 +181,10 @@ sequenceDiagram
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`）与后台监控（失败/排查、超时未打卡控制群告警） |
 | `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播、每轮提示词文件路径 |
-| `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）、AI 自然语言建议（只读，结果走同一 diff 确认）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |
-| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`、9 节点点击直达视图、全生命周期流程流转图页签、待确认问题逐条分流拍板、引擎/预算一体弹窗） |
-| `web/static/cron.js` | 「⏰ 定时任务」页签前端（依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具） |
+| `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |
+| `mt_pipeline/cron_ai.py` | 定时任务单条 AI 助手：分析给建议（只读引擎 `cron_admin.ai`）→ 用户编辑计划与可改文件清单 → 后台执行（`cron_admin.ai_exec`，claude 工具白名单：只编辑已有文件 + 语法检查类命令）→ 校验 crontab 工作副本并经 `CronAdmin.apply` 安装 → 脚本/crontab diff、计划外变动提示、一键回滚；同一时间只允许一个执行任务；`/api/cron/ai*` 路由 |
+| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🗺️ 任务流程流转图 / ⏰ 定时任务」三页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；9 节点点击直达视图、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
+| `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |
 
 ---
 
@@ -194,6 +200,7 @@ mt/
 │   ├── server.log                   # uvicorn 运行日志
 │   ├── crontab-backups/<时间戳>.txt  # 定时任务工作台每次写入前的 crontab 备份
 │   ├── cron-runs/<时间戳>-L<行号>.log  # 「立即执行」输出
+│   ├── cron-ai-runs/<任务id>/         # 单条任务 AI 执行：state.json、prompt.md、engine.log、crontab 工作副本、backup/
 │   └── logs/
 │       ├── task-{id}-{stage}-{run}.log           # 引擎原始 stdout/stderr 日志
 │       ├── task-{id}-{stage}-{run}.events.jsonl  # 结构化实时轨迹事件

@@ -4,9 +4,8 @@
 1. 只管当前用户 crontab，不碰 /etc/cron.d、systemd timer。
 2. 解析 → 渲染逐行保留原文（环境变量、注释、解析不了的行原样 round-trip），只改目标行。
 3. 所有写入都走「预览 diff → 用户确认 → 备份当前 crontab → crontab <新文件>」，并用 base_hash 防并发覆盖。
-4. AI 自然语言建议只读：把当前 crontab + 用户一句话交给引擎，解析回完整新 crontab，再走同一套 diff 确认。
-   日常查看 0 AI 额度，只有用户主动提问时才调用。
-5. crontab 读写、AI 调用、时钟都可注入，测试不碰真实 crontab / AI CLI。
+4. 单条任务的 AI 分析/执行/回滚在 cron_ai.py，crontab 改动同样经本模块 apply（备份 + base_hash）。
+5. crontab 读写、时钟、进程启动都可注入，测试不碰真实 crontab / AI CLI。
 """
 
 from __future__ import annotations
@@ -27,8 +26,7 @@ from croniter import croniter
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .config import AppConfig, StageEngineConfig
-from .engines import _extract_engine_text, build_engine_command
+from .config import AppConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -41,7 +39,6 @@ FIELD_TOKEN_RE = re.compile(r"^[0-9A-Za-z*/,\-]+$")
 PAUSE_PREFIX_RE = re.compile(r"^\s*#\s*")
 # 重定向目标：`>> file`、`> file`、`2>> file`；`2>&1` 因目标以 & 开头不会命中
 REDIRECT_RE = re.compile(r"(?:^|[\s;])\d?>>?\s*([^\s;&|<>]+)")
-CRONTAB_BLOCK_RE = re.compile(r"```crontab[ \t]*\r?\n([\s\S]*?)```", re.IGNORECASE)
 
 LOG_TAIL_READ_BYTES = 64 * 1024
 MAX_LINE_CHARS = 500
@@ -481,52 +478,6 @@ class CrontabBackend:
             raise CronAdminError(f"crontab 拒绝安装: {(r.stderr or r.stdout or '').strip()}")
 
 
-AiRunner = Callable[[StageEngineConfig, str, Path], str]
-
-
-def default_ai_runner(engine_cfg: StageEngineConfig, prompt: str, cwd: Path) -> str:
-    eng = (engine_cfg.engine or "claude").strip().lower()
-    if eng == "mock":
-        m = re.search(r"```crontab\n([\s\S]*?)```", prompt)
-        return "mock 引擎：未做修改。\n\n```crontab\n" + (m.group(1) if m else "") + "```\n"
-    cmd_info = build_engine_command(engine_cfg, prompt=prompt, cwd=cwd, add_dirs=[])
-    try:
-        r = subprocess.run(
-            cmd_info.cmd,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=max(30, int(engine_cfg.timeout_sec or 240)),
-        )
-    except FileNotFoundError as exc:
-        raise CronAdminError(f"未找到引擎可执行文件: {cmd_info.cmd[0]}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise CronAdminError(f"AI 超时（{engine_cfg.timeout_sec}s）") from exc
-    text = _extract_engine_text(cmd_info.engine, r.stdout)
-    if not CRONTAB_BLOCK_RE.search(text or "") and CRONTAB_BLOCK_RE.search(r.stdout or ""):
-        text = r.stdout
-    if r.returncode != 0 and not CRONTAB_BLOCK_RE.search(text or ""):
-        tail = (r.stderr or text or "").strip()[-400:]
-        raise CronAdminError(f"AI 引擎退出码 {r.returncode}: {tail}")
-    return text
-
-
-def build_ai_prompt(current: str, request: str) -> str:
-    return (
-        "你是 Linux crontab 助手。下面是当前用户的完整 crontab 原文：\n\n"
-        "```crontab\n" + current + "```\n\n"
-        "用户需求：" + request.strip() + "\n\n"
-        "规则：\n"
-        "1. 只做用户要求的改动；其他行（环境变量、注释、已暂停任务、空行）逐字保留、顺序不变。\n"
-        "2. 暂停任务 = 在行首加 \"# \"；恢复 = 去掉行首注释符。新增任务要在上方加一行中文 # 注释说明用途。\n"
-        "3. 不要执行命令、不要修改任何文件，只输出文本。可以只读查看脚本内容帮助理解。\n"
-        "4. 如果用户只是提问或需求不明确/不应修改，直接回答或说明原因，并原样输出当前 crontab。\n"
-        "输出格式：先用 3～8 行中文说明改了什么、为什么、有什么副作用要注意；"
-        "最后输出一个 ```crontab 代码块，内容是修改后的完整 crontab。\n"
-    )
-
-
 # ---------------------------------------------------------------------------
 # 服务
 # ---------------------------------------------------------------------------
@@ -559,8 +510,6 @@ class CronAdmin:
         backend: Optional[CrontabBackend] = None,
         backup_dir: Path,
         run_log_dir: Path,
-        ai_engine: Optional[StageEngineConfig] = None,
-        ai_runner: Optional[AiRunner] = None,
         clock: Optional[Callable[[], datetime]] = None,
         log_tail_lines: int = 3,
         spawn: Optional[Callable[..., Any]] = None,
@@ -568,11 +517,6 @@ class CronAdmin:
         self.backend = backend or CrontabBackend()
         self.backup_dir = Path(backup_dir)
         self.run_log_dir = Path(run_log_dir)
-        self.ai_engine = ai_engine or StageEngineConfig(
-            engine="claude", model="sonnet", effort="low", timeout_sec=240,
-            readonly=True, allowed_tools="Read,Grep,Glob",
-        )
-        self.ai_runner = ai_runner or default_ai_runner
         self.clock = clock or (lambda: datetime.now().astimezone())
         self.log_tail_lines = max(1, int(log_tail_lines))
         self.spawn = spawn or subprocess.Popen
@@ -590,7 +534,6 @@ class CronAdmin:
         return cls(
             backup_dir=_abs(c.backup_dir),
             run_log_dir=_abs(c.run_log_dir),
-            ai_engine=c.ai,
             log_tail_lines=c.log_tail_lines,
         )
 
@@ -603,6 +546,13 @@ class CronAdmin:
 
     def _home(self, env: Dict[str, str]) -> str:
         return env.get("HOME") or os.path.expanduser("~")
+
+    def describe_title(self, text: str, line: int) -> str:
+        lines = parse_crontab(text)
+        if not (0 <= line < len(lines)) or lines[line].kind != "job":
+            return f"第 {line + 1} 行"
+        start = comment_block_start(lines, line)
+        return _strip_comment(lines[start].raw) if start < line else guess_name(lines[line].command)
 
     def describe_jobs(self, text: str) -> List[Dict[str, Any]]:
         lines = parse_crontab(text)
@@ -663,11 +613,6 @@ class CronAdmin:
             "jobs": self.describe_jobs(text),
             "now": self.clock().strftime("%Y-%m-%d %H:%M:%S"),
             "backup_dir": str(self.backup_dir),
-            "ai": {
-                "engine": self.ai_engine.engine,
-                "model": self.ai_engine.model,
-                "effort": self.ai_engine.effort,
-            },
         }
 
     # ---- 预览 / 写入 ----
@@ -798,30 +743,6 @@ class CronAdmin:
         self._runs = self._runs[-30:]
         return {"ok": True, **rec.status(), "paused": job.paused}
 
-    # ---- AI 建议 ----
-    def ai_suggest(self, base_hash: str, request: str) -> Dict[str, Any]:
-        request = (request or "").strip()
-        if not request:
-            raise ValueError("请先描述你想怎么改")
-        if len(request) > 2000:
-            raise ValueError("描述太长（上限 2000 字）")
-        current = self._read_checked(base_hash)
-        self.run_log_dir.mkdir(parents=True, exist_ok=True)
-        text = self.ai_runner(self.ai_engine, build_ai_prompt(current, request), self.run_log_dir)
-        blocks = CRONTAB_BLOCK_RE.findall(text or "")
-        if not blocks:
-            raise CronAdminError("AI 没有返回 crontab 代码块：" + (text or "").strip()[:300])
-        explanation = CRONTAB_BLOCK_RE.sub("", text).strip()
-        payload = self._preview_payload(current, blocks[-1])
-        payload["explanation"] = explanation
-        payload["engine"] = {
-            "engine": self.ai_engine.engine,
-            "model": self.ai_engine.model,
-            "effort": self.ai_engine.effort,
-        }
-        return payload
-
-
 # ---------------------------------------------------------------------------
 # HTTP 接口
 # ---------------------------------------------------------------------------
@@ -841,11 +762,6 @@ class CronApplyRequest(BaseModel):
 class CronRunRequest(BaseModel):
     base_hash: str
     line: int
-
-
-class CronAiRequest(BaseModel):
-    base_hash: str
-    prompt: str
 
 
 def _http(fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
@@ -881,9 +797,5 @@ def build_cron_router(admin: CronAdmin) -> APIRouter:
     @router.post("/run")
     def cron_run(req: CronRunRequest) -> Dict[str, Any]:
         return _http(lambda: admin.run_now(req.base_hash, req.line))
-
-    @router.post("/ai-suggest")
-    def cron_ai_suggest(req: CronAiRequest) -> Dict[str, Any]:
-        return _http(lambda: admin.ai_suggest(req.base_hash, req.prompt))
 
     return router

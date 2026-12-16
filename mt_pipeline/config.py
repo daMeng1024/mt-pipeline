@@ -15,6 +15,13 @@ DEFAULT_CLAUDE_READONLY_TOOLS = (
     "mcp__*"
 )
 DEFAULT_CLAUDE_WRITE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash,mcp__*"
+# 定时任务 AI 执行：只能编辑已有文件（无 Write）+ 无副作用的检查命令
+DEFAULT_CRON_EXEC_TOOLS = (
+    "Read,Edit,Glob,Grep,"
+    "Bash(bash -n *),Bash(sh -n *),Bash(python3 -m py_compile *),Bash(python -m py_compile *),"
+    "Bash(shellcheck *),Bash(ls *),Bash(cat *),Bash(head *),Bash(tail *),Bash(grep *),"
+    "Bash(diff *),Bash(stat *),Bash(file *),Bash(wc *)"
+)
 
 
 class ServerConfig(BaseModel):
@@ -152,12 +159,15 @@ class StageEngineConfig(BaseModel):
 
 
 class CronAdminConfig(BaseModel):
-    """定时任务工作台（当前用户 crontab）。日常查看 0 AI 额度，AI 只在用户主动提问时调用。"""
+    """定时任务工作台（当前用户 crontab）。日常查看 0 AI 额度，AI 只在用户对某条任务主动发起时调用。"""
 
     enabled: bool = True
     backup_dir: str = "data/crontab-backups"  # 每次写入前备份当前 crontab（相对路径按项目根目录）
     run_log_dir: str = "data/cron-runs"  # 「立即执行」的输出日志
     log_tail_lines: int = 3  # 列表里每条任务展示的日志末尾行数
+    ai_run_dir: str = "data/cron-ai-runs"  # 单条任务 AI 执行记录、备份与引擎日志
+    ai_allowed_roots: List[str] = Field(default_factory=list)  # 除 HOME 外 AI 还可修改脚本的目录（如 /mnt/d/agent）
+    # 单条任务「分析给建议」（只读）
     ai: StageEngineConfig = Field(
         default_factory=lambda: StageEngineConfig(
             engine="claude",
@@ -167,6 +177,18 @@ class CronAdminConfig(BaseModel):
             readonly=True,
             allowed_tools="Read,Grep,Glob",
             max_tool_calls=10,
+        )
+    )
+    # 单条任务「确认执行并自测」（可改 crontab 工作副本 + 确认的脚本；claude 时按工具白名单限制）
+    ai_exec: StageEngineConfig = Field(
+        default_factory=lambda: StageEngineConfig(
+            engine="claude",
+            model="sonnet",
+            effort="medium",
+            timeout_sec=900,
+            readonly=False,
+            allowed_tools=DEFAULT_CRON_EXEC_TOOLS,
+            max_tool_calls=60,
         )
     )
 

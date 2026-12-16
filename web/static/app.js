@@ -148,7 +148,6 @@ const state = {
   repoOverviewExpanded: false,
   quotas: null,
   quotasLoading: false,
-  quotaOverviewExpanded: false,
   quotaTimer: null,
   quotaLastLoadedMs: 0,
   sse: null,
@@ -524,16 +523,6 @@ function ensureSelectOption(sel, value, label) {
   }
 }
 
-function toggleQuotaOverview(forceOpen) {
-  state.quotaOverviewExpanded = (typeof forceOpen === 'boolean') ? forceOpen : !state.quotaOverviewExpanded;
-  const body = document.getElementById('quotaOverviewBody');
-  const btn = document.getElementById('btnToggleQuotaOverview');
-  const arr = document.getElementById('quotaOverviewArrow');
-  if (body) body.style.display = state.quotaOverviewExpanded ? '' : 'none';
-  if (btn) btn.textContent = state.quotaOverviewExpanded ? '收起' : '展开';
-  if (arr) arr.textContent = state.quotaOverviewExpanded ? '▾' : '▸';
-}
-
 function scheduleQuotaTimer() {
   if (state.quotaTimer) {
     clearTimeout(state.quotaTimer);
@@ -603,10 +592,7 @@ async function loadQuotas(force = false) {
   } catch (e) {
     const meta = document.getElementById('quotaMetaText');
     if (meta) meta.textContent = `加载失败：${e.message}`;
-    if (!state.quotas) {
-      const body = document.getElementById('quotaOverviewBody');
-      if (body) body.innerHTML = `<div class="quota-grid"><div class="quota-err-note">获取额度失败：${esc(e.message)}</div></div>`;
-    } else if (force) {
+    if (state.quotas && force) {
       toast('刷新额度失败：' + e.message);
     }
   } finally {
@@ -619,10 +605,11 @@ async function loadQuotas(force = false) {
 }
 
 function renderQuotaOverview() {
+  // 额度固定在标题栏下一行：只渲染一行概览 pill，各窗口剩余与重置时间放在鼠标悬停提示里
   const sec = document.getElementById('quotaOverviewSection');
-  const body = document.getElementById('quotaOverviewBody');
   const meta = document.getElementById('quotaMetaText');
-  if (!sec || !body || !meta) return;
+  const strip = document.getElementById('quotaPreviewStrip');
+  if (!sec || !meta || !strip) return;
 
   const data = state.quotas;
   if (!data) return;
@@ -640,99 +627,43 @@ function renderQuotaOverview() {
     : `0 AI 额度 · ${ttlText}`;
 
   const providers = data.providers || [];
-  const previewStrip = document.getElementById('quotaPreviewStrip');
-  if (previewStrip) {
-    previewStrip.innerHTML = providers.map(p => {
-      const name = p.title || p.provider || '';
-      if (!p.ok && !(p.groups || []).length) {
-        return `<span class="ov-pill err" title="${esc(p.error || '异常')}">${esc(name)}: 异常</span>`;
-      }
-      const parts = [];
-      let worst = 'ok';
-      (p.groups || []).forEach(g => {
-        const buckets = g.buckets || [];
-        if (!buckets.length) return;
-        const gLabel = (p.groups || []).length > 1 ? (g.name || '').replace(/模型池$/, '').trim() : '';
-        const bTexts = buckets.map(b => {
-          const rem = Number(b.remaining_pct ?? 0);
-          const st = b.status || (rem < 15 ? 'critical' : (rem < 30 ? 'warn' : 'ok'));
-          if (st === 'critical') worst = 'err';
-          else if (st === 'warn' && worst !== 'err') worst = 'warn';
-          const shortLbl = String(b.label || '').replace('小时窗口', 'h').replace('天窗口', 'd').replace('窗口', '').trim();
-          return `${shortLbl ? shortLbl + ' ' : ''}${Math.round(rem)}%`;
-        });
-        parts.push((gLabel ? `${gLabel} ` : '') + bTexts.join('/'));
-      });
-      if (!p.ok && worst === 'ok') worst = 'warn';
-      return `<span class="ov-pill ${worst}" title="${esc(name + '：' + parts.join(' | '))}"><strong>${esc(name)}</strong> ${esc(parts.join(' · ') || '正常')}</span>`;
-    }).join('');
-  }
   if (!providers.length) {
-    body.innerHTML = '<div class="hint" style="padding:12px 15px;">暂未配置额度提供商</div>';
+    strip.innerHTML = '<span class="muted-sm">暂未配置额度提供商</span>';
     return;
   }
-
-  const cardsHtml = providers.map(p => {
-    const cls = !p.ok ? (p.stale ? 'stale' : 'error') : '';
-    const statusBadge = p.ok
-      ? '<span class="quota-status-badge">正常</span>'
-      : (p.stale
-        ? '<span class="quota-status-badge warn">缓存旧值</span>'
-        : '<span class="quota-status-badge err">异常</span>');
-    const planBadge = p.plan ? `<span class="quota-plan-badge">${esc(p.plan)}</span>` : '';
-
+  strip.innerHTML = providers.map(p => {
+    const name = p.title || p.provider || '';
+    const planText = p.plan ? `（${p.plan}）` : '';
+    if (!p.ok && !(p.groups || []).length) {
+      return `<span class="ov-pill err" title="${esc(name + '：' + (p.error || '异常'))}">${esc(name)}: 异常</span>`;
+    }
+    const parts = [];
+    const tips = [];
+    let worst = 'ok';
     const groups = p.groups || [];
-    const showGroupName = groups.length > 1;
-    const groupsHtml = groups.map(g => {
-      const bucketsHtml = (g.buckets || []).map(b => {
+    groups.forEach(g => {
+      const buckets = g.buckets || [];
+      if (!buckets.length) return;
+      const gLabel = groups.length > 1 ? (g.name || '').replace(/模型池$/, '').trim() : '';
+      const bTexts = buckets.map(b => {
         const rem = Number(b.remaining_pct ?? 0);
-        const used = Number(b.used_pct ?? (100 - rem));
         const st = b.status || (rem < 15 ? 'critical' : (rem < 30 ? 'warn' : 'ok'));
-        const resetParts = [];
-        if (b.reset_at_local) resetParts.push(`重置 ${b.reset_at_local}`);
-        if (b.reset_in_text) {
-          resetParts.push(b.reset_in_text === '满额' || b.reset_in_text === '即将重置' ? b.reset_in_text : `${b.reset_in_text}后`);
-        }
-        const resetText = resetParts.length ? resetParts.join(' · ') : '—';
-        return `
-          <div class="quota-bucket">
-            <div class="quota-bucket-top">
-              <span class="quota-bucket-label">${esc(b.label)}</span>
-              <span class="quota-bucket-pct ${st}">剩余 ${rem.toFixed(1)}%</span>
-            </div>
-            <div class="quota-bar-track">
-              <div class="quota-bar-fill ${st}" style="width:${Math.max(0, Math.min(100, rem))}%"></div>
-            </div>
-            <div class="quota-bucket-sub">
-              <span>已用 ${used.toFixed(1)}%</span>
-              <span>${esc(resetText)}</span>
-            </div>
-          </div>`;
-      }).join('');
-
-      return `
-        <div class="quota-group">
-          ${showGroupName ? `<div class="quota-group-name" title="${esc(g.description || '')}">${esc(g.name)}</div>` : ''}
-          ${bucketsHtml || '<div class="muted-sm">暂无窗口数据</div>'}
-        </div>`;
-    }).join('');
-
-    const errHtml = !p.ok && p.error
-      ? `<div class="${p.stale ? 'quota-stale-note' : 'quota-err-note'}">${p.stale ? '本次刷新失败（已保留旧值）：' : ''}${esc(p.error)}</div>`
-      : '';
-
-    return `
-      <div class="quota-card ${cls}">
-        <div class="quota-card-head">
-          <div class="quota-card-title">${esc(p.title || p.provider)}${planBadge}</div>
-          ${statusBadge}
-        </div>
-        ${groupsHtml}
-        ${errHtml}
-      </div>`;
+        if (st === 'critical') worst = 'err';
+        else if (st === 'warn' && worst !== 'err') worst = 'warn';
+        const shortLbl = String(b.label || '').replace('小时窗口', 'h').replace('天窗口', 'd').replace('窗口', '').trim();
+        const reset = [b.reset_at_local && `重置 ${b.reset_at_local}`, b.reset_in_text].filter(Boolean).join(' · ');
+        tips.push(`${gLabel ? gLabel + ' ' : ''}${b.label || ''} 剩余 ${rem.toFixed(1)}%${reset ? '，' + reset : ''}`);
+        return `${shortLbl ? shortLbl + ' ' : ''}${Math.round(rem)}%`;
+      });
+      parts.push((gLabel ? `${gLabel} ` : '') + bTexts.join('/'));
+    });
+    if (!p.ok) {
+      if (worst === 'ok') worst = 'warn';
+      if (p.error) tips.push(`${p.stale ? '本次刷新失败（保留旧值）：' : ''}${p.error}`);
+    }
+    const title = `${name}${planText}\n${tips.join('\n')}`;
+    return `<span class="ov-pill ${worst}" title="${esc(title)}"><strong>${esc(name)}</strong> ${esc(parts.join(' · ') || '正常')}</span>`;
   }).join('');
-
-  body.innerHTML = `<div class="quota-grid">${cardsHtml}</div>`;
 }
 
 async function loadRepos() {
@@ -3123,6 +3054,10 @@ function switchMainPage(page) {
   if (wb) wb.style.display = state.mainPage === 'workbench' ? '' : 'none';
   if (fm) fm.style.display = state.mainPage === 'flowmap' ? 'block' : 'none';
   if (cp) cp.style.display = state.mainPage === 'cron' ? 'block' : 'none';
+  ['kpiBar', 'repoOverviewSection', 'headerActions'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = state.mainPage === 'workbench' ? '' : 'none';
+  });
   if (state.mainPage === 'flowmap') {
     renderFlowmapPage();
   } else if (state.mainPage === 'cron') {

@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mt_pipeline.config import AppConfig, load_config
 from mt_pipeline.cron_admin import CronAdmin, build_cron_router
+from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
 from mt_pipeline.db import Database
 from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_models import EngineModelCatalog
@@ -268,7 +269,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     # ---------- 定时任务工作台（当前用户 crontab，写入前备份 + diff 确认） ----------
     if cfg.cron_admin.enabled:
-        app.include_router(build_cron_router(CronAdmin.from_config(cfg)))
+        cron_admin = CronAdmin.from_config(cfg)
+        app.include_router(build_cron_router(cron_admin))
+        app.include_router(build_cron_ai_router(CronAiAssistant.from_config(cfg, cron_admin)))
 
     # ---------- 禅道待办池（指派给我的 Bug / Task） ----------
     @app.get("/api/zentao/inbox")

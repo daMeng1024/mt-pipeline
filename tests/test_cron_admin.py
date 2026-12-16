@@ -5,7 +5,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from mt_pipeline.config import AppConfig, StageEngineConfig
+from mt_pipeline.config import AppConfig
 from mt_pipeline.cron_admin import (
     CronAdmin,
     CronOp,
@@ -72,14 +72,12 @@ class FakeProc:
         return None
 
 
-def make_admin(tmp_path, text=SAMPLE, ai_runner=None, spawn=None):
+def make_admin(tmp_path, text=SAMPLE, spawn=None):
     backend = FakeBackend(text)
     admin = CronAdmin(
         backend=backend,
         backup_dir=tmp_path / "backups",
         run_log_dir=tmp_path / "runs",
-        ai_engine=StageEngineConfig(engine="mock"),
-        ai_runner=ai_runner,
         clock=lambda: FIXED_NOW,
         spawn=spawn,
     )
@@ -253,36 +251,11 @@ def test_api_run_now_uses_crontab_env_and_detaches(tmp_path):
     assert lg["manual_run"]["pid"] == 4321 and "watch.py" in "".join(lg["manual_run"]["lines"])
 
 
-def test_api_ai_suggest_returns_diff_without_writing(tmp_path):
-    seen = {}
-
-    def fake_ai(engine_cfg, prompt, cwd):
-        seen["prompt"] = prompt
-        new = SAMPLE.replace("*/30 * * * *", "0 * * * *")
-        return "把上新监控改成每小时一次。\n\n```crontab\n" + new + "```\n"
-
-    admin, backend = make_admin(tmp_path, ai_runner=fake_ai)
-    client = make_client(admin)
-    r = client.post("/api/cron/ai-suggest", json={"base_hash": text_hash(SAMPLE), "prompt": "上新监控改成每小时"}).json()
-    assert "上新监控改成每小时" in seen["prompt"] and SAMPLE in seen["prompt"]
-    assert r["explanation"] == "把上新监控改成每小时一次。"
-    assert "+0 * * * *" in r["diff"] and r["errors"] == []
-    assert backend.writes == []
-
-
-def test_api_ai_suggest_mock_engine_and_bad_output(tmp_path):
-    admin, _ = make_admin(tmp_path)  # 默认 runner + mock 引擎：原样返回
-    client = make_client(admin)
-    r = client.post("/api/cron/ai-suggest", json={"base_hash": text_hash(SAMPLE), "prompt": "看看"}).json()
-    assert r["changed"] is False
-
-    admin2, _ = make_admin(tmp_path, ai_runner=lambda *a: "我不知道")
-    r2 = make_client(admin2).post("/api/cron/ai-suggest", json={"base_hash": text_hash(SAMPLE), "prompt": "x"})
-    assert r2.status_code == 502
-
-
 def test_config_defaults():
     cfg = AppConfig()
     assert cfg.cron_admin.enabled
     assert cfg.cron_admin.ai.engine == "claude" and cfg.cron_admin.ai.effort == "low"
     assert cfg.cron_admin.ai.readonly
+    ex = cfg.cron_admin.ai_exec
+    assert not ex.readonly and ex.effort == "medium"
+    assert "Write" not in ex.allowed_tools.split(",") and "Bash," not in ex.allowed_tools + ","

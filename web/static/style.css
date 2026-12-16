@@ -2015,10 +2015,13 @@ th { background: #f8fafc; color: var(--muted); font-weight: 600; }
 }
 
 /* ---------- 定时任务工作台 ---------- */
-.cron-ai { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 10px; }
-.cron-ai textarea { flex: 1; resize: vertical; }
-.cron-ai-side { width: 260px; flex-shrink: 0; }
-.cron-ai-side button { width: 100%; }
+.cron-ai-banner { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; padding: 6px 10px; border-radius: 7px; font-size: 12.5px; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+.cron-ai-target { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; }
+.cron-ai-wait { padding: 18px 0; font-weight: 600; color: var(--primary); }
+.cron-ops .cron-ai-btn { color: #7c3aed; border-color: #ddd6fe; }
+.cron-badge.run { background: #dbeafe; color: #1e40af; }
+.cron-badge.ok { background: #dcfce7; color: #166534; }
+.cron-badge.err { background: #fee2e2; color: #991b1b; }
 .cron-env { margin-bottom: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .cron-env code, .cron-expr { font-family: var(--mono); font-size: 11.5px; background: #f1f5f9; color: #475569; padding: 1px 6px; border-radius: 4px; }
 .cron-table-wrap { overflow-x: auto; margin-bottom: 8px; }
@@ -2051,3 +2054,20 @@ th { background: #f8fafc; color: var(--muted); font-weight: 600; }
 .cron-diff .meta { color: #94a3b8; }
 .cron-log-head { font-weight: 600; font-size: 12.5px; margin: 10px 0 4px; word-break: break-all; }
 pre.cron-log { max-height: 50vh; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+
+/* AI 套餐额度：固定在标题栏下一行的单行概览 */
+.quota-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 20px;
+  background: #fff;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.quota-strip-label { font-weight: 600; color: #334155; white-space: nowrap; }
+.quota-strip .overview-preview-strip { flex: 1 1 420px; min-width: 0; }
+.quota-strip .ov-pill { max-width: 100%; white-space: normal; }
+.quota-strip-actions { display: flex; gap: 8px; align-items: center; margin-left: auto; }
+.quota-strip .ov-pill { cursor: help; }

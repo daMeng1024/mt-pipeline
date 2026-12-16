@@ -4,8 +4,7 @@
 const cronState = {
   snap: null,
   loading: false,
-  aiBusy: false,
-  aiText: '',
+  ai: { line: null, request: '', plan: '', files: [], warnings: [], view: '', jobId: null, job: null, poll: null, info: null },
   pending: null, // { base_hash, new_text }
   editLine: null, // null=新增；数字=编辑该行
 };
@@ -33,6 +32,7 @@ async function loadCronPage() {
   cronState.loading = true;
   try {
     cronState.snap = await api('/api/cron');
+    cronAiRefreshInfo();
   } catch (e) {
     el.innerHTML = `<div class="flowmap-shell"><div class="cron-error">读取 crontab 失败：${esc(e.message)}</div></div>`;
     return;
@@ -68,10 +68,9 @@ function renderCronPage() {
   const el = document.getElementById('cronPage');
   const s = cronState.snap;
   if (!el || !s) return;
-  const jobs = s.jobs || [];
+  // 生效任务排前、暂停的沉底；同状态内保持 crontab 原顺序
+  const jobs = [...(s.jobs || [])].sort((a, b) => (a.paused - b.paused) || (a.line - b.line));
   const active = jobs.filter(j => !j.paused).length;
-  const ai = s.ai || {};
-  const aiLabel = [ai.engine, ai.model, ai.effort && `强度 ${ai.effort}`].filter(Boolean).join(' / ');
 
   const rows = jobs.map(j => {
     const notes = (j.notes || []).map(n => `<div class="hint">${esc(n)}</div>`).join('');
@@ -84,6 +83,7 @@ function renderCronPage() {
           ${j.next_run ? `<div class="cron-next">下次 ${esc(j.next_run)}<br><span class="hint">${esc(cronRel(j.next_run_ts))}</span></div>` : '<div class="hint">暂停中，不会运行</div>'}</td>
         <td class="cron-last">${renderCronLastRun(j)}</td>
         <td class="cron-ops">
+          <button class="mini-btn cron-ai-btn" onclick="cronAiOpen(${j.line})" title="描述想怎么改，AI 分析给建议，确认后执行并自测">🤖 AI</button>
           <button class="mini-btn" onclick="cronToggle(${j.line})">${j.paused ? '▶ 恢复' : '⏸ 暂停'}</button>
           <button class="mini-btn" onclick="cronOpenEdit(${j.line})">✏️ 编辑</button>
           <button class="mini-btn" onclick="cronShowLog(${j.line})">📄 日志</button>
@@ -104,17 +104,10 @@ function renderCronPage() {
         <div class="row" style="gap:8px;">
           <button class="mini-btn" onclick="loadCronPage()">刷新</button>
           <button class="mini-btn" onclick="cronShowRaw()">查看原文</button>
-          <button class="mini-btn primary" onclick="cronOpenEdit(null)">+ 新增任务</button>
+          <button class="mini-btn primary" onclick="cronAiOpen(null)">+ 新增任务</button>
         </div>
       </div>
-      <div class="cron-ai">
-        <textarea id="cronAiInput" rows="2" placeholder="用一句话描述想怎么改，例如：把链家监控改到每天 10 点；暂停内购清仓监控；哪些任务会推消息？"
-          oninput="cronState.aiText=this.value">${esc(cronState.aiText)}</textarea>
-        <div class="cron-ai-side">
-          <button class="primary" id="cronAiBtn" onclick="cronAiSuggest()" ${cronState.aiBusy ? 'disabled' : ''}>${cronState.aiBusy ? 'AI 思考中…' : '🤖 AI 生成建议'}</button>
-          <div class="hint">${esc(aiLabel)} · 只读 · 点按钮才消耗额度，确认 diff 后才写入</div>
-        </div>
-      </div>
+      ${cronAiBannerHtml()}
       <div class="cron-env">${(s.env || []).map(e => `<code>${esc(e)}</code>`).join(' ')}</div>
       ${unknown}
       <div class="cron-table-wrap">
@@ -303,27 +296,253 @@ function cronShowRaw() {
   cronModal('crontab 原文（只读）', `<pre class="doc-view cron-log">${esc(s.text)}</pre>`);
 }
 
-async function cronAiSuggest() {
-  const input = document.getElementById('cronAiInput');
-  const prompt = (input ? input.value : cronState.aiText).trim();
-  cronState.aiText = prompt;
-  if (!prompt) {
-    toast('先写一句你想怎么改');
+// ---------------------------------------------------------------------------
+// 单条任务 AI：描述需求 → 分析给建议（只读）→ 编辑计划 → 确认执行并自测 → diff / 一键回滚
+// ---------------------------------------------------------------------------
+
+const CRON_AI_STATUS = {
+  running: ['执行中', 'run'],
+  succeeded: ['已完成', 'ok'],
+  failed: ['有问题', 'err'],
+  rolled_back: ['已回滚', 'off'],
+  interrupted: ['已中断（mt 重启）', 'err'],
+};
+
+function cronEngineLabel(e) {
+  if (!e) return '';
+  return [e.engine, e.model, e.effort && `强度 ${e.effort}`].filter(Boolean).join(' / ');
+}
+
+async function cronAiRefreshInfo() {
+  try {
+    const info = await api('/api/cron/ai');
+    cronState.ai.info = info;
+    const running = (info.jobs || []).find(j => j.status === 'running');
+    if (running && !cronState.ai.poll) {
+      cronState.ai.jobId = running.id;
+      cronAiStartPoll();
+    }
+    renderCronPage();
+  } catch (_) { /* AI 信息拿不到不影响列表 */ }
+}
+
+function cronAiBannerHtml() {
+  const job = cronState.ai.job;
+  if (!job || job.status !== 'running') return '';
+  return `<div class="cron-ai-banner">🤖 AI 正在处理「${esc(job.title)}」… <button class="mini-btn" onclick="cronAiShowJob()">查看进度</button></div>`;
+}
+
+function cronAiTargetHtml(line) {
+  if (line === null) return '<div class="cron-ai-target"><b>新增定时任务</b></div>';
+  const j = cronJob(line);
+  if (!j) return '';
+  return `<div class="cron-ai-target"><b>${esc(j.title)}</b> <span class="hint">${esc(j.schedule_text)} · ${j.paused ? '已暂停' : '生效'}</span>
+    <code class="cron-cmd">${esc(j.command)}</code></div>`;
+}
+
+function cronAiOpen(line) {
+  const ai = cronState.ai;
+  if (ai.job && ai.job.status === 'running') {
+    toast('已有 AI 执行任务在跑，先看进度');
+    cronAiShowJob();
     return;
   }
-  if (!cronState.snap || cronState.aiBusy) return;
-  cronState.aiBusy = true;
-  renderCronPage();
+  if (ai.line !== line || ai.view === 'job') {
+    Object.assign(ai, { line, request: '', plan: '', files: [], warnings: [], analyzeEngine: null });
+  }
+  cronAiRenderAsk();
+}
+
+function cronAiRenderAsk() {
+  const ai = cronState.ai;
+  ai.view = 'ask';
+  const engines = ai.info ? `分析：${esc(cronEngineLabel(ai.info.analyze))}；执行：${esc(cronEngineLabel(ai.info.exec))}` : '';
+  const manual = ai.line === null
+    ? '<div class="hint">也可以 <a href="javascript:void(0)" onclick="cronOpenEdit(null)">手动填写调度和命令</a>。</div>'
+    : '';
+  const body = `
+    ${cronAiTargetHtml(ai.line)}
+    <div class="form-field">
+      <label>想怎么改？</label>
+      <textarea id="cronAiReq" rows="4" placeholder="例如：改成每天 10 点跑；失败时也推一条消息；换成用 agy 跑">${esc(ai.request)}</textarea>
+      <div class="hint">第一步只读分析、不改任何东西（${engines}）。</div>
+      ${manual}
+    </div>`;
+  const foot = `
+    <button onclick="closeModal('cronModal')">取消</button>
+    <button class="primary" onclick="cronAiAnalyze()">分析给建议</button>`;
+  cronModal('🤖 AI 改定时任务', body, foot);
+  setTimeout(() => document.getElementById('cronAiReq')?.focus(), 30);
+}
+
+async function cronAiAnalyze() {
+  const ai = cronState.ai;
+  const req = (document.getElementById('cronAiReq')?.value || ai.request || '').trim();
+  if (!req) { toast('先写一句你想怎么改'); return; }
+  ai.request = req;
+  ai.view = 'analyzing';
+  cronModal('🤖 AI 改定时任务', `${cronAiTargetHtml(ai.line)}
+    <div class="cron-ai-wait">AI 分析中（只读，通常 1～3 分钟）…</div>
+    <div class="hint">需求：${esc(req)}</div>`, '<button onclick="closeModal(\'cronModal\')">后台等待</button>');
   try {
-    const pv = await api('/api/cron/ai-suggest', {
+    const r = await api('/api/cron/ai/analyze', {
       method: 'POST',
-      body: JSON.stringify({ base_hash: cronState.snap.hash, prompt }),
+      body: JSON.stringify({ base_hash: cronState.snap.hash, line: ai.line, request: req }),
     });
-    cronShowPreview('🤖 AI 改动建议（确认后才写入）', pv, pv.explanation || '');
+    Object.assign(ai, { plan: r.plan || '', files: r.files || [], warnings: r.warnings || [], analyzeEngine: r.engine });
+    cronAiRenderPlan();
   } catch (e) {
-    cronHandleError(e, 'AI 建议失败');
-  } finally {
-    cronState.aiBusy = false;
+    cronHandleError(e, 'AI 分析失败');
+    cronAiRenderAsk();
+  }
+}
+
+function cronAiRenderPlan() {
+  const ai = cronState.ai;
+  ai.view = 'plan';
+  const warns = (ai.warnings || []).map(w => `<div class="cron-warn">⚠ ${esc(w)}</div>`).join('');
+  const body = `
+    ${cronAiTargetHtml(ai.line)}
+    <div class="hint">需求：${esc(ai.request)}</div>
+    <div class="form-field" style="margin-top:8px;">
+      <label>AI 建议的执行计划（可直接修改，执行 AI 会照这个做）</label>
+      <textarea id="cronAiPlan" class="code-area" style="min-height:300px;">${esc(ai.plan)}</textarea>
+    </div>
+    <div class="form-field">
+      <label>允许 AI 修改的文件（每行一个，必须是已存在的文件；crontab 这一行默认可改）</label>
+      <textarea id="cronAiFiles" class="code-area" style="min-height:70px;" placeholder="不需要改脚本就留空">${esc((ai.files || []).join('\n'))}</textarea>
+      <div class="hint">执行前自动备份 crontab 和这些文件，完成后给 diff，可一键回滚。自测只做无副作用检查（语法检查、读代码和日志），需要真跑的会写在报告里由你点「立即执行」。</div>
+    </div>
+    ${warns}`;
+  const foot = `
+    <button onclick="cronAiSavePlanDraft(); cronAiRenderAsk()">返回改需求</button>
+    <button onclick="cronAiSavePlanDraft(); cronAiAnalyze()">重新分析</button>
+    <button class="primary" onclick="cronAiExecute()">确认执行并自测</button>`;
+  cronModal('🤖 AI 执行计划（可编辑）', body, foot);
+}
+
+function cronAiSavePlanDraft() {
+  const ai = cronState.ai;
+  const plan = document.getElementById('cronAiPlan');
+  const files = document.getElementById('cronAiFiles');
+  if (plan) ai.plan = plan.value;
+  if (files) ai.files = files.value.split('\n').map(x => x.trim()).filter(Boolean);
+}
+
+async function cronAiExecute() {
+  cronAiSavePlanDraft();
+  const ai = cronState.ai;
+  if (!ai.plan.trim()) { toast('执行计划不能为空'); return; }
+  const target = ai.line === null ? '新增一条任务' : `「${cronJob(ai.line)?.title || ''}」`;
+  const fileText = ai.files.length ? ai.files.join('\n') : '（不改脚本）';
+  const engine = ai.info ? cronEngineLabel(ai.info.exec) : '';
+  if (!confirm(`确认让 AI（${engine}）按计划修改${target}？\n\n可改范围：crontab 这一行 +\n${fileText}\n\n执行前会自动备份，完成后可一键回滚。`)) return;
+  try {
+    const job = await api('/api/cron/ai/execute', {
+      method: 'POST',
+      body: JSON.stringify({ base_hash: cronState.snap.hash, line: ai.line, request: ai.request, plan: ai.plan, files: ai.files }),
+    });
+    ai.jobId = job.id;
+    ai.job = job;
+    cronAiShowJob();
+    cronAiStartPoll();
     renderCronPage();
+  } catch (e) {
+    cronHandleError(e, '启动执行失败');
+  }
+}
+
+function cronAiStartPoll() {
+  const ai = cronState.ai;
+  if (ai.poll) clearInterval(ai.poll);
+  const tick = async () => {
+    if (!ai.jobId) return;
+    try {
+      const job = await api(`/api/cron/ai/jobs/${encodeURIComponent(ai.jobId)}`);
+      const wasRunning = ai.job && ai.job.status === 'running';
+      ai.job = job;
+      if (ai.view === 'job' && document.getElementById('cronModal').classList.contains('open')) cronAiRenderJob();
+      if (job.status !== 'running') {
+        clearInterval(ai.poll);
+        ai.poll = null;
+        if (wasRunning) {
+          toast(`AI 执行${(CRON_AI_STATUS[job.status] || [job.status])[0]}：${job.title}`);
+          loadCronPage();
+        }
+      }
+      renderCronPage();
+    } catch (_) { /* 下一轮再试 */ }
+  };
+  ai.poll = setInterval(tick, 2000);
+  tick();
+}
+
+function cronAiShowJob() {
+  if (!cronState.ai.job) return;
+  cronAiRenderJob();
+}
+
+function cronAiRenderJob() {
+  const ai = cronState.ai;
+  const job = ai.job;
+  if (!job) return;
+  ai.view = 'job';
+  const [stText, stCls] = CRON_AI_STATUS[job.status] || [job.status, ''];
+  const parts = [
+    `<div class="row" style="gap:8px;margin-bottom:8px;"><span class="cron-badge ${stCls}">${esc(stText)}</span>
+      <b>${esc(job.title)}</b><span class="hint">开始 ${esc(job.created_at)}${job.finished_at ? ` · 结束 ${esc(job.finished_at)}` : ''} · ${esc(cronEngineLabel(job.engine))}</span></div>`,
+  ];
+  if (job.error) parts.push(`<div class="cron-error">${esc(job.error)}</div>`);
+  if (job.status !== 'running') {
+    if (job.report) parts.push(`<div class="cron-explain">${renderMarkdown(job.report)}</div>`);
+    const c = job.crontab || {};
+    parts.push('<div class="cron-log-head">crontab</div>');
+    if (c.error) parts.push(`<div class="cron-error">✖ ${esc(c.error)}</div>`);
+    (c.warnings || []).forEach(w => parts.push(`<div class="cron-warn">⚠ ${esc(w)}</div>`));
+    if (c.changed) {
+      parts.push(`<div class="hint">${c.applied ? '✅ 已校验并安装' : '未安装'}</div>`);
+      parts.push(renderCronDiff(c.diff));
+    } else {
+      parts.push('<div class="hint">没有改动</div>');
+    }
+    (job.file_diffs || []).forEach(f => {
+      parts.push(`<div class="cron-log-head">${esc(f.path)}</div>`);
+      parts.push(f.changed ? renderCronDiff(f.diff) : '<div class="hint">没有改动</div>');
+    });
+    (job.extra_changes || []).forEach(x => parts.push(`<div class="cron-warn">⚠ ${esc(x)}（计划外，回滚不会处理）</div>`));
+    if (job.rollback) {
+      parts.push(`<div class="cron-warn">已于 ${esc(job.rollback.at)} 回滚：文件 ${esc((job.rollback.files || []).length)} 个${job.rollback.crontab ? '，crontab 已恢复' : ''}</div>`);
+    }
+  }
+  const logs = (job.log_lines || []).join('\n');
+  parts.push(`<details class="details-box" ${job.status === 'running' ? 'open' : ''}><summary>执行过程（${(job.log_lines || []).length} 条）</summary>
+    <pre class="doc-view cron-log" id="cronAiLog">${esc(logs) || '（等待 AI 输出…）'}</pre></details>`);
+  if (job.status !== 'running') {
+    parts.push(`<details class="details-box"><summary>执行计划</summary><pre class="doc-view cron-log">${esc(job.plan)}</pre></details>`);
+  }
+
+  const changed = (job.crontab && job.crontab.applied) || (job.file_diffs || []).some(f => f.changed);
+  let foot = '<button onclick="closeModal(\'cronModal\')">关闭</button>';
+  if (job.status === 'running') {
+    foot = '<button onclick="closeModal(\'cronModal\')">后台运行，先关闭</button>';
+  } else if (job.status !== 'rolled_back' && changed) {
+    foot = `<button class="danger" onclick="cronAiRollback()">回滚本次改动</button>${foot}`;
+  }
+  cronModal(job.status === 'running' ? '🤖 AI 执行中…' : '🤖 AI 执行结果', parts.join(''), foot);
+  const pre = document.getElementById('cronAiLog');
+  if (pre) pre.scrollTop = pre.scrollHeight;
+}
+
+async function cronAiRollback() {
+  const job = cronState.ai.job;
+  if (!job) return;
+  if (!confirm(`确认回滚「${job.title}」这次 AI 改动？\n会把脚本恢复到执行前的备份；crontab 若已安装也恢复到执行前（期间别处对 crontab 的改动会被覆盖）。`)) return;
+  try {
+    cronState.ai.job = await api(`/api/cron/ai/jobs/${encodeURIComponent(job.id)}/rollback`, { method: 'POST' });
+    cronAiRenderJob();
+    toast('已回滚');
+    loadCronPage();
+  } catch (e) {
+    cronHandleError(e, '回滚失败');
   }
 }
