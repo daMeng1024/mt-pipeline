@@ -116,6 +116,7 @@ class PipelineBehaviorConfig(BaseModel):
     max_task_cost_usd: float = 8.0  # 单任务跨阶段总预算硬上限（0 表示不限）
     plan_chat_fresh_hint_rounds: int = 3  # 闸门 A 续聊超过 N 轮在页面提示建议开新会话
     proof_of_work_strict: bool = False  # 默认软门禁：红/黄灯置顶展示，可勾选理由强制放行
+    selftest_stall_alert_min: int = 5  # 自动自测超过 N 分钟未打卡即控制群告警「可能卡住」（0 关闭）
 
 
 class GitConfig(BaseModel):

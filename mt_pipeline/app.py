@@ -453,6 +453,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 ctx.config.paths.agent_workspace_root, task["workspace_dir"]
             )
             artifacts = ws.snapshot_artifacts()
+            if artifacts.get("selftest_progress"):
+                artifacts["selftest_progress"]["stall_alert_min"] = (
+                    ctx.config.pipeline.selftest_stall_alert_min
+                )
             proof_of_work = evaluate_proof_of_work(task, ws)
 
         changed_files = []

@@ -154,6 +154,10 @@ class TaskWorkspace:
         return self.docs_dir / "selftest-report.md"
 
     @property
+    def selftest_progress_path(self) -> Path:
+        return self.docs_dir / "selftest-progress.json"
+
+    @property
     def review_report_path(self) -> Path:
         return self.docs_dir / "code-review.md"
 
@@ -329,6 +333,14 @@ class TaskWorkspace:
         self.write_text(self.mr_draft_md_path, self.render_mr_draft_markdown(merged))
         return merged
 
+    def read_selftest_progress(self) -> Optional[Dict[str, Any]]:
+        from mt_pipeline.selftest_progress import load_progress, summarize
+
+        data = load_progress(self.selftest_progress_path)
+        if data is None:
+            return None
+        return {**data, "summary": summarize(data)}
+
     def snapshot_artifacts(self) -> Dict[str, Any]:
         return {
             "workspace_dir": str(self.dir),
@@ -338,6 +350,7 @@ class TaskWorkspace:
             "implement_report_md": self.read_text(self.implement_report_path),
             "build_test_report_md": self.read_text(self.build_test_report_path),
             "selftest_report_md": self.read_text(self.selftest_report_path),
+            "selftest_progress": self.read_selftest_progress(),
             "review_report_md": self.read_text(self.review_report_path),
             "mr_triage_md": self.read_text(self.mr_triage_path),
             "mr_draft": self.read_mr_draft(),

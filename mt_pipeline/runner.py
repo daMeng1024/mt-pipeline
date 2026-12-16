@@ -77,6 +77,7 @@ from mt_pipeline.repo_pool import (
     build_branch_name,
     list_changed_relative_paths,
 )
+from mt_pipeline.selftest_progress import STATUS_LABELS, SelftestProgressWatcher
 from mt_pipeline.trace import TaskEventBus, TraceWriter
 from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline.zentao import (
@@ -2474,6 +2475,73 @@ class PipelineRunner:
                 f"[build_test] {gate_res.summary}（已自动修复 {max_fixes} 轮仍未通过，请查看 build-test-report.md 或点击终端接管）"
             )
 
+    def _start_selftest_progress_watcher(
+        self, task_id: int, task: Dict[str, Any], ws: TaskWorkspace
+    ) -> SelftestProgressWatcher:
+        """自动自测期间监控打卡文件：变化推看板摘要；失败/排查/超时未打卡发控制群。"""
+        path = ws.selftest_progress_path
+        if path.exists():
+            # 重跑自测时旧进度另存，避免旧的失败状态被误报
+            try:
+                path.replace(path.with_name("selftest-progress.prev.json"))
+            except OSError:
+                pass
+        head = f"#{task.get('zentao_id', '')} {task.get('title', '')}".strip()
+        task_url = self._task_url(task_id)
+
+        def _on_change(line: str, summary: Dict[str, Any]) -> None:
+            self.bus.publish(
+                task_id,
+                "selftest_progress",
+                {"stage": "selftest", "summary": line, "progress": summary},
+            )
+
+        def _on_alert(kind: str, payload: Dict[str, Any]) -> None:
+            s = payload.get("summary") or {}
+            prog = f"进度 {s.get('done', 0)}/{s.get('total', 0)}"
+            if kind == "item":
+                it = payload.get("item") or {}
+                st = it.get("status", "")
+                label = "失败" if st == "fail" else "排查中"
+                title = f"【自测{label}】{head}"
+                text = (
+                    f"{title}\n检查点 {it.get('id', '')}「{it.get('title', '')}」{label}"
+                    + (f"：{it.get('note')}" if it.get("note") else "")
+                    + f"\n{prog}\n控制台：{task_url}"
+                )
+                event_type = "SELFTEST_PROGRESS_ALERT"
+            else:
+                cur = s.get("current") or {}
+                title = f"【自测可能卡住】{head}"
+                if payload.get("never_started"):
+                    last = "自测启动后尚未打卡"
+                else:
+                    last = (
+                        f"最后打卡：{cur.get('id', '')} "
+                        f"{STATUS_LABELS.get(cur.get('status', ''), cur.get('status', ''))}"
+                        f"「{cur.get('title', '')}」"
+                        + (f"（{cur.get('note')}）" if cur.get("note") else "")
+                    )
+                text = (
+                    f"{title}\n已 {payload.get('idle_min', 0)} 分钟未打卡，{last}\n"
+                    f"{prog}\n控制台：{task_url}"
+                )
+                event_type = "SELFTEST_PROGRESS_STALL"
+            try:
+                ok, msg, _ = self.notifier.send_to_control_group(text, title=title[:48])
+            except Exception as exc:  # 通知失败不影响自测
+                ok, msg = False, f"控制群发送异常: {exc}"
+            self.db.add_event(task_id, event_type, msg, {"preview": text[:200], "sent": ok})
+
+        watcher = SelftestProgressWatcher(
+            path,
+            stall_alert_min=self.config.pipeline.selftest_stall_alert_min,
+            on_change=_on_change,
+            on_alert=_on_alert,
+        )
+        watcher.start()
+        return watcher
+
     def _stage_selftest(self, task_id: int) -> bool:
         """按 selftest_mode 分流。返回 True 表示任务暂停等待人工自测确认。"""
         task = self.db.get_task(task_id)
@@ -2534,15 +2602,19 @@ class PipelineRunner:
             if ws.selftest_report_path.exists()
             else 0.0
         )
-        run_id, result = self._execute_ai_step(
-            task_id=task_id,
-            stage="selftest",
-            eng_cfg=eng_cfg,
-            prompt=prompt,
-            repo_path=repo_path,
-            task=task,
-            workspace=ws,
-        )
+        watcher = self._start_selftest_progress_watcher(task_id, task, ws)
+        try:
+            run_id, result = self._execute_ai_step(
+                task_id=task_id,
+                stage="selftest",
+                eng_cfg=eng_cfg,
+                prompt=prompt,
+                repo_path=repo_path,
+                task=task,
+                workspace=ws,
+            )
+        finally:
+            watcher.stop()
         after_mtime = (
             ws.selftest_report_path.stat().st_mtime
             if ws.selftest_report_path.exists()

@@ -62,6 +62,8 @@ pipeline:
   plan_chat_fresh_hint_rounds: 3
   # 交付证明（Proof of Work）门禁：false=软门禁（红/黄灯展示，可勾选强制放行）| true=硬门禁
   proof_of_work_strict: false
+  # 自动自测超过 N 分钟未打卡即控制群告警「可能卡住」（0 关闭）
+  selftest_stall_alert_min: 5
 
 mr_watch:
   enabled: true

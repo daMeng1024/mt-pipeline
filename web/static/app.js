@@ -399,6 +399,14 @@ function openSSE(taskId) {
     } catch {}
   });
 
+  es.addEventListener('selftest_progress', (ev) => {
+    try {
+      const p = JSON.parse(ev.data);
+      const el = document.getElementById('selftestProgressHead');
+      if (el && p.summary) el.textContent = `${p.summary}（点刷新看清单）`;
+    } catch {}
+  });
+
   es.addEventListener('progress', (ev) => {
     try {
       const p = JSON.parse(ev.data);
@@ -1150,6 +1158,7 @@ function renderDetail() {
           : `<div class="trace-row trace-placeholder"><span class="trace-ts">[实时]</span><span>已建立 SSE 通道，正在等待引擎输出工具调用和思考轨迹...</span></div>`
         }
       </div>
+      ${liveStage === 'selftest' ? renderSelftestProgress(t, art.selftest_progress, true) : ''}
       ${isLiveVisualOpen(liveStage) ? renderLiveVisualShell(t) : ''}
     </div>
   ` : '';
@@ -1696,6 +1705,7 @@ function renderDetail() {
           </div>
         </div>
         ${renderModuleRunBar('selftest', '本地自测', true)}
+        ${!(showLive && liveStage === 'selftest') ? renderSelftestProgress(t, art.selftest_progress, false) : ''}
         <div class="md-body">${renderMarkdown(art.selftest_report_md)}</div>
         ${!showLive ? renderLiveVisualShell(t, true) : ''}
       </div>
@@ -1895,6 +1905,100 @@ function renderDetail() {
   } else {
     stopLiveVisualTimers();
   }
+}
+
+// 自测打卡进度清单（docs/selftest-progress.json），手动点刷新拉最新
+const SELFTEST_STATUS_META = {
+  todo: { icon: '⬜', label: '待测', color: 'var(--muted, #6b7280)' },
+  doing: { icon: '🔄', label: '进行中', color: 'var(--primary, #2563eb)' },
+  pass: { icon: '✅', label: '通过', color: 'var(--success)' },
+  fail: { icon: '❌', label: '失败', color: 'var(--danger)' },
+  skip: { icon: '⏭', label: '跳过', color: 'var(--warn)' },
+  investigating: { icon: '🔍', label: '排查中', color: 'var(--danger)' },
+};
+
+function parseLocalTs(s) {
+  if (!s) return null;
+  const ms = new Date(String(s).replace(' ', 'T')).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function renderSelftestProgress(task, prog, isLive) {
+  if (!prog || !Array.isArray(prog.items) || !prog.items.length) {
+    return isLive ? `
+      <div class="selftest-progress" style="margin:8px 0;padding:8px 10px;border:1px dashed var(--border, #d1d5db);border-radius:8px;font-size:12px;">
+        🧾 自测进度：<span id="selftestProgressHead">Agent 尚未打卡（等待拆分检查点）</span>
+        <button class="mini-btn" style="margin-left:8px;" onclick="reloadSelectedDetail(true)">刷新</button>
+      </div>` : '';
+  }
+  const s = prog.summary || {};
+  const total = s.total || prog.items.length;
+  const done = s.done || 0;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const now = Date.now();
+  const stallMin = Number(prog.stall_alert_min || 0);
+  const lastMs = parseLocalTs(prog.updated_at);
+  const idleMin = lastMs ? Math.floor((now - lastMs) / 60000) : 0;
+  const stalled = isLive && stallMin > 0 && !s.all_finished && idleMin >= stallMin;
+  const failCnt = s.counts?.fail || 0;
+  const invCnt = s.counts?.investigating || 0;
+
+  const groups = [];
+  const byKey = {};
+  for (const it of prog.items) {
+    const key = it.scenario || String(it.id || '').split('.')[0] || '其他';
+    if (!byKey[key]) {
+      byKey[key] = { name: key, items: [] };
+      groups.push(byKey[key]);
+    }
+    byKey[key].items.push(it);
+  }
+
+  const itemHtml = (it) => {
+    const m = SELFTEST_STATUS_META[it.status] || SELFTEST_STATUS_META.todo;
+    const isCur = it.id === prog.current && ['doing', 'investigating'].includes(it.status);
+    let extra = '';
+    if (isCur && isLive) {
+      const st = parseLocalTs(it.started_at);
+      if (st) extra = ` · 本步 ${fmtElapsed(Math.floor((now - st) / 1000))}`;
+    }
+    const ev = (it.evidence || []).length ? ` · 🖼 ${esc((it.evidence || []).join(', '))}` : '';
+    return `<div style="padding:2px 0 2px 18px;${isCur ? 'font-weight:600;' : ''}">
+      ${m.icon} <code>${esc(it.id)}</code> ${esc(it.title || '')}
+      <span style="color:${m.color};">${m.label}</span>${isCur ? ' ← 当前' : ''}
+      ${it.note ? `<span style="color:var(--muted, #6b7280);">：${esc(it.note)}</span>` : ''}
+      <span style="color:var(--muted, #6b7280);font-size:11px;">${esc(extra + ev)}</span>
+    </div>`;
+  };
+
+  const groupHtml = groups.map(g => {
+    const gDone = g.items.filter(x => ['pass', 'fail', 'skip'].includes(x.status)).length;
+    const gBad = g.items.some(x => ['fail', 'investigating'].includes(x.status));
+    const gIcon = gBad ? '❗' : gDone === g.items.length ? '✅' : g.items.some(x => x.status !== 'todo') ? '🔄' : '⬜';
+    return `<div style="margin-top:4px;">
+      <div>${gIcon} <strong>${esc(g.name)}</strong> <span style="color:var(--muted, #6b7280);">(${gDone}/${g.items.length})</span></div>
+      ${g.items.map(itemHtml).join('')}
+    </div>`;
+  }).join('');
+
+  const borderColor = stalled ? 'var(--warn)' : (failCnt || invCnt) ? 'var(--danger)' : 'var(--border, #d1d5db)';
+  const barColor = failCnt ? 'var(--danger)' : 'var(--success)';
+  const headLine = `自测 ${done}/${total}` + (failCnt ? ` · 失败 ${failCnt}` : '') + (invCnt ? ` · 排查中 ${invCnt}` : '');
+  return `
+    <div class="selftest-progress" style="margin:8px 0;padding:8px 10px;border:2px solid ${borderColor};border-radius:8px;font-size:12px;line-height:1.6;">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div>🧾 <strong>自测进度</strong> <span id="selftestProgressHead">${esc(headLine)}</span>
+          <span style="color:var(--muted, #6b7280);"> · 最后打卡 ${esc(prog.updated_at || '-')}${isLive && lastMs ? `（${idleMin} 分钟前）` : ''}</span>
+          ${stalled ? `<span style="color:var(--warn);font-weight:600;"> ⚠ 超过 ${stallMin} 分钟未打卡，可能卡住</span>` : ''}
+        </div>
+        <button class="mini-btn" onclick="reloadSelectedDetail(true)">刷新</button>
+      </div>
+      <div style="height:6px;background:var(--border, #e5e7eb);border-radius:3px;margin:6px 0;overflow:hidden;">
+        <div style="height:100%;width:${pct}%;background:${barColor};"></div>
+      </div>
+      ${groupHtml}
+    </div>
+  `;
 }
 
 function isLiveVisualOpen(liveStage) {

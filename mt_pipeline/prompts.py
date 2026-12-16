@@ -522,6 +522,11 @@ def build_selftest_prompt(
     plan_md = workspace.read_text(workspace.plan_path)
     build_md = workspace.read_text(workspace.build_test_report_path)
     harness_block = render_project_harness_block(config, task.get("project", ""))
+    progress_cli = (
+        f"python3 {Path(__file__).resolve().parent / 'selftest_progress.py'} "
+        f"--file {workspace.selftest_progress_path}"
+    )
+    stall_min = config.pipeline.selftest_stall_alert_min
 
     return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 6：本地受管自测与证据采集（SELFTEST）】。
 
@@ -562,6 +567,20 @@ def build_selftest_prompt(
      - **Android PDA 真机标准做法（ADB + Pillow）**：通过 `uiautomator dump` 获取本次改动控件的 `bounds="[x1,y1][x2,y2]"`，调用 `uv run --with pillow python3`（或预装 `Pillow` 的 Python 环境，可用 `fc-list :lang=zh` 取本机中文字体）使用 `PIL.ImageDraw` 在截图 `(x1-3, y1-3, x2+3, y2+3)` 画 `3px` `#16a34a` 绿框，并在左上角画 `#16a34a` 绿底白字角标 `✓ 本次改动` 后存入 `{workspace.evidence_dir}/dt40/` 与 `dt50/`。
    - 绝不在报告或截图中泄露 token/密码/cookie。
 6. 禁止 `git commit` / `git push` / 建 MR / 写禅道。
+7. **边测边打卡（用户靠它掌握进度，必须执行）**：
+   - 开测前先把下方「方案中的自测清单」里的本地联调场景拆成检查点（每个可独立判定通过/失败的验证点一条，通常 10～20 条，编号 `场景号.序号`；起服务、登录、造数等准备工作用 `0.x` 编号），一次性初始化：
+     ```bash
+     {progress_cli} init <<'EOF'
+     0.1|准备|受管启动本地服务并登录
+     1.1|<场景1简称>|<检查点1.1一句话>
+     1.2|<场景1简称>|<检查点1.2一句话>
+     EOF
+     ```
+   - 每个检查点**开始时**和**结束时**各打卡一次（`note` 一句话写当前动作或结论，截图用 `--evidence` 记文件名）：
+     `{progress_cli} set 1.1 doing "扫 RKD 单核对默认数"`
+     `{progress_cli} set 1.1 pass "默认数 3 = 入库 5 − 已包 2" --evidence selftest-01-main.jpg`
+   - 状态只能是 `todo` / `doing` / `pass` / `fail` / `skip` / `investigating`；结果与预期不符、转去读代码或查日志找原因时，**立刻**设为 `investigating` 并在 `note` 写明现象；确认是缺陷设 `fail`，无法覆盖设 `skip` 并写原因。
+   - 超过 {stall_min} 分钟没有打卡会在控制群告警「可能卡住」；起服务、长时间等待前先打卡说明，长耗时步骤中途也可重复 `set` 同一状态更新进展。
 
 {harness_block}## 任务上下文
 - 禅道：{task['item_type']}-{task['zentao_id']} | 项目：{task['project']}
@@ -580,6 +599,7 @@ def build_selftest_prompt(
 - 逐场景「操作 + 证据（traceUUID / 日志关键字 / 核对 SQL 及结果 / 截图路径）」
 - 自测数据痕迹清单（库表、ID、是否保留或已还原）
 - 未覆盖项及原因
+- 各检查点结论须与进度文件 `{workspace.selftest_progress_path}` 的最终状态一致（报告写完前不得残留 `doing` / `investigating`）
 """
 
 
