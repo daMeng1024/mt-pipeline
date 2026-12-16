@@ -14,6 +14,12 @@ def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def prompt_file_path(log_path: Path | str) -> Path:
+    """每轮 AI 执行的完整提示词文件：与原始日志同名，后缀 .prompt.md。"""
+    p = Path(log_path)
+    return p.with_name(p.stem + ".prompt.md")
+
+
 class TaskEventBus:
     """线程安全的任务级事件广播器，供同步后台线程向异步 SSE 客户端推流。"""
 

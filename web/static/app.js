@@ -199,6 +199,8 @@ const state = {
   adbDevices: [],
   adbSelectedSerial: '',
   adbStreaming: false,
+  engineModels: null,
+  mrDecFilter: '',
   adbTimer: null,
   adbLoadingDevices: false,
   adbError: '',
@@ -1288,6 +1290,7 @@ function renderDetail() {
                     <div class="row" style="gap:4px;">
                       ${r.trace_path ? `<button class="mini-btn" onclick="openRunTrace(${t.id}, ${r.id}, '${esc(r.stage)}')">轨迹</button>` : ''}
                       ${r.log_path ? `<button class="mini-btn" onclick="openRunLog(${t.id}, ${r.id}, '${esc(r.stage)}')">日志</button>` : ''}
+${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openRunPrompt(${t.id}, ${r.id}, '${esc(r.stage)}')">提示词</button>` : ''}
                     </div>
                   </td>
                 </tr>
@@ -1313,6 +1316,7 @@ function renderDetail() {
         <div class="row" style="gap:5px;">
           ${r?.trace_path ? `<button class="mini-btn" onclick="openRunTrace(${t.id}, ${r.id}, '${esc(stKey)}')">查看轨迹</button>` : ''}
           ${r?.log_path ? `<button class="mini-btn" onclick="openRunLog(${t.id}, ${r.id}, '${esc(stKey)}')">原始日志</button>` : ''}
+          ${r?.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openRunPrompt(${t.id}, ${r.id}, '${esc(stKey)}')">提示词</button>` : ''}
           ${allowRerun && !t.is_running ? `<button class="mini-btn" onclick="quickRetryStage(${t.id}, '${esc(stKey)}')">重跑</button>` : ''}
         </div>
       </div>
@@ -1862,6 +1866,7 @@ function renderDetail() {
                   <div class="row" style="gap:4px;">
                     ${r.trace_path ? `<button class="mini-btn" onclick="openRunTrace(${t.id}, ${r.id}, '${esc(r.stage)}')">轨迹</button>` : ''}
                     ${r.log_path ? `<button class="mini-btn" onclick="openRunLog(${t.id}, ${r.id}, '${esc(r.stage)}')">日志</button>` : ''}
+${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openRunPrompt(${t.id}, ${r.id}, '${esc(r.stage)}')">提示词</button>` : ''}
                   </div>
                 </td>
               </tr>
@@ -4283,6 +4288,17 @@ function stripMrTriageJsonBlock(md) {
   return String(md || '').replace(/\n*```mr-triage-json[\s\S]*?```\s*/gi, '\n').trim();
 }
 
+function mrDecGroup(c) {
+  const dec = c?.triage?.decision || '';
+  if (dec === 'ask_product' || dec === 'partial_ask') return 'ask';
+  return dec;
+}
+
+function toggleMrDecFilter(key) {
+  state.mrDecFilter = !key || state.mrDecFilter === key ? '' : key;
+  renderDetail();
+}
+
 function isMrCommentChecked(c) {
   const nid = c.note_id;
   if (Object.prototype.hasOwnProperty.call(state.mrCheckedNotes, nid)) {
@@ -4651,9 +4667,10 @@ function renderMrWatchSection(t, mw, mrInq, art) {
       <div class="mr-triage-bar">
         <div class="mr-triage-stats">
           <strong>核实分流：</strong>
-          <span class="mr-dec-badge mr-dec-fix">🔧 建议改 ${cntFix}</span>
-          <span class="mr-dec-badge mr-dec-wontfix">💬 建议不改 ${cntWont}</span>
-          <span class="mr-dec-badge mr-dec-ask">❓ 需问产品 ${cntAsk}</span>
+          ${[['fix', 'mr-dec-fix', `🔧 建议改 ${cntFix}`], ['wontfix', 'mr-dec-wontfix', `💬 建议不改 ${cntWont}`], ['ask', 'mr-dec-ask', `❓ 需问产品 ${cntAsk}`]].map(([k, cls, txt]) => `
+            <span class="mr-dec-badge ${cls}" role="button" title="${state.mrDecFilter === k ? '再点一次显示全部' : '点击只看这一类'}" onclick="toggleMrDecFilter('${k}')"
+              style="cursor:pointer;${state.mrDecFilter === k ? 'outline:2px solid currentColor;outline-offset:1px;font-weight:700;' : (state.mrDecFilter ? 'opacity:.55;' : '')}">${txt}</span>`).join('')}
+          ${state.mrDecFilter ? `<a href="javascript:void(0)" class="muted-sm" onclick="toggleMrDecFilter('')">显示全部</a>` : ''}
         </div>
         <div class="row" style="gap:5px;flex-wrap:wrap;">
           <button class="mini-btn" onclick="selectMrCommentsPreset('fix')">只选建议改</button>
@@ -4666,7 +4683,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
     ` : ''}
     <div class="form-field">
       <div class="row-between" style="margin-bottom:4px;">
-        <label style="margin:0;">待处理评审评论（共 ${mwPending.length} 条；勾选要改代码项后一次性合并修复、只编译一次）：</label>
+        <label style="margin:0;">待处理评审评论（共 ${mwPending.length} 条；勾选要改代码项后一次性合并修复、只编译一次）：${state.mrDecFilter ? `<span style="color:var(--warn);"> 筛选中：显示 ${mwPending.filter(c => mrDecGroup(c) === state.mrDecFilter).length} 条，已勾选 ${mwPending.filter(c => isMrCommentChecked(c)).length} 条（含隐藏项）</span>` : ''}</label>
         ${!showMrPqaPanel ? `<button class="mini-btn" onclick="state.mrPqaOpen=true;renderDetail()">📋 展开问产品/口径区</button>` : ''}
       </div>
       <div class="mr-comment-list">
@@ -4679,8 +4696,9 @@ function renderMrWatchSection(t, mw, mrInq, art) {
           const replyOpen = dec === 'wontfix' || Boolean(state.mrReplyOpen[nid]);
           const replyDraft = getMrReplyDraft(c, dec === 'wontfix' && tr?.summary ? `核实说明：${tr.summary}` : '');
           const resChecked = isMrReplyResolve(c);
+          const hiddenByFilter = Boolean(state.mrDecFilter) && mrDecGroup(c) !== state.mrDecFilter;
           return `
-            <div class="mr-comment-card ${meta.cardCls}">
+            <div class="mr-comment-card ${meta.cardCls}" ${hiddenByFilter ? 'style="display:none;"' : ''}>
               <div class="mr-comment-head">
                 <label class="mr-comment-meta" style="cursor:pointer;margin:0;font-weight:400;">
                   <input type="checkbox" class="mr-comment-cb" value="${nid}" ${checked ? 'checked' : ''} onchange="toggleMrCommentCheck(${nid}, this.checked)" />
@@ -4989,12 +5007,17 @@ function openBudgetModal(taskId) {
           ${info.overridden ? '<span class="pqa-src-tag" style="margin-left:4px;">已定制</span>' : ''}
         </td>
         <td>
-          <select id="bg_stage_eng_${esc(st)}" style="width:98px;">${engOpts}</select>
+          <select id="bg_stage_eng_${esc(st)}" style="width:98px;" onchange="refreshBudgetRowModelOptions('${esc(st)}', true)">${engOpts}</select>
           <div class="muted-sm">默认 ${esc(info.default_engine || 'claude')}</div>
         </td>
         <td>
-          <input type="text" id="bg_stage_mod_${esc(st)}" value="${esc(info.model || '')}" placeholder="留空按默认" style="width:155px;" />
+          <input type="text" id="bg_stage_mod_${esc(st)}" list="bg_stage_mod_list_${esc(st)}" value="${esc(info.model || '')}" placeholder="留空按默认（可下拉/手填）" style="width:175px;" />
+          <datalist id="bg_stage_mod_list_${esc(st)}"></datalist>
           <div class="muted-sm">${info.default_model ? '默认 ' + esc(info.default_model) : '默认模型'}</div>
+        </td>
+        <td>
+          <select id="bg_stage_eff_${esc(st)}" data-cur="${esc(info.effort || '')}" style="width:92px;"></select>
+          <div class="muted-sm">${info.default_effort ? '默认 ' + esc(info.default_effort) : 'CLI 默认'}</div>
         </td>
         <td>
           <input type="number" step="0.5" min="0" id="bg_stage_usd_${esc(st)}" value="${Number(info.limit_usd || 0)}" style="width:82px;" />
@@ -5036,14 +5059,55 @@ function openBudgetModal(taskId) {
           <th>阶段</th>
           <th>AI 引擎</th>
           <th>模型名（可选）</th>
+          <th>思考强度</th>
           <th>单轮费用 (USD)</th>
           <th>工具上限 (次)</th>
         </tr>
       </thead>
       <tbody>${rowsHtml}</tbody>
     </table>
+    <div class="muted-sm" id="bgEngineModelsHint" style="margin-top:6px;">正在从各引擎 CLI 拉取可选模型...</div>
   `;
   openModal('budgetModal');
+  BUDGET_STAGE_ORDER.forEach(st => refreshBudgetRowModelOptions(st, false));
+  loadEngineModelsForBudgetModal(false);
+}
+
+async function loadEngineModelsForBudgetModal(refresh) {
+  const hint = document.getElementById('bgEngineModelsHint');
+  try {
+    state.engineModels = await api(`/api/engines/models${refresh ? '?refresh=true' : ''}`);
+    BUDGET_STAGE_ORDER.forEach(st => refreshBudgetRowModelOptions(st, false));
+    if (hint) {
+      const errs = ['agy', 'codex'].map(e => state.engineModels?.[e]?.error).filter(Boolean);
+      hint.innerHTML = `模型列表拉取于 ${esc(state.engineModels?.fetched_at || '-')}（claude 无列表命令，仅内置别名，可手填完整模型名）`
+        + ` <a href="javascript:void(0)" onclick="loadEngineModelsForBudgetModal(true)">重新拉取</a>`
+        + (errs.length ? `<div style="color:var(--warn);">${esc(errs.join('；'))}</div>` : '');
+    }
+  } catch (e) {
+    if (hint) hint.textContent = '模型列表拉取失败（仍可手填）：' + e.message;
+  }
+}
+
+function refreshBudgetRowModelOptions(st, engineChanged) {
+  const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
+  const cat = state.engineModels?.[eng] || { models: [], efforts: [] };
+  const dl = document.getElementById(`bg_stage_mod_list_${st}`);
+  if (dl) {
+    dl.innerHTML = (cat.models || [])
+      .map(m => `<option value="${esc(m.id)}">${esc(m.name || m.id)}</option>`)
+      .join('');
+  }
+  const sel = document.getElementById(`bg_stage_eff_${st}`);
+  if (sel) {
+    const cur = engineChanged ? '' : (sel.value || sel.dataset.cur || '');
+    const levels = [...(cat.efforts || [])];
+    if (cur && !levels.includes(cur)) levels.push(cur);
+    sel.innerHTML = `<option value="">默认</option>` + levels
+      .map(lv => `<option value="${esc(lv)}" ${lv === cur ? 'selected' : ''}>${esc(lv)}</option>`)
+      .join('');
+    sel.dataset.cur = cur;
+  }
 }
 
 function setBudgetModalAllEngine(engineName) {
@@ -5052,6 +5116,7 @@ function setBudgetModalAllEngine(engineName) {
     const mod = document.getElementById(`bg_stage_mod_${st}`);
     if (sel) sel.value = engineName;
     if (mod) mod.value = '';
+    refreshBudgetRowModelOptions(st, true);
   });
 }
 
@@ -5063,6 +5128,12 @@ function resetBudgetModalDefaultEngines() {
     const mod = document.getElementById(`bg_stage_mod_${st}`);
     if (sel) sel.value = info.default_engine || 'claude';
     if (mod) mod.value = info.default_model || '';
+    const eff = document.getElementById(`bg_stage_eff_${st}`);
+    if (eff) {
+      eff.value = '';
+      eff.dataset.cur = info.default_effort || '';
+    }
+    refreshBudgetRowModelOptions(st, false);
   });
 }
 
@@ -5099,8 +5170,9 @@ async function submitBudgetModal() {
     stage_tool_calls[st] = Math.floor(tc);
     const eng = document.getElementById(`bg_stage_eng_${st}`)?.value;
     const mod = (document.getElementById(`bg_stage_mod_${st}`)?.value || '').trim();
+    const effort = document.getElementById(`bg_stage_eff_${st}`)?.value || '';
     if (eng) {
-      stage_engines[st] = { engine: eng, model: mod };
+      stage_engines[st] = { engine: eng, model: mod, effort };
     }
   }
   try {
@@ -5332,6 +5404,20 @@ async function openRunLog(taskId, runId, stage) {
       `<pre class="doc-view" style="max-height:72vh;">${esc(text)}</pre>`;
   } catch (e) {
     document.getElementById('logModalBody').innerHTML = `<div class="err-banner">读取日志失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function openRunPrompt(taskId, runId, stage) {
+  document.getElementById('logModalTitle').textContent = `本轮完整提示词 · #${taskId} [${stage}] run-${runId}`;
+  document.getElementById('logModalBody').innerHTML = '<div class="hint">加载中...</div>';
+  openModal('logModal');
+  try {
+    const text = await api(`/api/tasks/${taskId}/runs/${runId}/prompt`);
+    document.getElementById('logModalBody').innerHTML =
+      `<div class="row" style="justify-content:flex-end;margin-bottom:6px;"><button class="mini-btn" onclick="copyText(document.getElementById('runPromptPre').textContent, '已复制提示词')">复制</button></div>`
+      + `<pre class="doc-view" id="runPromptPre" style="max-height:72vh;white-space:pre-wrap;">${esc(text)}</pre>`;
+  } catch (e) {
+    document.getElementById('logModalBody').innerHTML = `<div class="err-banner">读取提示词失败：${esc(e.message)}</div>`;
   }
 }
 

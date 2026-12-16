@@ -142,6 +142,7 @@ class GitConfig(BaseModel):
 class StageEngineConfig(BaseModel):
     engine: str = "claude"  # claude | agy | codex | mock
     model: str = ""
+    effort: str = ""  # 思考强度（空=不传，按 CLI 默认）：claude/agy --effort，codex -c model_reasoning_effort
     timeout_sec: int = 900
     readonly: bool = True
     allowed_tools: str = ""

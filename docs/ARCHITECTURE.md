@@ -173,7 +173,9 @@ sequenceDiagram
 | `mt_pipeline/mr_deliver.py` | `mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI 套餐额度只读缓存查询 |
-| `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播 |
+| `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
+| `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`）与后台监控（失败/排查、超时未打卡控制群告警） |
+| `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播、每轮提示词文件路径 |
 | `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`、9 节点点击直达视图、全生命周期流程流转图页签、待确认问题逐条分流拍板、引擎/预算一体弹窗） |
 
 ---
@@ -190,7 +192,8 @@ mt/
 │   ├── server.log                   # uvicorn 运行日志
 │   └── logs/
 │       ├── task-{id}-{stage}-{run}.log           # 引擎原始 stdout/stderr 日志
-│       └── task-{id}-{stage}-{run}.events.jsonl  # 结构化实时轨迹事件
+│       ├── task-{id}-{stage}-{run}.events.jsonl  # 结构化实时轨迹事件
+│       └── task-{id}-{stage}-{run}.prompt.md     # 本轮发给引擎的完整提示词
 └── ~/agent-workspace/tasks/{zentao_id}-{slug}/   # 任务业务产物（独立于业务代码仓）
     ├── docs/
     │   ├── zentao.md                # 工单原文与补充说明
@@ -199,6 +202,7 @@ mt/
     │   ├── implement-report.md      # 编码实现报告
     │   ├── build-test-report.md     # 编译与单测硬门禁报告
     │   ├── selftest-report.md       # 自测报告
+    │   ├── selftest-progress.json   # 自测检查点打卡进度（重跑时旧文件另存 .prev.json）
     │   ├── code-review.md           # 独立代码审查与需求覆盖对照
     │   ├── mr-triage.md             # MR 评审意见只读核实与结构化分流报告
     │   ├── mr-draft.md              # MR 交付草稿汇总预览

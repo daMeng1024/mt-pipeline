@@ -136,6 +136,9 @@ def build_engine_command(
     """根据引擎类型拼装实测可用的无头命令（含工具授权、跨目录授权与会话续聊）。"""
     eng = (engine_cfg.engine or "claude").strip().lower()
     extra = list(engine_cfg.extra_args or [])
+    effort = (engine_cfg.effort or "").strip().lower()
+    if effort and not re.fullmatch(r"[a-z]+", effort):
+        effort = ""  # 只接受纯字母级别名，防止参数注入
     extra_dirs = [str(d) for d in (add_dirs or []) if d]
 
     if eng == "claude":
@@ -145,6 +148,8 @@ def build_engine_command(
         cmd.extend(["--output-format", "stream-json", "--verbose"])
         if engine_cfg.model:
             cmd.extend(["--model", engine_cfg.model])
+        if effort:
+            cmd.extend(["--effort", effort])
         if engine_cfg.max_budget_usd and engine_cfg.max_budget_usd > 0:
             # Claude --resume 时 --max-budget-usd 按整个会话累计费用计算，必须加上此前水位，否则第 2 轮启动即秒熔断
             cli_budget = (
@@ -180,6 +185,8 @@ def build_engine_command(
             cmd.extend(["--conversation", resume_session_id])
         if engine_cfg.model:
             cmd.extend(["--model", engine_cfg.model])
+        if effort:
+            cmd.extend(["--effort", effort])
         cmd.extend(["--mode", "plan" if engine_cfg.readonly else "auto"])
         cmd.append("--dangerously-skip-permissions")
         for d in extra_dirs:
@@ -195,12 +202,16 @@ def build_engine_command(
             cmd = ["codex", "exec", "resume"]
             if engine_cfg.model:
                 cmd.extend(["-m", engine_cfg.model])
+            if effort:
+                cmd.extend(["-c", f"model_reasoning_effort={effort}"])
             cmd.extend(extra)
             cmd.extend([resume_session_id, prompt])
         else:
             cmd = ["codex", "exec"]
             if engine_cfg.model:
                 cmd.extend(["-m", engine_cfg.model])
+            if effort:
+                cmd.extend(["-c", f"model_reasoning_effort={effort}"])
             cmd.extend(
                 ["--sandbox", "read-only" if engine_cfg.readonly else "workspace-write"]
             )
@@ -903,6 +914,7 @@ def run_engine(
         resume_tag = f", resume={resume_session_id}" if resume_session_id else ""
         header = (
             f"启动引擎: {cmd_info.engine} (model={engine_cfg.model or 'default'}, "
+            f"effort={engine_cfg.effort or 'default'}, "
             f"readonly={engine_cfg.readonly}{resume_tag})"
         )
         lf.write(

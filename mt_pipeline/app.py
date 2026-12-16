@@ -32,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from mt_pipeline.config import AppConfig, load_config
 from mt_pipeline.db import Database
 from mt_pipeline.engines import format_takeover_command
+from mt_pipeline.engine_models import EngineModelCatalog
 from mt_pipeline.gates import evaluate_proof_of_work
 from mt_pipeline.models import (
     AbsorbProductReplyRequest,
@@ -78,7 +79,7 @@ from mt_pipeline.product_qa import (
 )
 from mt_pipeline.repo_pool import RepoPoolManager, list_changed_relative_paths
 from mt_pipeline.runner import PipelineRunner
-from mt_pipeline.trace import TaskEventBus, read_trace_entries
+from mt_pipeline.trace import TaskEventBus, prompt_file_path, read_trace_entries
 from mt_pipeline.workspace import TaskWorkspace, is_chat_upload_filename
 from mt_pipeline.zentao import ZentaoError, parse_zentao_ref, scan_assigned_to_me
 
@@ -256,6 +257,13 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, **updated}
+
+    # ---------- 各引擎可选模型与思考强度（CLI 实时拉取，缓存 10 分钟） ----------
+    model_catalog = EngineModelCatalog(agy_bin=cfg.quotas.agy_bin or "agy")
+
+    @app.get("/api/engines/models")
+    def get_engine_models(refresh: bool = False) -> Dict[str, Any]:
+        return model_catalog.get(refresh=refresh)
 
     # ---------- 禅道待办池（指派给我的 Bug / Task） ----------
     @app.get("/api/zentao/inbox")
@@ -549,12 +557,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 "model": eff_cfg.model or "",
                 "default_engine": base_cfg.engine,
                 "default_model": base_cfg.model or "",
+                "effort": eff_cfg.effort or "",
+                "default_effort": base_cfg.effort or "",
                 "limit_usd": float(eff_cfg.max_budget_usd or 0.0),
                 "default_usd": float(base_cfg.max_budget_usd or 0.0),
                 "max_tool_calls": int(eff_cfg.max_tool_calls or 0),
                 "default_tool_calls": int(base_cfg.max_tool_calls or 0),
                 "overridden": any(
-                    k in st_ov for k in ("engine", "model", "max_budget_usd", "max_tool_calls")
+                    k in st_ov for k in ("engine", "model", "effort", "max_budget_usd", "max_tool_calls")
                 ),
             }
 
@@ -663,6 +673,18 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if not log_path or not Path(log_path).exists():
             return "(暂无日志文件)"
         return Path(log_path).read_text(encoding="utf-8", errors="replace")
+
+    @app.get("/api/tasks/{task_id}/runs/{run_id}/prompt", response_class=PlainTextResponse)
+    def get_run_prompt(task_id: int, run_id: int) -> str:
+        runs = ctx.db.list_step_runs(task_id)
+        match = next((r for r in runs if r["id"] == run_id), None)
+        if not match:
+            raise HTTPException(status_code=404, detail="未找到对应执行记录")
+        log_path = match.get("log_path") or ""
+        pf = prompt_file_path(log_path) if log_path else None
+        if not pf or not pf.exists():
+            return "（本轮未保存提示词：该功能上线前的执行记录、或非 AI 脚本步骤）"
+        return pf.read_text(encoding="utf-8", errors="replace")
 
     @app.get("/api/tasks/{task_id}/runs/{run_id}/trace")
     def get_run_trace(task_id: int, run_id: int) -> Dict[str, Any]:
@@ -1968,6 +1990,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             cur_ov = dict(eng_overrides.get(st) or {})
             new_eng = cfg_patch.get("engine")
             new_mod = cfg_patch.get("model")
+            new_effort = cfg_patch.get("effort")
             if new_eng is not None:
                 eng_norm = str(new_eng).strip().lower()
                 if eng_norm not in _VALID_ENGINES:
@@ -1978,16 +2001,27 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 cur_ov["engine"] = eng_norm
             if new_mod is not None:
                 cur_ov["model"] = str(new_mod).strip()
+            if new_effort is not None:
+                eff_norm = str(new_effort).strip().lower()
+                if eff_norm and not re.fullmatch(r"[a-z]+", eff_norm):
+                    raise HTTPException(status_code=400, detail=f"非法的思考强度: {new_effort}")
+                cur_ov["effort"] = eff_norm
             eng_overrides[st] = cur_ov
 
             eff_eng_now = cur_ov.get("engine", prev_eff.engine)
             eff_mod_now = cur_ov.get("model", prev_eff.model or "")
+            eff_effort_now = cur_ov.get("effort", prev_eff.effort or "")
             if eff_eng_now != prev_eff.engine:
                 # 跨 CLI 引擎切换后旧 session_id 不可复用，主动清除避免 --resume 报错
                 smap.pop(st, None)
-            if eff_eng_now != prev_eff.engine or eff_mod_now != (prev_eff.model or ""):
+            if (
+                eff_eng_now != prev_eff.engine
+                or eff_mod_now != (prev_eff.model or "")
+                or eff_effort_now != (prev_eff.effort or "")
+            ):
                 mod_tag = f"/{eff_mod_now}" if eff_mod_now else ""
-                changes.append(f"{st}→{eff_eng_now}{mod_tag}")
+                effort_tag = f"@{eff_effort_now}" if eff_effort_now else ""
+                changes.append(f"{st}→{eff_eng_now}{mod_tag}{effort_tag}")
         return eng_overrides, smap, changes
 
     @app.post("/api/tasks/{task_id}/budget")

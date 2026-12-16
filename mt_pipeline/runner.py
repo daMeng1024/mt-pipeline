@@ -78,7 +78,7 @@ from mt_pipeline.repo_pool import (
     list_changed_relative_paths,
 )
 from mt_pipeline.selftest_progress import STATUS_LABELS, SelftestProgressWatcher
-from mt_pipeline.trace import TaskEventBus, TraceWriter
+from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline.zentao import (
     ZentaoError,
@@ -905,11 +905,14 @@ class PipelineRunner:
                 repo_path, self.config.git.ignored_untracked, max_chars=14000
             )
             mode_tag = "全新上下文" if fresh_session else "续聊原编码会话"
+            note_tag = (
+                f"；补充说明：{extra_note.strip()[:200]}" if extra_note.strip() else ""
+            )
             self.db.add_event(
                 task_id,
                 "MR_FIX_STARTED",
-                f"开始按 {len(note_ids)} 条 GitLab MR 评审意见合并修复（{mode_tag}，修完将停在闸门 B）",
-                {"note_ids": note_ids},
+                f"开始按 {len(note_ids)} 条 GitLab MR 评审意见合并修复（{mode_tag}，修完将停在闸门 B）{note_tag}",
+                {"note_ids": note_ids, "extra_note": extra_note.strip()},
             )
             triage_summary = strip_triage_json_block(ws.read_text(ws.mr_triage_path))
             watch_now = (task.get("extra_context") or {}).get("mr_watch") or {}
@@ -1310,6 +1313,12 @@ class PipelineRunner:
         log_dir = Path(self.config.paths.log_dir)
         log_file = log_dir / f"task-{task_id}-{stage}-{run_id}.log"
         trace_file = log_dir / f"task-{task_id}-{stage}-{run_id}.events.jsonl"
+        try:
+            # 完整提示词落盘（与日志同目录，已 gitignore），供控制台「提示词」按钮查看
+            log_dir.mkdir(parents=True, exist_ok=True)
+            prompt_file_path(log_file).write_text(prompt, encoding="utf-8")
+        except OSError:
+            pass
         self.db.update_step_run(
             run_id,
             log_path=str(log_file),

@@ -2,6 +2,15 @@
 
 本文件记录 `mt-pipeline` 的重要版本演进与缺陷修复。
 
+## [Unreleased]
+
+### Added
+- **自测检查点打卡进度**：自测 Agent 按方案拆检查点并逐点打卡（`mt_pipeline/selftest_progress.py`，写 `docs/selftest-progress.json`）；看板显示分组进度清单（超时标黄、失败/排查中标红、手动刷新）；检查点失败/转排查、超过 `pipeline.selftest_stall_alert_min`（默认 5）分钟未打卡时控制群告警。
+- **引擎弹窗模型下拉 + 思考强度**：`GET /api/engines/models` 从 `agy models` / `codex debug models` 实时拉取（claude 内置别名，缓存 10 分钟），模型名可下拉可手填；新增按阶段 `effort`（claude/agy `--effort`，codex `-c model_reasoning_effort`）。
+- **每轮完整提示词可查看**：AI 执行时提示词落盘 `data/logs/task-*-*-*.prompt.md`，执行记录与模块栏新增「提示词」按钮（`GET /api/tasks/{id}/runs/{run_id}/prompt`）；`MR_FIX_STARTED` 事件附带用户补充说明。
+- **MR 核实分流标签点击筛选**：「建议改 / 建议不改 / 需问产品」点击只看该类，隐藏项勾选状态保留。
+- 新增 `AGENTS.md`（`CLAUDE.md` 引用）。
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
