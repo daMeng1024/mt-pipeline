@@ -1563,6 +1563,15 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 else "人工复核附带截图后忽略本次阻断："
             ),
         )
+        if req.decision == "fix" and req.selftest_mode is not None:
+            new_mode = req.selftest_mode.value
+            if new_mode != task.get("selftest_mode"):
+                ctx.db.update_task(task_id, selftest_mode=new_mode)
+                ctx.db.add_event(
+                    task_id,
+                    "SELFTEST_MODE_CHANGED",
+                    f"审查回炉修复前切换自测模式：{task.get('selftest_mode')} → {new_mode}",
+                )
         ctx.runner.handle_review_decision(
             task_id,
             decision=req.decision,
@@ -1709,6 +1718,15 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             default_text="请结合下方附带截图修复选中的 MR 评审意见：",
         )
         try:
+            if req.selftest_mode is not None:
+                new_mode = req.selftest_mode.value
+                if new_mode != task.get("selftest_mode"):
+                    ctx.db.update_task(task_id, selftest_mode=new_mode)
+                    ctx.db.add_event(
+                        task_id,
+                        "SELFTEST_MODE_CHANGED",
+                        f"MR 评审合并修复前切换自测模式：{task.get('selftest_mode')} → {new_mode}",
+                    )
             res = ctx.mr_poller.trigger_batch_fix(
                 task_id,
                 note_ids=req.note_ids,

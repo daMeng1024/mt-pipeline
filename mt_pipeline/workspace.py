@@ -319,6 +319,7 @@ class TaskWorkspace:
             "dry_run_output",
             "suggested_files",
             "mr_comment_replies",
+            "whitespace_check_error",
         ):
             if key in draft and draft[key] is not None:
                 merged[key] = draft[key]

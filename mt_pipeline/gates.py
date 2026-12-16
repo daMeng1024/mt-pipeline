@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -93,22 +94,31 @@ _GENERIC_BASENAMES = {
     "settings.gradle",
 }
 
+_SOURCE_EXT_GROUP = (
+    r"java|xml|kt|vue|ts|tsx|js|jsx|jsp|jspx|tag|html|htm|css|scss|less|"
+    r"py|sh|yml|yaml|properties|sql|gradle|json"
+)
 _SOURCE_FILE_RE = re.compile(
-    r"(?<![A-Za-z0-9_/-])([A-Za-z0-9_./-]+\.(?:java|xml|kt|vue|ts|tsx|js|jsx|py|yml|yaml|properties|sql|gradle|json))\b"
+    rf"(?<![A-Za-z0-9_/-])([A-Za-z0-9_./-]+)\.({_SOURCE_EXT_GROUP})((?:/(?:{_SOURCE_EXT_GROUP}))*)\b"
 )
 
 
 def extract_mentioned_files(markdown: str) -> List[str]:
-    """从方案 plan.md 中提取提及的源码路径或文件名（去重保序，忽略纯目录/占位符）。"""
+    """从方案 plan.md 中提取提及的源码路径或文件名（支持 foo.jsp/js 简写展开，去重保序）。"""
     seen: List[str] = []
     for m in _SOURCE_FILE_RE.finditer(markdown or ""):
-        raw = m.group(1).strip("./")
-        if not raw or raw.startswith("http"):
+        stem = m.group(1).strip("./")
+        first_ext = m.group(2)
+        extra_exts_raw = m.group(3) or ""
+        if not stem or stem.startswith("http"):
             continue
-        if raw.endswith(".md") or raw.endswith(".json") and "mr-draft" in raw:
-            continue
-        if raw not in seen:
-            seen.append(raw)
+        exts = [first_ext] + [e for e in extra_exts_raw.split("/") if e]
+        for ext in exts:
+            raw = f"{stem}.{ext}"
+            if raw.endswith(".md") or (raw.endswith(".json") and "mr-draft" in raw):
+                continue
+            if raw not in seen:
+                seen.append(raw)
     return seen
 
 
@@ -419,6 +429,20 @@ def evaluate_proof_of_work(task: Dict[str, Any], workspace: Any) -> Dict[str, An
                     "detail": "结构完整、无测试库 DML SQL、无疑似明文密钥",
                 }
             )
+
+    # 5. 工作区空白与冲突标记预检（自动清理后若仍有 git diff --check 错误则在闸门 B 标红）
+    draft_meta = workspace.read_mr_draft() if hasattr(workspace, "read_mr_draft") else {}
+    ws_err = str((draft_meta or {}).get("whitespace_check_error") or "").strip()
+    if ws_err:
+        first_ws_ln = ws_err.splitlines()[0][:160]
+        items.append(
+            {
+                "key": "whitespace_check",
+                "label": "Git 空白与冲突标记预检",
+                "status": "fail",
+                "detail": f"git diff --check 未通过：{first_ws_ln}",
+            }
+        )
 
     fail_cnt = sum(1 for x in items if x["status"] == "fail")
     warn_cnt = sum(1 for x in items if x["status"] == "warn")
@@ -1053,6 +1077,8 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
     p1_items: List[str] = []
     p2_items: List[str] = []
     missing_items: List[str] = []
+    soft_deviation_items: List[str] = []
+    hard_missing_count = 0
     drift_items: List[str] = []
 
     current_bucket: Optional[str] = None
@@ -1077,10 +1103,20 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
             continue
 
         # 1. 检测 [缺失] / [偏离] / [越界-阻断]（常见于表格或列表行）
-        if re.search(r"\[(?:缺失|偏离)\]", s):
+        #    注：同行明确注明“已确认/可接受/不阻断/口径变更”的 [偏离] 属于受控口径调整，不计入阻断型缺失
+        if "[缺失]" in s:
             cleaned = _clean_md_line(s.strip("|").replace("|", " | "))
             if cleaned:
                 missing_items.append(f"[需求缺失/偏离] {cleaned[:180]}")
+                hard_missing_count += 1
+        elif "[偏离]" in s:
+            if not re.search(
+                r"可接受|已确认|产品确认|已拍板|不阻断|非阻断|无需修改|口径(?:已)?(?:变更|调整|统一)",
+                s,
+            ):
+                cleaned = _clean_md_line(s.strip("|").replace("|", " | "))
+                if cleaned:
+                    soft_deviation_items.append(f"[需求缺失/偏离] {cleaned[:180]}")
         if "[越界-阻断]" in s:
             cleaned = _clean_md_line(s.strip("|").replace("|", " | "))
             if cleaned:
@@ -1145,14 +1181,25 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
     p0 = len(p0_items)
     p1 = len(p1_items)
     p2 = len(p2_items)
-    missing_req = len(missing_items)
     scope_drift = len(drift_items)
 
-    # 仅在前 15 行（报告声明区）识别 NEEDS_FIX / PASS_WITH_NOTES，避免正文引用触发误判
+    # 仅在前 15 行（报告声明区）识别 NEEDS_FIX / PASS_WITH_NOTES / PASS，避免正文引用触发误判
     head_txt = "\n".join(txt.splitlines()[:15])
     has_needs_fix = bool(re.search(r"\bNEEDS_FIX\b", head_txt))
     has_notes = bool(re.search(r"\bPASS_WITH_NOTES\b", head_txt))
+    has_explicit_pass = (
+        bool(re.search(r"\b(?:PASS|PASS_WITH_NOTES)\b", head_txt)) and not has_needs_fix
+    )
 
+    # 若报告顶部明确给出了 PASS / PASS_WITH_NOTES 且无硬性 [缺失]、P0、越界阻断，
+    # 说明正文中的 [偏离] 已被审查员判定为可放行关注项，不再强行篡改为 NEEDS_FIX 死循环阻断
+    if soft_deviation_items:
+        if has_explicit_pass and p0 == 0 and hard_missing_count == 0 and scope_drift == 0:
+            has_notes = True
+        else:
+            missing_items.extend(soft_deviation_items)
+
+    missing_req = len(missing_items)
     issues = [*p0_items, *drift_items, *missing_items, *p1_items, *p2_items]
 
     drift_tail = ""
@@ -1189,3 +1236,158 @@ def snapshot_dirty_fingerprint(repo_path: Path, ignored_untracked: List[str]) ->
     """只读阶段前后比对工作区快照，防止只读引擎误改业务代码。"""
     live = inspect_repo(repo_path, ignored_untracked)
     return sorted(live.get("dirty_files") or [])
+
+
+def query_build_queue_status(config: AppConfig) -> Optional[Dict[str, Any]]:
+    """0 额度只读查询全局 build-queue.sh status JSON；未配置或不可用时返回 None。"""
+    raw_script = (config.paths.build_queue_script or "").strip()
+    if not raw_script:
+        return None
+    script = Path(os.path.expanduser(raw_script))
+    if not script.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            ["bash", str(script), "status"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads((proc.stdout or "").strip() or "{}")
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_shell_script_path(raw_cmd: str) -> Optional[Path]:
+    """从配置路径或命令串（如 'bash /path/to/trade-cloud-local.sh start'）中提取存在的 .sh 脚本路径。"""
+    s = (raw_cmd or "").strip()
+    if not s:
+        return None
+    direct = Path(os.path.expanduser(s))
+    if direct.is_file():
+        return direct
+    for tok in shlex.split(s):
+        if tok.endswith(".sh"):
+            cand = Path(os.path.expanduser(tok))
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _parse_env_kv_file(path: Path) -> Dict[str, str]:
+    kv: Dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return kv
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        kv[k.strip()] = v.strip().strip("'\"")
+    return kv
+
+
+def stop_task_local_services(
+    config: AppConfig,
+    *,
+    task: Dict[str, Any],
+    repo_path: Path,
+    runtime_log_root: Optional[Path] = None,
+) -> List[str]:
+    """离开自测阶段时确定性停止【归属当前任务仓库槽位 repo_path】的受管本地服务，释放全局 RUN 租约。
+    严格校验 workdir / TRADE_ROOT == repo_path.resolve()，绝不误停其他仓库槽位的服务。
+    """
+    if not repo_path or not repo_path.exists():
+        return []
+    target_root = str(repo_path.resolve())
+    proj_name = str(task.get("project") or "")
+    proj_cfg = config.projects.get(proj_name)
+
+    script_path = (
+        _extract_shell_script_path(proj_cfg.local_start_script if proj_cfg else "")
+        or _extract_shell_script_path(config.paths.trade_cloud_local_script)
+    )
+    if script_path is None and proj_name == "trade_cloud":
+        default_tc = Path("/mnt/d/agent/scripts/wsl2/trade-cloud/trade-cloud-local.sh")
+        if default_tc.is_file():
+            script_path = default_tc
+    if script_path is None:
+        return []
+
+    matched_task_ids: List[str] = []
+
+    # 来源 1：build-queue.sh status 中登记的 reservations / active_units
+    st = query_build_queue_status(config)
+    if st:
+        unit_by_name: Dict[str, str] = {}
+        for u in st.get("active_units") or []:
+            if isinstance(u, dict) and u.get("unit") and u.get("task_id"):
+                unit_by_name[str(u["unit"])] = str(u["task_id"])
+        for res in st.get("reservations") or []:
+            if not isinstance(res, dict):
+                continue
+            wd = str(res.get("workdir") or "").strip()
+            if not wd:
+                continue
+            try:
+                same_root = str(Path(wd).resolve()) == target_root
+            except OSError:
+                same_root = wd.rstrip("/") == target_root.rstrip("/")
+            if not same_root:
+                continue
+            for unit_name in res.get("units") or []:
+                u_str = str(unit_name)
+                tid = unit_by_name.get(u_str, "")
+                if not tid:
+                    m_u = re.match(r"^trade-task-(.+)-(?:gateway|lms|logistics)\.service$", u_str)
+                    if m_u:
+                        tid = m_u.group(1)
+                if tid and tid not in matched_task_ids:
+                    matched_task_ids.append(tid)
+
+    # 来源 2：trade-cloud 运行态目录 task-*/wsl-runtime-state.env 中的精确 TRADE_ROOT 映射
+    log_root = runtime_log_root or Path(
+        os.environ.get("TRADE_LOG_ROOT", "/mnt/d/agent/logs/trade-cloud")
+    )
+    if log_root.is_dir():
+        for state_file in sorted(log_root.glob("task-*/wsl-runtime-state.env")):
+            kv = _parse_env_kv_file(state_file)
+            tr = kv.get("TRADE_ROOT", "")
+            tid = kv.get("TASK_ID", "")
+            if not tr or not tid:
+                continue
+            try:
+                same_tr = str(Path(tr).resolve()) == target_root
+            except OSError:
+                same_tr = tr.rstrip("/") == target_root.rstrip("/")
+            if same_tr and tid not in matched_task_ids:
+                matched_task_ids.append(tid)
+
+    stopped: List[str] = []
+    for tid in matched_task_ids:
+        try:
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(script_path),
+                    "stop",
+                    "--trade-root",
+                    target_root,
+                    "--task-id",
+                    tid,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if proc.returncode == 0 and "NOT_RUNNING" not in out:
+                stopped.append(f"{script_path.name}(task={tid})")
+        except Exception:
+            continue
+    return stopped

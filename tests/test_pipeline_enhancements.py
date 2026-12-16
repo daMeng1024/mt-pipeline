@@ -257,17 +257,26 @@ def test_mr_watch_batching_debounce_and_escalation(monkeypatch: pytest.MonkeyPat
     )
     assert in_q2 is False and rem2 == 0
 
-    # 熔断：retries 上限 / escalateAfter 超时 / 总预算超限
+    # 熔断：retries 上限 / escalateAfter 超时（仅 auto_fix=True 全自动模式生效） / 总预算超限
     cfg = AppConfig(
-        mr_watch=MrWatchConfig(max_retries=2, escalate_after_min=60),
+        mr_watch=MrWatchConfig(auto_fix=False, max_retries=2, escalate_after_min=60),
         pipeline=PipelineBehaviorConfig(max_task_cost_usd=5.0),
     )
     esc1, r1 = evaluate_mr_watch_escalation(cfg, {"total_cost_usd": 1.0}, {"fix_rounds": 2})
     assert esc1 is True and "最大轮次上限" in r1
 
     old_start = (datetime.now(timezone.utc) - timedelta(minutes=75)).isoformat()
-    esc2, r2 = evaluate_mr_watch_escalation(
+    esc2_semi, _ = evaluate_mr_watch_escalation(
         cfg, {"total_cost_usd": 1.0}, {"fix_rounds": 1, "first_triggered_at": old_start}
+    )
+    assert esc2_semi is False
+
+    cfg_auto = AppConfig(
+        mr_watch=MrWatchConfig(auto_fix=True, max_retries=2, escalate_after_min=60),
+        pipeline=PipelineBehaviorConfig(max_task_cost_usd=5.0),
+    )
+    esc2, r2 = evaluate_mr_watch_escalation(
+        cfg_auto, {"total_cost_usd": 1.0}, {"fix_rounds": 1, "first_triggered_at": old_start}
     )
     assert esc2 is True and "escalateAfter" in r2
 

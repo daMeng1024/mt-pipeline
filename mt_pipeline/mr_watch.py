@@ -379,8 +379,10 @@ def evaluate_mr_watch_escalation(
             f"已达 MR 评审修复最大轮次上限（{fix_rounds}/{mw_cfg.max_retries} 轮），已自动停止防止死循环",
         )
 
+    # 仅在开启 auto_fix=True（无人值守全自动返工）时启用墙钟超时熔断；
+    # 默认半自动模式下每轮返工与闸门 B 均由人工控制（含排队等锁/自测等待），不因墙钟跨度误报熔断
     first_trig = str(watch.get("first_triggered_at") or "").strip()
-    if mw_cfg.escalate_after_min > 0 and fix_rounds > 0 and first_trig:
+    if mw_cfg.auto_fix and mw_cfg.escalate_after_min > 0 and fix_rounds > 0 and first_trig:
         start_dt = _parse_iso_dt(first_trig)
         if start_dt:
             now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)

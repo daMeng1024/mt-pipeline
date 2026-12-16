@@ -160,6 +160,10 @@ class ReviewDecisionRequest(BaseModel):
         default=True,
         description="跨阶段打回默认开新会话（Fresh Context），取消勾选可强行续聊原编码会话",
     )
+    selftest_mode: Optional[SelftestMode] = Field(
+        default=None,
+        description="可选：回炉修复时切换自测模式（如小改动切 unit_only 跳过重跑全量 UI 自测）",
+    )
 
 
 class UpdateDraftRequest(BaseModel):
@@ -280,6 +284,10 @@ class MrWatchFixRequest(BaseModel):
     override_escalation: bool = Field(
         default=False,
         description="若已触发 retries/escalateAfter 熔断升级，需勾选人工放行后再修一轮",
+    )
+    selftest_mode: Optional[SelftestMode] = Field(
+        default=None,
+        description="可选：本轮 MR 评审修复使用的自测模式（不传沿用任务当前模式）",
     )
 
 

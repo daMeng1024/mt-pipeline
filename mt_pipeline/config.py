@@ -126,6 +126,8 @@ class PipelineBehaviorConfig(BaseModel):
     selftest_stall_alert_min: int = 5  # 自动自测超过 N 分钟未打卡即控制群告警「可能卡住」（0 关闭）
     selftest_idle_timeout_min: int = 15  # 自动自测连续 N 分钟无打卡进展才判定卡住终止（取代固定 1800s 硬顶；0 回退固定 timeout_sec）
     selftest_long_run_alert_min: int = 60  # 自动自测总耗时每满 N 分钟发控制群提醒但不终止（0 关闭）
+    build_lock_wait_timeout_min: int = 45  # BUILD_TEST 遇到全局 RUN 锁占用(EXIT=3)时自动排队最长等待分钟数（0 表示立即失败）
+    build_lock_poll_sec: int = 20  # BUILD_TEST 排队等待全局 RUN 锁释放的探测间隔秒数
 
 
 class GitConfig(BaseModel):

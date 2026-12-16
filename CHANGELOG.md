@@ -14,6 +14,10 @@
 - 新增 `AGENTS.md`（`CLAUDE.md` 引用）。
 
 ### Changed
+- **交付与审查闭环四大体验优化**：
+  - **离开自测自动释放全局 `RUN` 租约 & 构建锁自动排队**：无论自测完成、超时还是人工中止，离开 `6. SELFTEST` 时一律自动停止归属当前仓库槽位的受管本地服务（严格校验 `TRADE_ROOT == repo_path`，不触碰其他槽位服务）；`5. BUILD_TEST` 遇到其他任务占用 `RUN` 租约（`EXIT=3`）时不再直接判失败，改为 0 AI 额度自动轮询排队（`pipeline.build_lock_wait_timeout_min` 默认 45 分钟、每 20s 探测，可随时点停止中止），锁释放后自动开编且不消耗自动修复轮次。
+  - **审查回炉与 MR 评审修复支持当轮切换自测模式**：「按审查意见修复」与「合并修复选中评论」操作区新增本轮自测模式下拉框（小改注释/单测可一键切 `unit_only` 跳过重跑全量 UI 自测）。
+  - **MR 评审 `escalate_after_min` 超时熔断仅限全自动模式**：默认半自动模式（`mr_watch.auto_fix=false`）不再按墙钟 60 分钟误报熔断（保留最大轮次与总预算双重熔断），仅全自动无人值守返工模式启用超时升级。
 - **自动自测改为「按打卡续期」+ 断点续测不清空进度**：
   - 续聊重跑 `selftest` 时保留 `docs/selftest-progress.json` 中已 `pass`/`skip` 的检查点与截图证据，仅将未完成项置为 `todo`，切换断点续测提示词并续接原会话（同时开启 CLI `resuming` 保护，防止 AI 误调 `init` 把已有进度清空；传 `--force` 或代码重编后才重置）。
   - 自测阶段不再按固定 `1800s` 总时长硬杀：连续 `pipeline.selftest_idle_timeout_min`（默认 15）分钟无新打卡/报告进展才判定卡住终止；总耗时每满 `pipeline.selftest_long_run_alert_min`（默认 60）分钟在控制群提醒一次但不中断。
@@ -26,6 +30,8 @@
 - 定时任务列表按状态排序：生效在前、已暂停沉底（同状态保持 crontab 原顺序）。
 
 ### Fixed
+- **独立审查（`7. REVIEW`）已确认口径 `[偏离]` 误阻断死循环与 `.jsp` 越界误报**：`parse_review_verdict()` 豁免注明“已确认/可接受/不阻断/口径变更”的受控 `[偏离]`，并在首行明确为 `PASS` / `PASS_WITH_NOTES` 且无硬性 `[缺失]`、`P0`、越界阻断时尊重审查结论直接放行；`build_review_prompt()` 自动注入 MR 评审返工评论与 `product_answers` 产品最新确认口径；`extract_mentioned_files()` 补齐 `jsp/html/css/sh` 等后缀并支持展开 `foo.jsp/js` 斜杠简写。
+- **进闸门 B 前未暂存行尾空白漏检与 `9. DELIVER` 失败不可重跑死胡同**：`8. DRAFT_MR` 与 `9. DELIVER` 前新增 `check_worktree_whitespace()` 自动清理本次新增行上的行尾空格与文件尾多余空行（不动历史行，若有残余冲突/空白错误直接在闸门 B 交付证明标红）；交付在产生新 commit 前被预检拦截或触发 `retry_from_stage("deliver")` 时，自动安全退回闸门 B（`WAIT_MR_APPROVAL`）而非卡死在 `FAILED(deliver)`。
 - **AI 子进程继承 `mt/.venv` 导致外部 Skill 查库报缺 `PyMySQL`**：`run.sh` 改为 `uv sync --frozen -q` 后直接 `exec .venv/bin/uvicorn`（保持原生系统环境变量并消除 `uv run` 双层父进程包装），同时 `engines.py` 与 `cron_ai.py` 增加 `_clean_engine_env()` 兜底剥离外层 `VIRTUAL_ENV` 与 `$VIRTUAL_ENV/bin`，并在 `DEFAULT_CLAUDE_READONLY_TOOLS` 补齐 `Bash(python *)`，使 Claude / AGY 子进程调用 `ep-mysql-search` 等公共 Skill 时直接命中宿主机 Python 环境。
 - **闸门 B「同步写入禅道备注」误判已写过**：原来只要 `deliver_result` 落盘（交付失败也会写）或 MR 有修复轮次就默认不勾，导致首次交付被 `git diff --check` 拦截后重新批准时漏写禅道备注；改为仅当存在「带 `--zentao` 的正式交付执行成功」记录时才默认不勾（详情接口新增 `zentao_note_delivered`）。
 

@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,12 +32,15 @@ from mt_pipeline.gates import (
     evaluate_proof_of_work,
     extract_mentioned_files,
     parse_review_verdict,
+    query_build_queue_status,
     run_build_and_test_gate,
     snapshot_dirty_fingerprint,
+    stop_task_local_services,
 )
 from mt_pipeline.models import SelftestMode, TaskStatus
 from mt_pipeline.mr_deliver import (
     DeliverError,
+    check_worktree_whitespace,
     execute_mr_deliver,
     run_mr_dry_run,
 )
@@ -153,6 +157,17 @@ class PipelineRunner:
     def _get_cancel_event(self, task_id: int) -> Optional[threading.Event]:
         with self._active_lock:
             return self._cancel_events.get(task_id)
+
+    def _clock(self) -> float:
+        return time.monotonic()
+
+    def _wait_or_cancelled(self, task_id: int, timeout_sec: float) -> bool:
+        """可中断等待：返回 True 表示收到人工中止信号。"""
+        ev = self._get_cancel_event(task_id)
+        if ev is not None:
+            return bool(ev.wait(max(0.0, timeout_sec)))
+        time.sleep(max(0.0, timeout_sec))
+        return False
 
     def _publish_state(self, task_id: int) -> None:
         task = self.db.get_task(task_id)
@@ -1118,6 +1133,29 @@ class PipelineRunner:
                     self._stage_draft_mr(task_id)
             elif start_stage == "draft_mr":
                 self._stage_draft_mr(task_id)
+            elif start_stage == "deliver":
+                # 交付阶段禁止绕过人工闸门静默自动 push/写禅道，重跑统一安全退回闸门 B 待人工确认
+                self.db.update_task(
+                    task_id,
+                    status=TaskStatus.WAIT_MR_APPROVAL.value,
+                    current_stage="draft_mr",
+                    error_message="",
+                )
+                self.db.add_event(
+                    task_id,
+                    "DELIVER_RETURNED_TO_GATE_B",
+                    "已从交付中断态安全退回闸门 B（WAIT_MR_APPROVAL），请在核实变更文件与禅道备注勾选后点击批准交付",
+                )
+                self._publish_state(task_id)
+                cur_t = self.db.get_task(task_id)
+                if cur_t:
+                    self._notify(
+                        task_id,
+                        f"【已退回闸门B待确认】#{cur_t['zentao_id']} {cur_t['title']}\n"
+                        f"为防止重复推送或重复写入禅道备注，交付阶段重跑已安全退回闸门 B，请核实后确认批准交付：\n"
+                        f"{format_next_actions_menu(TaskStatus.WAIT_MR_APPROVAL.value, cur_t['zentao_id'])}\n"
+                        f"控制台：{self._task_url(task_id)}",
+                    )
             else:
                 raise RuntimeError(f"不支持从阶段 '{start_stage}' 重跑")
         except Exception as exc:
@@ -2375,83 +2413,137 @@ class PipelineRunner:
         self.db.add_event(task_id, "IMPLEMENT_DONE", "编码实现完成，进入 BUILD_TEST 编译与单测门禁")
 
     def _stage_build_test_with_autofix(self, task_id: int) -> None:
-        """确定性 BUILD_TEST 硬门禁：失败时按配置自动续聊原编码会话修复（最多 N 轮）。"""
+        """确定性 BUILD_TEST 硬门禁：撞全局 RUN 锁时支持自动排队等锁释放；编译/单测失败时自动续聊修复（最多 N 轮）。"""
         max_fixes = max(0, int(self.config.pipeline.build_test_auto_fix_max_rounds))
+        wait_timeout_sec = max(
+            0.0, float(self.config.pipeline.build_lock_wait_timeout_min or 0) * 60.0
+        )
+        poll_sec = max(1.0, float(self.config.pipeline.build_lock_poll_sec or 20))
 
         for round_idx in range(0, max_fixes + 1):
-            task = self.db.get_task(task_id)
-            assert task is not None
-            self.db.update_task(
-                task_id,
-                status=TaskStatus.BUILDING_TESTING.value,
-                current_stage="build_test",
-                error_message="",
-            )
-            self._publish_state(task_id)
-            ws = self._load_workspace(task)
-            repo_path = Path(task["repo_path"])
+            lock_wait_started: Optional[float] = None
+            lock_wait_notified = False
+            empty_retry_budget = 1
 
-            run_id = self.db.create_step_run(
-                task_id=task_id, stage="build_test", engine="build-queue.sh"
-            )
-            log_dir = Path(self.config.paths.log_dir)
-            log_file = log_dir / f"task-{task_id}-build_test-{run_id}.log"
-            trace_file = log_dir / f"task-{task_id}-build_test-{run_id}.events.jsonl"
-            self.db.update_step_run(
-                run_id,
-                log_path=str(log_file),
-                trace_path=str(trace_file),
-                summary="正在通过构建锁执行编译与单测...",
-            )
-            tw = TraceWriter(
-                task_id=task_id,
-                run_id=run_id,
-                stage="build_test",
-                trace_path=trace_file,
-                bus=self.bus,
-            )
-
-            try:
-                gate_res = run_build_and_test_gate(
-                    self.config,
-                    task=task,
-                    repo_path=repo_path,
-                    log_file=log_file,
-                    trace_writer=tw,
+            while True:
+                task = self.db.get_task(task_id)
+                assert task is not None
+                self.db.update_task(
+                    task_id,
+                    status=TaskStatus.BUILDING_TESTING.value,
+                    current_stage="build_test",
+                    error_message="",
                 )
-            except Exception as exc:
+                self._publish_state(task_id)
+                ws = self._load_workspace(task)
+                repo_path = Path(task["repo_path"])
+
+                run_id = self.db.create_step_run(
+                    task_id=task_id, stage="build_test", engine="build-queue.sh"
+                )
+                log_dir = Path(self.config.paths.log_dir)
+                log_file = log_dir / f"task-{task_id}-build_test-{run_id}.log"
+                trace_file = log_dir / f"task-{task_id}-build_test-{run_id}.events.jsonl"
+                self.db.update_step_run(
+                    run_id,
+                    log_path=str(log_file),
+                    trace_path=str(trace_file),
+                    summary="正在通过构建锁执行编译与单测...",
+                )
+                tw = TraceWriter(
+                    task_id=task_id,
+                    run_id=run_id,
+                    stage="build_test",
+                    trace_path=trace_file,
+                    bus=self.bus,
+                )
+
+                try:
+                    gate_res = run_build_and_test_gate(
+                        self.config,
+                        task=task,
+                        repo_path=repo_path,
+                        log_file=log_file,
+                        trace_writer=tw,
+                    )
+                except Exception as exc:
+                    self.db.finish_step_run(
+                        run_id,
+                        status="FAILED",
+                        exit_code=1,
+                        summary=str(exc)[:400],
+                    )
+                    raise
+                ws.write_text(ws.build_test_report_path, gate_res.report_markdown)
                 self.db.finish_step_run(
                     run_id,
-                    status="FAILED",
-                    exit_code=1,
-                    summary=str(exc)[:400],
+                    status="SUCCESS" if gate_res.passed else "FAILED",
+                    exit_code=gate_res.exit_code,
+                    summary=gate_res.summary,
+                    command=gate_res.command_display,
+                    duration_ms=gate_res.duration_ms,
                 )
-                raise
-            ws.write_text(ws.build_test_report_path, gate_res.report_markdown)
-            self.db.finish_step_run(
-                run_id,
-                status="SUCCESS" if gate_res.passed else "FAILED",
-                exit_code=gate_res.exit_code,
-                summary=gate_res.summary,
-                command=gate_res.command_display,
-                duration_ms=gate_res.duration_ms,
-            )
 
-            if gate_res.passed:
-                self.db.add_event(task_id, "BUILD_TEST_PASSED", gate_res.summary)
-                return
+                if gate_res.passed:
+                    self.db.add_event(task_id, "BUILD_TEST_PASSED", gate_res.summary)
+                    return
 
-            if gate_res.resource_blocked:
-                self.db.add_event(
-                    task_id,
-                    "BUILD_TEST_RESOURCE_BLOCKED",
-                    gate_res.summary,
-                    {
-                        "holder_task_id": gate_res.holder_task_id,
-                        "holder_services": gate_res.holder_services,
-                    },
-                )
-                raise RuntimeError(f"[build_test] {gate_res.summary}")
+                if gate_res.resource_blocked:
+                    self.db.add_event(
+                        task_id,
+                        "BUILD_TEST_RESOURCE_BLOCKED",
+                        gate_res.summary,
+                        {
+                            "holder_task_id": gate_res.holder_task_id,
+                            "holder_services": gate_res.holder_services,
+                        },
+                    )
+                    q_status = query_build_queue_status(self.config)
+                    if wait_timeout_sec <= 0 or q_status is None:
+                        raise RuntimeError(f"[build_test] {gate_res.summary}")
+
+                    if lock_wait_started is None:
+                        lock_wait_started = self._clock()
+                    if not lock_wait_notified:
+                        lock_wait_notified = True
+                        wait_min_disp = int(self.config.pipeline.build_lock_wait_timeout_min)
+                        wait_msg = (
+                            f"全局 RUN 锁正被任务 #{gate_res.holder_task_id or '?'} "
+                            f"({gate_res.holder_services or '本地服务'}) 占用，自动排队等待锁释放后开编"
+                            f"（每 {int(poll_sec)}s 0 额度探测，最长等 {wait_min_disp} 分钟，可随时点停止中止）"
+                        )
+                        self.db.add_event(task_id, "BUILD_TEST_WAITING_LOCK", wait_msg)
+                        self._notify(
+                            task_id,
+                            f"【构建锁排队等待中】#{task['zentao_id']} {task['title']}\n"
+                            f"{wait_msg}\n控制台：{self._task_url(task_id)}",
+                        )
+
+                    waited_on_run = False
+                    while str((q_status or {}).get("mode") or "") == "run":
+                        waited_on_run = True
+                        if self._clock() - lock_wait_started >= wait_timeout_sec:
+                            raise RuntimeError(
+                                f"[build_test] 等待全局构建锁释放超时（>{int(wait_timeout_sec // 60)} 分钟）：{gate_res.summary}"
+                            )
+                        if self._wait_or_cancelled(task_id, poll_sec):
+                            raise RuntimeError("[build_test] 已被人工中止，已退出构建锁排队")
+                        q_status = query_build_queue_status(self.config)
+                        if q_status is None:
+                            raise RuntimeError(f"[build_test] {gate_res.summary}")
+
+                    if not waited_on_run:
+                        if empty_retry_budget <= 0:
+                            raise RuntimeError(f"[build_test] {gate_res.summary}")
+                        empty_retry_budget -= 1
+                    self.db.add_event(
+                        task_id,
+                        "BUILD_TEST_LOCK_RELEASED",
+                        "检测到全局 RUN 锁已释放，自动开始执行编译与单测",
+                    )
+                    continue
+
+                break
 
             if round_idx < max_fixes:
                 # 第 1 轮失败沿用原编码会话续聊省额度；第 2 轮起自动切换全新上下文跳出思维定式
@@ -2734,6 +2826,22 @@ class PipelineRunner:
             )
         finally:
             watcher.stop()
+            try:
+                stopped_svcs = stop_task_local_services(
+                    self.config, task=task, repo_path=repo_path
+                )
+                if stopped_svcs:
+                    self.db.add_event(
+                        task_id,
+                        "SELFTEST_SERVICES_STOPPED",
+                        f"离开自测阶段，已自动停止本槽位受管本地服务并释放 RUN 租约：{', '.join(stopped_svcs)}",
+                    )
+            except Exception as stop_exc:
+                self.db.add_event(
+                    task_id,
+                    "SELFTEST_SERVICES_STOP_WARN",
+                    f"自动停止本槽位本地服务出现异常（请留意构建锁状态）: {str(stop_exc)[:200]}",
+                )
         after_mtime = (
             ws.selftest_report_path.stat().st_mtime
             if ws.selftest_report_path.exists()
@@ -2785,7 +2893,15 @@ class PipelineRunner:
         branch_changed = collect_branch_changed_files(
             repo_path, self.config.git.ignored_untracked
         )
-        drift_info = check_scope_drift(ws.read_text(ws.plan_path), branch_changed)
+        mr_fixing_files = [
+            str(c.get("file_path") or "")
+            for c in (((task.get("extra_context") or {}).get("mr_watch") or {}).get("handled_comments") or [])
+            if isinstance(c, dict) and c.get("resolution_status") == "fixing" and c.get("file_path")
+        ]
+        scope_ref_text = ws.read_text(ws.plan_path) + (
+            "\n" + "\n".join(mr_fixing_files) if mr_fixing_files else ""
+        )
+        drift_info = check_scope_drift(scope_ref_text, branch_changed)
         out_of_scope_files = drift_info.get("out_of_scope_files") or []
         if out_of_scope_files:
             self.db.add_event(
@@ -2920,8 +3036,23 @@ class PipelineRunner:
         changed_files = list_changed_relative_paths(
             repo_path, self.config.git.ignored_untracked
         )
+        ws_rc, ws_err, ws_fixed = check_worktree_whitespace(
+            repo_path, [f["path"] for f in changed_files], auto_fix=True
+        )
+        if ws_fixed:
+            self.db.add_event(
+                task_id,
+                "WHITESPACE_AUTOFIXED",
+                f"进闸门 B 前自动清理了 {len(ws_fixed)} 个改动文件的新增行尾空白/末尾多余空行：{', '.join(ws_fixed[:5])}",
+                {"files": ws_fixed},
+            )
+            changed_files = list_changed_relative_paths(
+                repo_path, self.config.git.ignored_untracked
+            )
 
         _, dry_run_out = run_mr_dry_run(self.config, repo_path=repo_path)
+        if ws_rc != 0 and ws_err:
+            dry_run_out = (dry_run_out + f"\n\n[WARNING] git diff --check 未通过:\n{ws_err}").strip()
 
         eng_cfg = self.resolve_stage_engine(task, "draft_mr")
         eng_cfg.readonly = True
@@ -2970,6 +3101,7 @@ class PipelineRunner:
         update_payload: Dict[str, Any] = {
             "dry_run_output": dry_run_out,
             "suggested_files": [f["path"] for f in changed_files],
+            "whitespace_check_error": ws_err if ws_rc != 0 else "",
         }
         if parsed:
             for k in ("commit_message", "mr_title", "mr_description", "zentao_note"):
@@ -3096,6 +3228,7 @@ class PipelineRunner:
         )
         self._publish_state(task_id)
         ws = self._load_workspace(task)
+        head_before = self._get_repo_head_sha(task.get("repo_path") or "")
         run_id = self.db.create_step_run(
             task_id=task_id,
             stage="deliver",
@@ -3297,4 +3430,53 @@ class PipelineRunner:
                     f"任务仍停留在闸门 B，可回复 `重跑 draft_mr` 重新生成草稿，或前往控制台编辑：{self._task_url(task_id)}",
                 )
                 return
+            head_after = self._get_repo_head_sha(task.get("repo_path") or "")
+            if head_before and head_after == head_before:
+                # 在 git commit 之前即被拦截（如 git diff --check / 禅道预检），未产生任何外部写副作用，安全退回闸门 B
+                try:
+                    subprocess.run(
+                        ["git", "-C", str(task["repo_path"]), "reset", "-q"],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+                err_txt = str(exc)[:500]
+                self.db.update_task(
+                    task_id,
+                    status=TaskStatus.WAIT_MR_APPROVAL.value,
+                    current_stage="draft_mr",
+                    error_message=err_txt,
+                )
+                self.db.add_event(
+                    task_id,
+                    "DELIVER_PRECOMMIT_BLOCKED",
+                    f"交付在提交前被预检拦截（未产生提交/推送/禅道备注），已自动退回闸门 B：{err_txt[:300]}",
+                )
+                self._publish_state(task_id)
+                self._notify(
+                    task_id,
+                    f"【交付预检拦截 · 已退回闸门B】#{task['zentao_id']} {task['title']}\n"
+                    f"原因：{err_txt}\n\n"
+                    f"尚未产生 git commit / push / 禅道备注，已自动退回闸门 B，修正后可直接在闸门 B 重新批准交付：\n"
+                    f"{format_next_actions_menu(TaskStatus.WAIT_MR_APPROVAL.value, task['zentao_id'])}\n"
+                    f"控制台：{self._task_url(task_id)}",
+                )
+                return
             self._fail_task(task_id, "deliver", str(exc))
+
+    @staticmethod
+    def _get_repo_head_sha(repo_path: str | Path) -> str:
+        p = Path(repo_path) if repo_path else None
+        if not p or not p.exists():
+            return ""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(p), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+        except Exception:
+            return ""

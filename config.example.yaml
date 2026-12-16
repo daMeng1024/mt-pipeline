@@ -68,6 +68,10 @@ pipeline:
   selftest_idle_timeout_min: 15
   # 自动自测总耗时每满 N 分钟在控制群提醒一次但不终止（0 关闭）
   selftest_long_run_alert_min: 60
+  # BUILD_TEST 撞上其他任务本地服务 RUN 租约（EXIT=3）时自动排队等待上限（分钟，0 表示立即失败）
+  build_lock_wait_timeout_min: 45
+  # BUILD_TEST 排队等待 RUN 锁释放的轮询间隔（秒）
+  build_lock_poll_sec: 20
 
 mr_watch:
   enabled: true

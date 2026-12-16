@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from mt_pipeline.config import AppConfig
 from mt_pipeline.workspace import TaskWorkspace
@@ -71,6 +72,152 @@ def run_mr_dry_run(
     return proc.returncode, out
 
 
+_HUNK_ADDED_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _parse_added_line_numbers(repo_path: Path, rel_path: str) -> Set[int]:
+    """返回 tracked 文件相对 HEAD 新增/修改行的 1-based 行号集合。"""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "diff", "-U0", "HEAD", "--", rel_path],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    added: Set[int] = set()
+    for ln in (proc.stdout or "").splitlines():
+        m = _HUNK_ADDED_RE.match(ln)
+        if not m:
+            continue
+        start = int(m.group(1))
+        cnt = int(m.group(2)) if m.group(2) is not None else 1
+        for num in range(start, start + cnt):
+            added.add(num)
+    return added
+
+
+def _strip_trailing_ws_on_lines(raw: bytes, target_lines: Optional[Set[int]]) -> bytes:
+    """仅对 target_lines（None 表示全文件）剥离行尾空格/Tab 与文件尾多余连续空行，保留原换行符风格。"""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return raw
+
+    out_lines: List[str] = []
+    for idx, line in enumerate(lines, 1):
+        if target_lines is None or idx in target_lines:
+            if line.endswith("\r\n"):
+                nl, body = "\r\n", line[:-2]
+            elif line.endswith("\n"):
+                nl, body = "\n", line[:-1]
+            elif line.endswith("\r"):
+                nl, body = "\r", line[:-1]
+            else:
+                nl, body = "", line
+            out_lines.append(body.rstrip(" \t") + nl)
+        else:
+            out_lines.append(line)
+
+    # 清理文件末尾多余空行（new blank line at EOF）：仅当末尾空行属于本次新增行时裁剪
+    while len(out_lines) >= 1 and out_lines[-1] in ("\n", "\r\n", "\r"):
+        last_idx = len(out_lines)
+        if target_lines is not None and last_idx not in target_lines:
+            break
+        out_lines.pop()
+
+    return "".join(out_lines).encode("utf-8")
+
+
+def check_worktree_whitespace(
+    repo_path: str | Path,
+    files: List[str],
+    *,
+    auto_fix: bool = False,
+) -> Tuple[int, str, List[str]]:
+    """对工作区变更文件（含未暂存与新增文件）执行 git diff --check 预检，可选自动清理新增行尾空白与文件尾空行。
+    返回 (exit_code, issues_output, fixed_files)。
+    """
+    repo = Path(repo_path)
+    cleaned = [f.strip() for f in (files or []) if f and f.strip()]
+    if not cleaned or not repo.exists():
+        return 0, "", []
+
+    tracked: List[str] = []
+    untracked: List[str] = []
+    for rel in cleaned:
+        fp = repo / rel
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        is_tr = (
+            subprocess.run(
+                ["git", "-C", str(repo), "ls-files", "--error-unmatch", "--", rel],
+                capture_output=True,
+                timeout=10,
+            ).returncode
+            == 0
+        )
+        if is_tr:
+            tracked.append(rel)
+        else:
+            untracked.append(rel)
+
+    fixed_files: List[str] = []
+    if auto_fix:
+        for rel in tracked:
+            fp = repo / rel
+            raw = fp.read_bytes()
+            if b"\x00" in raw:
+                continue
+            added = _parse_added_line_numbers(repo, rel)
+            if not added:
+                continue
+            new_raw = _strip_trailing_ws_on_lines(raw, added)
+            if new_raw != raw:
+                fp.write_bytes(new_raw)
+                fixed_files.append(rel)
+        for rel in untracked:
+            fp = repo / rel
+            raw = fp.read_bytes()
+            if b"\x00" in raw:
+                continue
+            new_raw = _strip_trailing_ws_on_lines(raw, None)
+            if new_raw != raw:
+                fp.write_bytes(new_raw)
+                fixed_files.append(rel)
+
+    issue_chunks: List[str] = []
+    if tracked:
+        proc_t = subprocess.run(
+            ["git", "-C", str(repo), "diff", "HEAD", "--check", "--", *tracked],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        out_t = ((proc_t.stdout or "") + "\n" + (proc_t.stderr or "")).strip()
+        if proc_t.returncode != 0 and out_t:
+            issue_chunks.append(out_t)
+
+    for rel in untracked:
+        fp = repo / rel
+        raw = fp.read_bytes()
+        if b"\x00" in raw:
+            continue
+        proc_u = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--no-index", "--check", "--", "/dev/null", rel],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out_u = (proc_u.stdout or "").strip()
+        if proc_u.returncode >= 2 and out_u:
+            issue_chunks.append(out_u)
+
+    joined = "\n".join(issue_chunks).strip()
+    return (2 if joined else 0), joined, fixed_files
+
+
 def stage_selected_files(repo_path: str | Path, files: List[str]) -> Tuple[int, str]:
     """按用户勾选的文件逐个 git add，绝不执行 git add -A。"""
     p = Path(repo_path)
@@ -134,6 +281,7 @@ def execute_mr_deliver(
         raise DeliverError("Commit 信息为空，请先补全 MR 草稿")
 
     if not dry_run_only:
+        check_worktree_whitespace(repo_path, selected_files, auto_fix=True)
         rc_add, out_add = stage_selected_files(repo_path, selected_files)
         if rc_add != 0:
             raise DeliverError(f"git add 失败: {out_add}")

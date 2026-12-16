@@ -675,7 +675,7 @@ def build_selftest_resume_prompt(
 3. **只补测下方 `[TODO]` 检查点**：每个待测点开始与结束时打卡（超过 {stall_min} 分钟未打卡会告警，长耗时步骤中途可重复打卡更新进展）：
    `{progress_cli} set <编号> doing "<当前动作>"`
    `{progress_cli} set <编号> pass "<验证结论>" --evidence selftest-xx.jpg`
-4. **汇总完整自测报告**：待补测项全部完成后，**必须完整重写 `{workspace.selftest_report_path}`**（并在回复中给摘要），覆盖本单全部 {len(items)} 个检查点（合并前序已通过项的结论/证据与本轮补测结果，包含测试环境、逐场景操作+证据、自测数据痕迹清单、未覆盖项及原因；保留本地服务运行与自测数据痕迹，禁止 commit/push/写禅道，报告写完前进度文件不得残留 `doing` / `investigating`）。
+4. **汇总完整自测报告**：待补测项全部完成后，**必须完整重写 `{workspace.selftest_report_path}`**（并在回复中给摘要），覆盖本单全部 {len(items)} 个检查点（合并前序已通过项的结论/证据与本轮补测结果，包含测试环境、逐场景操作+证据、自测数据痕迹清单、未覆盖项及原因；保留数据库自测数据痕迹，自测结束后流水台会自动停止本槽位本地服务以释放构建锁，禁止 commit/push/写禅道，报告写完前进度文件不得残留 `doing` / `investigating`）。
 
 ## 已完成检查点（共 {len(done_lines)} 项，直接沿用结论与 `{workspace.evidence_dir}` 中已有截图，勿重测）
 {done_block}
@@ -711,6 +711,34 @@ def build_review_prompt(
         if oos_list
         else "（程序预检未发现方案提及清单之外的非测试文件改动）"
     )
+    mr_watch = ((task.get("extra_context") or {}).get("mr_watch") or {})
+    mr_prod_ans = str(mr_watch.get("product_answers") or "").strip()
+    mr_fixing_notes = [
+        c
+        for c in (mr_watch.get("handled_comments") or [])
+        if isinstance(c, dict) and c.get("resolution_status") == "fixing"
+    ]
+    mr_amend_parts: List[str] = []
+    if mr_prod_ans:
+        mr_amend_parts.append(f"**产品最新确认口径**：\n{mr_prod_ans[:1500]}")
+    if mr_fixing_notes:
+        note_lines = []
+        for idx, c in enumerate(mr_fixing_notes[:12], 1):
+            loc = f" (`{c.get('file_path')}`)" if c.get("file_path") else ""
+            tr_sum = str((c.get("triage") or {}).get("summary") or "").strip()
+            head_ln = str(c.get("body") or "").strip().splitlines()[0][:120]
+            note_lines.append(
+                f"{idx}. {c.get('author') or 'reviewer'}{loc}: {head_ln}"
+                + (f"（核实：{tr_sum}）" if tr_sum else "")
+            )
+        mr_amend_parts.append("**本轮采纳修复的 MR 评审意见**：\n" + "\n".join(note_lines))
+    mr_amend_block = (
+        "\n### MR 评审返工与产品最新确认口径（优先级高于原始禅道与旧方案描述）\n"
+        + "\n\n".join(mr_amend_parts)
+        + "\n"
+        if mr_amend_parts
+        else ""
+    )
 
     return f"""你是用户的独立代码审查与需求验收代理，当前处于【阶段 7：推送前独立代码审查 + 需求覆盖与越界检查（REVIEW）】。
 
@@ -718,7 +746,7 @@ def build_review_prompt(
 1. **严格只读**：不得修改任何代码文件、不切分支、不提交、不发布 GitLab 评论。
 2. 下面已经附带本次分支完整的文件状态、diff、原始禅道需求、已批准方案以及程序预检出的计划外改动清单；如需确认上下文调用方，可用只读工具查看仓库 `{repo_path}` 内代码。
 3. 必须同时完成三项核查：
-   - **需求覆盖对照（Drift Check）**：逐条核对原始禅道需求与已批准方案中的每项业务要求/验收点，在diff中确认是否落实；逐条标明 `[已覆盖]`、`[缺失]` 或 `[偏离]`。
+   - **需求覆盖对照（Drift Check）**：逐条核对原始禅道需求、已批准方案（以及下方可能附带的 MR 评审返工与产品最新确认口径）中的每项业务要求/验收点，在 diff 中确认是否落实；逐条标明 `[已覆盖]`、`[缺失]` 或 `[偏离]`（若已按方案拍板决策或产品最新确认口径调整了原始描述，请标 `[已覆盖]` 并注明已确认口径，不要标阻断型缺失/偏离）。
    - **改动范围越界核对**：逐个核查下面“程序预检计划外文件”，确属必要联动写明原因，确属无关修改/格式化噪声标 `[越界-阻断]` 或 `[越界-关注]`。
    - **代码工程质量审查**：Java/Spring/MyBatis 正确性（事务边界、并发锁顺序、`@SyncLockable`、NPE、分页语义、tk.mybatis `insertList` null 覆盖默认值、下划线列映射）、SQL 性能与索引、是否把 `.sql` 或临时文件误放进仓库、幂等与回归风险。
 4. 只报有确凿代码证据的真实问题，按 `[P0 阻断]`、`[P1 高风险]`、`[P2 建议]` 严格标注分级，每条给出准确文件路径和行号。
@@ -732,6 +760,7 @@ def build_review_prompt(
 {req_block}
 ### 已批准方案（plan.md）
 {plan_md[:5000]}
+{mr_amend_block}
 
 ### 构建与单测门禁结论
 {build_md[:1200]}

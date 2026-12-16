@@ -1182,9 +1182,19 @@ function renderDetail() {
           hintText: '支持 Ctrl+V 贴图 · 附带截图会自动交给修复代理查看',
         })}
       </div>
-      <label class="check-row" style="margin-bottom:8px;">
-        <input type="checkbox" id="chkReviewFresh" checked /> 回炉修复时开新会话（Fresh Context：喂入方案 + 真实 diff + 审查清单，防上下文腐化）
-      </label>
+      <div class="row" style="flex-wrap:wrap;gap:12px;margin-bottom:8px;">
+        <label class="check-row">
+          <input type="checkbox" id="chkReviewFresh" checked /> 回炉修复时开新会话（Fresh Context：喂入方案 + 真实 diff + 审查清单，防上下文腐化）
+        </label>
+        <label class="muted-sm" style="display:inline-flex;align-items:center;gap:6px;">
+          本轮自测模式：
+          <select id="selReviewSelftestMode" style="width:auto;padding:3px 8px;">
+            <option value="auto_local" ${t.selftest_mode === 'auto_local' ? 'selected' : ''}>auto_local（自动起服务联调）</option>
+            <option value="unit_only" ${t.selftest_mode === 'unit_only' ? 'selected' : ''}>unit_only（仅跑编译单测，小改推荐）</option>
+            <option value="manual_local" ${t.selftest_mode === 'manual_local' ? 'selected' : ''}>manual_local（人工自测）</option>
+          </select>
+        </label>
+      </div>
       <div class="row">
         <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'fix')">按审查意见自动修复</button>
         <button class="warn" ${t.is_running ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'ignore')">已知晓，忽略阻断继续起草 MR</button>
@@ -4194,10 +4204,11 @@ async function submitReviewDecision(taskId, decision) {
   const note = (document.getElementById('reviewDecisionNote')?.value || getComposerDraft('reviewDecision')).trim();
   const images = getSlotImageFilenames('reviewDecision');
   const fresh_session = document.getElementById('chkReviewFresh') ? !!document.getElementById('chkReviewFresh').checked : true;
+  const selftest_mode = document.getElementById('selReviewSelftestMode')?.value || undefined;
   try {
     await api(`/api/tasks/${taskId}/review-decision`, {
       method: 'POST',
-      body: JSON.stringify({ decision, note, images, fresh_session }),
+      body: JSON.stringify({ decision, note, images, fresh_session, selftest_mode }),
     });
     clearSlot('reviewDecision');
     state.userPinnedTab = false;
@@ -4259,10 +4270,11 @@ async function triggerMrWatchFix(taskId) {
   const images = getSlotImageFilenames('mrWatchFix');
   const fresh_session = document.getElementById('chkMrWatchFresh') ? !!document.getElementById('chkMrWatchFresh').checked : true;
   const override_escalation = !!document.getElementById('chkMrWatchOverride')?.checked;
+  const selftest_mode = document.getElementById('selMrWatchSelftestMode')?.value || undefined;
   try {
     const res = await api(`/api/tasks/${taskId}/mr-watch/fix`, {
       method: 'POST',
-      body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation }),
+      body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation, selftest_mode }),
     });
     clearSlot('mrWatchFix');
     note_ids.forEach(nid => { delete state.mrCheckedNotes[nid]; });
@@ -4934,8 +4946,16 @@ function renderMrWatchSection(t, mw, mrInq, art) {
             hintText: '核实结论与产品确认口径已自动带入，这里只填额外补充即可',
           })}
         </div>
-        <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:8px;">
+        <div class="row" style="flex-wrap:wrap;gap:12px;margin-bottom:8px;">
           <label class="check-row"><input type="checkbox" id="chkMrWatchFresh" checked /> 开新会话修复（Fresh Context）</label>
+          <label class="muted-sm" style="display:inline-flex;align-items:center;gap:6px;">
+            本轮自测模式：
+            <select id="selMrWatchSelftestMode" style="width:auto;padding:3px 8px;">
+              <option value="auto_local" ${t.selftest_mode === 'auto_local' ? 'selected' : ''}>auto_local（自动起服务联调）</option>
+              <option value="unit_only" ${t.selftest_mode === 'unit_only' ? 'selected' : ''}>unit_only（仅跑编译单测，小改推荐）</option>
+              <option value="manual_local" ${t.selftest_mode === 'manual_local' ? 'selected' : ''}>manual_local（人工自测）</option>
+            </select>
+          </label>
           ${mw?.escalated ? `<label class="check-row" style="color:var(--danger);"><input type="checkbox" id="chkMrWatchOverride" /> 人工确认解除熔断再修一轮</label>` : ''}
         </div>
         <div class="row" style="flex-wrap:wrap;gap:8px;">

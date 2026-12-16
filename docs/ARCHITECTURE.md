@@ -162,9 +162,9 @@ sequenceDiagram
 | 模块 | 职责 |
 |---|---|
 | `mt_pipeline/app.py` | FastAPI 应用入口、生命周期管理、全部 REST/SSE API、图片附件上传/读取、极简全文阅读页 `GET /api/tasks/{id}/docs/{kind}`、会话轮次统计 |
-| `mt_pipeline/runner.py` | 9 阶段流水线核心状态机编排器、需求解读自动衔接、跨阶段 Fresh Context 切换、构建失败带错回炉、预算熔断校验、节点摘要通知 |
+| `mt_pipeline/runner.py` | 9 阶段流水线核心状态机编排器、需求解读自动衔接、跨阶段 Fresh Context 切换、构建锁排队等待与失败带错回炉、离开自测自动停本槽位服务、交付预检拦截安全回退闸门 B、预算熔断校验、节点摘要通知 |
 | `mt_pipeline/engines.py` | 多引擎（`claude` / `agy` / `codex` / `mock`）无头命令行构造、流式输出解析、偶发网络重试、`--resume` 增量费用水位去重、熔断与取消控制 |
-| `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁（含 `EXIT=3` 资源锁冲突零额度识别）、Maven/Gradle 命令推断、Surefire/JUnit 解析、交付证明（PoW）、范围漂移预检、跨单改同文件冲突预警 |
+| `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁与状态探测（含 `EXIT=3` 资源锁冲突零额度识别）、按槽位隔离停止受管本地服务、Maven/Gradle 命令推断、Surefire/JUnit 解析、交付证明（PoW）、范围漂移预检（含 `.jsp` 与 `jsp/js` 简写展开）、跨单改同文件冲突预警 |
 | `mt_pipeline/db.py` | SQLite 持久化层与在线列迁移（`tasks`, `repo_slots`, `step_runs`, `task_events`, `task_messages`, `product_inquiries`） |
 | `mt_pipeline/models.py` | 状态枚举 `TaskStatus` 与全部 API Pydantic 请求契约 |
 | `mt_pipeline/config.py` | YAML 配置模型（`projects` 契约、`engines`、`pipeline`、`dingtalk_control`、`product_qa`、`mr_watch`、`quotas`、`repo_pool`） |
@@ -174,8 +174,8 @@ sequenceDiagram
 | `mt_pipeline/dingtalk_bot.py` | 钉钉专属控制群 0 额度轮询引擎、指令解析、`@机器人` 前缀剥离、按章节分段发送全文、全维度调预算/切引擎/选产品/吸收回复 |
 | `mt_pipeline/notifier.py` | 通知投递适配器：自定义群机器人 Webhook（含 HMAC-SHA256 加签）、`dws-wrapper` 群消息/文件、兼容通知脚本 |
 | `mt_pipeline/product_qa.py` | 方案技术/业务问题自动拆分、钉钉项目表查产品/测试、建专项群/私聊发送与 5 分钟轮询防串单回读 |
-| `mt_pipeline/mr_watch.py` | GitLab MR 评审意见 0 额度轮询、结构化只读核实分流（`fix`/`wontfix`/`ask_product`）、一键回复并 `Resolve`、多评论批量打包与熔断升级 |
-| `mt_pipeline/mr_deliver.py` | `mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
+| `mt_pipeline/mr_watch.py` | GitLab MR 评审意见 0 额度轮询、结构化只读核实分流（`fix`/`wontfix`/`ask_product`）、一键回复并 `Resolve`、多评论批量打包与熔断升级（墙钟超时熔断仅限 `auto_fix` 全自动模式） |
+| `mt_pipeline/mr_deliver.py` | 工作区新增行尾空白自动清理与 `git diff --check` 预检、`mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI 套餐额度只读缓存查询 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
