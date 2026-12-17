@@ -341,6 +341,30 @@ async function api(url, opts = {}) {
   return ct.includes('application/json') ? res.json() : res.text();
 }
 
+function openImageLightbox(src, alt = '') {
+  if (!src || !/^(https?:\/\/|\/|data:image\/)/i.test(src)) return;
+  const mask = document.getElementById('imgLightbox');
+  const img = document.getElementById('imgLightboxImg');
+  const cap = document.getElementById('imgLightboxCaption');
+  const link = document.getElementById('imgLightboxLink');
+  if (!mask || !img) {
+    window.open(src, '_blank');
+    return;
+  }
+  img.src = src;
+  img.alt = alt || '';
+  if (cap) cap.textContent = alt || src.split('/').pop() || '';
+  if (link) link.href = src;
+  mask.style.display = 'flex';
+}
+
+function closeImageLightbox() {
+  const mask = document.getElementById('imgLightbox');
+  const img = document.getElementById('imgLightboxImg');
+  if (mask) mask.style.display = 'none';
+  if (img) img.src = '';
+}
+
 function copyText(text, label = '已复制到剪贴板') {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(() => toast(label)).catch(() => fallbackCopy(text, label));
@@ -487,6 +511,18 @@ async function loadHealth() {
   renderProjectOptions();
   renderEngineOverrideInputs();
   syncQuotaTtlControlFromHealth();
+  syncFeatureTabsFromHealth();
+}
+
+function syncFeatureTabsFromHealth() {
+  const feat = state.health?.features || {};
+  const cronBtn = document.getElementById('tabBtnCron');
+  const memBtn = document.getElementById('tabBtnMemory');
+  if (cronBtn) cronBtn.style.display = feat.cron_admin === false ? 'none' : '';
+  if (memBtn) memBtn.style.display = feat.memory_web ? '' : 'none';
+  if ((state.mainPage === 'memory' && !feat.memory_web) || (state.mainPage === 'cron' && feat.cron_admin === false)) {
+    switchMainPage('workbench');
+  }
 }
 
 function renderProjectOptions() {
@@ -615,6 +651,7 @@ function renderQuotaOverview() {
   if (!data) return;
   if (data.enabled === false) {
     sec.style.display = 'none';
+    syncWorkbenchHeight();
     return;
   }
   sec.style.display = '';
@@ -629,6 +666,7 @@ function renderQuotaOverview() {
   const providers = data.providers || [];
   if (!providers.length) {
     strip.innerHTML = '<span class="muted-sm">暂未配置额度提供商</span>';
+    syncWorkbenchHeight();
     return;
   }
   const renderGroupPill = (pillName, titleHead, g, p) => {
@@ -675,6 +713,7 @@ function renderQuotaOverview() {
     }
     return [renderGroupPill(name, `${name}${planText}`, validGroups[0], p)];
   }).join('');
+  syncWorkbenchHeight();
 }
 
 async function loadRepos() {
@@ -714,12 +753,20 @@ async function loadTasks() {
   renderTaskList();
 }
 
+function syncWorkbenchHeight() {
+  const grid = document.getElementById('workbenchGrid');
+  if (!grid || grid.style.display === 'none') return;
+  const top = grid.getBoundingClientRect().top + window.scrollY;
+  document.documentElement.style.setProperty('--wb-top', `${Math.round(top)}px`);
+}
+
 function toggleRepoOverview(forceOpen = false) {
   state.repoOverviewExpanded = forceOpen ? true : !state.repoOverviewExpanded;
   document.getElementById('repoOverviewBody').style.display = state.repoOverviewExpanded ? 'flex' : 'none';
   document.getElementById('btnToggleRepoOverview').textContent = state.repoOverviewExpanded ? '收起' : '展开';
   const arr = document.getElementById('repoOverviewArrow');
   if (arr) arr.textContent = state.repoOverviewExpanded ? '▾' : '▸';
+  syncWorkbenchHeight();
 }
 
 function openCreateWithRepo(project, slotName) {
@@ -748,7 +795,7 @@ function renderRepoOverview() {
   const total = state.repos.length;
   const freeClean = state.repos.filter(r => r.exists && !r.lock_task_id && r.is_clean).length;
   document.getElementById('repoOverviewTitle').textContent =
-    `独立仓库池总览（${freeClean}/${total} 空闲干净）`;
+    `仓库池 ${freeClean}/${total} 空闲`;
 
   const repoStrip = document.getElementById('repoPreviewStrip');
   if (repoStrip) {
@@ -818,12 +865,20 @@ function renderRepoOverview() {
       </div>
     `;
   }).join('');
+  syncWorkbenchHeight();
+}
+
+function toggleKpiFilter(f) {
+  setFilter(state.filter === f ? 'all' : f);
 }
 
 function setFilter(f) {
   state.filter = f;
   document.querySelectorAll('#filterBar .chip').forEach(c => {
     c.classList.toggle('active', c.dataset.filter === f);
+  });
+  document.querySelectorAll('#kpiBar .kpi-chip').forEach(c => {
+    c.classList.toggle('active', c.dataset.kpiFilter === f);
   });
   renderTaskList();
 }
@@ -967,6 +1022,8 @@ async function selectTask(taskId, preserveTab = false) {
   renderTaskList();
   await reloadSelectedDetail(preserveTab);
   if (switching) {
+    const db = document.getElementById('detailBody');
+    if (db) db.scrollTop = 0;
     openSSE(taskId);
   }
 }
@@ -1007,19 +1064,24 @@ function renderDetail() {
     : '';
   document.getElementById('detailHeaderTitle').innerHTML =
     `<span>#${esc(t.zentao_id)} ${esc(t.title)}</span>` +
-    `<span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span>` +
-    `<span class="muted-sm" style="${budgetWarn ? 'color:var(--danger);font-weight:600;' : ''}">` +
-      `费用 $${Number(budget.spent_usd || 0).toFixed(3)}` +
-      (budget.limit_usd > 0 ? ` / $${Number(budget.limit_usd).toFixed(2)}` : ' / 总预算不限') +
-      esc(curStageEngText + curStageCapText) +
-    `</span>` +
-    `<button class="mini-btn" onclick="openBudgetModal(${t.id})">引擎 / 预算</button>`;
+    `<span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span>`;
 
+  const canRetryStage = !t.is_running && t.status !== 'DELIVERED';
+  const canReleaseSlot = !t.is_running && Boolean(t.repo_slot);
+  const canCancelTask = !t.is_running && !['DELIVERED', 'CANCELLED'].includes(t.status);
+  const keepMoreOpen = state.lastHeaderTaskId === t.id && Boolean(document.querySelector('#detailHeaderActions details.more-menu[open]'));
+  state.lastHeaderTaskId = t.id;
   document.getElementById('detailHeaderActions').innerHTML = `
-    <button onclick="reloadSelectedDetail(true)">刷新</button>
-    ${!t.is_running && t.status !== 'DELIVERED' ? `<button onclick="retryPrompt(${t.id})">指定阶段重跑</button>` : ''}
-    ${!t.is_running && t.repo_slot ? `<button onclick="releaseSlot('${esc(t.repo_slot)}')">释放仓库锁</button>` : ''}
-    ${!t.is_running && !['DELIVERED', 'CANCELLED'].includes(t.status) ? `<button class="danger" onclick="cancelTask(${t.id})">取消任务</button>` : ''}
+    <button type="button" class="mini-btn icon-btn" title="刷新当前任务详情" onclick="reloadSelectedDetail(true)">⟳</button>
+    <details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
+      <summary class="mini-btn">⋯ 更多</summary>
+      <div class="more-menu-list">
+        <button type="button" onclick="openBudgetModal(${t.id})">引擎 / 预算</button>
+        ${canRetryStage ? `<button type="button" onclick="retryPrompt(${t.id})">指定阶段重跑</button>` : ''}
+        ${canReleaseSlot ? `<button type="button" onclick="releaseSlot('${esc(t.repo_slot)}')">释放仓库锁</button>` : ''}
+        ${canCancelTask ? `<div class="more-menu-sep"></div><button type="button" class="danger-text" onclick="cancelTask(${t.id})">取消任务</button>` : ''}
+      </div>
+    </details>
   `;
 
   const activeStage = normalizeStageTab(state.activeTab);
@@ -1030,8 +1092,9 @@ function renderDetail() {
       <div class="stepper">${STEPS.map(s => {
         const cls = stepClass(t, s.key);
         const selCls = activeStage === s.key ? ' selected' : '';
+        const stepLbl = cls === 'done' ? `✓${s.label}` : s.label;
         return `<div class="step-box ${cls}${selCls}" onclick="switchTab('${esc(s.key)}')" title="${esc('点击查看「' + s.label + '」做了什么 · ' + s.short)}">
-           <span class="step-label">${esc(s.label)}</span>
+           <span class="step-label">${esc(stepLbl)}</span>
            <div class="step-tip">
              <div class="step-tip-title">${esc(s.label)}（<code>${esc(s.key)}</code>）· 点击查看本节点</div>
              <div>${esc(s.desc)}</div>
@@ -1043,17 +1106,8 @@ function renderDetail() {
         🗺️ 流转图
       </button>
       <button type="button" class="step-logs-btn ${activeStage === 'logs' ? 'selected' : ''}" onclick="switchTab('logs')" title="查看全流程阶段执行记录与审计事件流">
-        📜 全局轨迹 (${runs.length})
+        📜 轨迹 (${runs.length})
       </button>
-    </div>
-  `;
-
-  const metaHtml = `
-    <div class="meta-grid">
-      <div>禅道：<a href="${esc(t.zentao_url)}" target="_blank">${esc(t.item_type)}-${esc(t.zentao_id)}</a> | 自测模式：<code>${esc(t.selftest_mode || 'auto_local')}</code></div>
-      <div>项目 / 仓库：<code>${esc(t.project)}</code> / <code>${esc(t.repo_slot || '未分配')}</code></div>
-      <div>目标分支：<code>${esc(t.branch_name || '-')}</code></div>
-      <div>产物目录：<code>${esc(t.workspace_dir || '-')}</code></div>
     </div>
   `;
 
@@ -1062,12 +1116,27 @@ function renderDetail() {
   const takeoverStageKey = takeoverStageOrder.find(k => takeover[k]) || '';
   const activeTakeoverCmd = takeoverStageKey ? takeover[takeoverStageKey] : '';
   const takeoverStageLabel = STEP_MAP[takeoverStageKey]?.label || takeoverStageKey;
-  const takeoverHtml = activeTakeoverCmd ? `
-    <div class="takeover-bar">
-      <div><strong>终端无缝接管${takeoverStageLabel ? `（${esc(takeoverStageLabel)}）` : ''}：</strong><code>${esc(activeTakeoverCmd)}</code></div>
-      <button class="mini-btn" onclick="copyText(${JSON.stringify(activeTakeoverCmd)}, '已复制终端接管命令')">复制命令</button>
+  const costText = budget.limit_usd > 0
+    ? `$${Number(budget.spent_usd || 0).toFixed(3)} / $${Number(budget.limit_usd).toFixed(2)}`
+    : `$${Number(budget.spent_usd || 0).toFixed(3)}`;
+  const costTip = `费用 $${Number(budget.spent_usd || 0).toFixed(3)} / ${budget.limit_usd > 0 ? '$' + Number(budget.limit_usd).toFixed(2) : '总预算不限'}${curStageEngText}${curStageCapText}`;
+
+  const metaHtml = `
+    <div class="meta-line">
+      <span>禅道 <a href="${esc(t.zentao_url)}" target="_blank">${esc(t.item_type)}-${esc(t.zentao_id)}</a></span>
+      <span>${esc(t.project)}${t.repo_slot ? ` / <code>${esc(t.repo_slot)}</code>` : ' / 未分配'}</span>
+      ${t.branch_name
+        ? `<span>分支 <code class="meta-code" data-copy="${esc(t.branch_name)}" onclick="copyText(this.dataset.copy, '已复制分支名')" title="${esc('点击复制分支名：' + t.branch_name)}">${esc(t.branch_name)}</code></span>`
+        : '<span>分支 <code>-</code></span>'}
+      <span>自测 <code>${esc(t.selftest_mode || 'auto_local')}</code></span>
+      <span title="${esc(costTip)}" style="cursor:help;${budgetWarn ? 'color:var(--danger);font-weight:600;' : ''}">费用 ${esc(costText)}</span>
+      ${(activeTakeoverCmd || t.workspace_dir) ? `
+        <span class="meta-line-actions">
+          ${activeTakeoverCmd ? `<button type="button" class="mini-btn" data-copy="${esc(activeTakeoverCmd)}" onclick="copyText(this.dataset.copy, '已复制终端接管命令')" title="${esc('终端无缝接管' + (takeoverStageLabel ? '（' + takeoverStageLabel + '）' : '') + '：' + activeTakeoverCmd)}">⌨ 接管命令</button>` : ''}
+          ${t.workspace_dir ? `<button type="button" class="mini-btn" data-copy="${esc(t.workspace_dir)}" onclick="copyText(this.dataset.copy, '已复制产物目录')" title="${esc('产物目录（点击复制）：' + t.workspace_dir)}">📁 产物目录</button>` : ''}
+        </span>` : ''}
     </div>
-  ` : '';
+  `;
 
   // 实时轨迹卡片：只要任务在运行中或存在 live_progress 就必定渲染（彻底避免竞态漏显）
   const lp = d.live_progress;
@@ -1575,6 +1644,15 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
             <input type="text" id="gateATestCmd" value="${esc(t.test_command || '')}" placeholder="例：mvn -pl trade-module/trade-logistics -am test -Dtest=LogisticMappingTest" />
           </div>
         </div>
+        <div style="margin-bottom:8px;padding:7px 10px;border:1px dashed var(--border);border-radius:6px;background:rgba(245,158,11,0.06);">
+          <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;">
+            <input type="checkbox" id="gateAAllowExtApi" ${(t.extra_context?.allow_external_api && t.extra_context?.external_api_whitelist) ? 'checked' : ''} onchange="const box=document.getElementById('gateAExtApiBox');if(box)box.style.display=this.checked?'block':'none';" />
+            <span>⚠️ 显式允许本次造数/自测调用指定外部三方 API（默认不勾选：严禁触发一切外部 API，仅走内部正常业务流程造数）</span>
+          </label>
+          <div id="gateAExtApiBox" style="margin-top:6px;display:${(t.extra_context?.allow_external_api && t.extra_context?.external_api_whitelist) ? 'block' : 'none'};">
+            <input type="text" id="gateAExtApiWhitelist" value="${esc(t.extra_context?.external_api_whitelist || '')}" placeholder="必填：仅允许触发的外部三方名称与具体接口/业务动作范围（未列入范围仍一律禁止）" />
+          </div>
+        </div>
         ${renderReplyComposer({
           taskId: t.id,
           slotKey: 'planApprove',
@@ -1632,6 +1710,17 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
   } else if (activeStage === 'build_test') {
     const rBuild = latestRunOf('build_test');
     const buildDone = rBuild?.status === 'SUCCESS' && !(t.is_running && t.current_stage === 'build_test');
+    const rPrepBuild = latestRunOf('prep_test_data');
+    const prepBuildCard = (rPrepBuild || art.selftest_data_md) ? renderCard({
+      key: 'build_prep_data',
+      title: '🧪 并行测试数据准备（docs/selftest-data.md · 与编码/构建并行）',
+      rightHtml: `
+        ${rPrepBuild ? nodeBadge(rPrepBuild, rPrepBuild.status === 'RUNNING' ? '准备中' : (rPrepBuild.status === 'SUCCESS' ? '已备妥' : '已降级')) : ''}
+        ${art.selftest_data_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/selftest_data" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
+      `,
+      defaultOpen: Boolean(rPrepBuild && rPrepBuild.status === 'RUNNING'),
+      bodyHtml: `<div class="md-body">${renderMarkdown(art.selftest_data_md || '（后台协线程正在通过正常业务流程预造测试数据...）')}</div>`,
+    }) : '';
     tabBody = `
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
@@ -1644,13 +1733,26 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         ${renderModuleRunBar('build_test', '编译与单测', true)}
         <div class="md-body">${renderMarkdown(art.build_test_report_md)}</div>
       </div>
+      ${prepBuildCard}
     `;
   } else if (activeStage === 'selftest') {
     const rSelf = latestRunOf('selftest');
     const selfDone = (rSelf?.status === 'SUCCESS' || (Boolean(art.selftest_report_md) && ['REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL', 'DELIVERING', 'DELIVERED'].includes(t.status)))
       && t.status !== 'WAIT_MANUAL_SELFTEST' && !(t.is_running && t.current_stage === 'selftest');
+    const rPrepSelf = latestRunOf('prep_test_data');
+    const prepSelfCard = (art.selftest_data_md || rPrepSelf) ? renderCard({
+      key: 'selftest_prep_data',
+      title: '🧪 已提前准备的测试数据清单（docs/selftest-data.md）',
+      rightHtml: `
+        ${rPrepSelf ? nodeBadge(rPrepSelf, rPrepSelf.status === 'SUCCESS' ? '已备妥' : (rPrepSelf.status === 'RUNNING' ? '准备中' : '已降级')) : ''}
+        ${art.selftest_data_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/selftest_data" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
+      `,
+      defaultOpen: t.status === 'WAIT_MANUAL_SELFTEST',
+      bodyHtml: `<div class="md-body">${renderMarkdown(art.selftest_data_md || '（暂无预造测试数据清单）')}</div>`,
+    }) : '';
     tabBody = `
       ${manualSelfHtml}
+      ${prepSelfCard}
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
           <h4 style="margin:0;">6. 本地自测报告（docs/selftest-report.md · 模式：<code>${esc(t.selftest_mode || 'auto_local')}</code>）</h4>
@@ -1891,7 +1993,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
 
   const detailRoot = document.getElementById('detailBody');
   detailRoot.innerHTML =
-    metaHtml + takeoverHtml + conflictHtml + liveHtml + errHtml + stepperHtml + gateJumpHtml + tabBody;
+    metaHtml + stepperHtml + conflictHtml + liveHtml + errHtml + gateJumpHtml + tabBody;
   hydrateMermaidDiagrams(detailRoot);
   if (activeStage === 'flow') {
     mountPipelineFlowCanvas(detailRoot, d);
@@ -3110,16 +3212,22 @@ async function absorbProductReplies(taskId) {
 // ==================== 交互操作 ====================
 
 function switchMainPage(page) {
-  state.mainPage = ['flowmap', 'cron'].includes(page) ? page : 'workbench';
+  const feat = state.health?.features || {};
+  const allowed = ['flowmap'];
+  if (feat.cron_admin !== false) allowed.push('cron');
+  if (feat.memory_web) allowed.push('memory');
+  state.mainPage = allowed.includes(page) ? page : 'workbench';
   document.querySelectorAll('#topPageTabs .top-tab-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.page === state.mainPage);
   });
   const wb = document.getElementById('workbenchGrid');
   const fm = document.getElementById('flowmapPage');
   const cp = document.getElementById('cronPage');
+  const mp = document.getElementById('memoryPage');
   if (wb) wb.style.display = state.mainPage === 'workbench' ? '' : 'none';
   if (fm) fm.style.display = state.mainPage === 'flowmap' ? 'block' : 'none';
   if (cp) cp.style.display = state.mainPage === 'cron' ? 'block' : 'none';
+  if (mp) mp.style.display = state.mainPage === 'memory' ? 'block' : 'none';
   ['kpiBar', 'repoOverviewSection', 'headerActions'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.style.display = state.mainPage === 'workbench' ? '' : 'none';
@@ -3128,8 +3236,11 @@ function switchMainPage(page) {
     renderFlowmapPage();
   } else if (state.mainPage === 'cron') {
     if (typeof loadCronPage === 'function') loadCronPage();
+  } else if (state.mainPage === 'memory') {
+    if (typeof loadMemoryPage === 'function') loadMemoryPage();
   } else {
     renderDetail();
+    syncWorkbenchHeight();
   }
 }
 
@@ -3454,6 +3565,8 @@ function switchTab(tab) {
   state.activeTab = normalizeStageTab(tab);
   state.userPinnedTab = true;
   renderDetail();
+  const db = document.getElementById('detailBody');
+  if (db) db.scrollTop = 0;
 }
 
 function setReqMode(isEdit) {
@@ -3554,6 +3667,7 @@ function setMrDescMode(isEdit) {
     });
   } else {
     renderDetail();
+    syncWorkbenchHeight();
   }
 }
 
@@ -4159,6 +4273,12 @@ async function approvePlan(taskId) {
   const test_command = document.getElementById('gateATestCmd')?.value ?? null;
   const implement_engine = document.getElementById('gateAImplEngine')?.value || null;
   const implement_model = document.getElementById('gateAImplModel')?.value ?? null;
+  const allow_external_api = Boolean(document.getElementById('gateAAllowExtApi')?.checked);
+  const external_api_whitelist = (document.getElementById('gateAExtApiWhitelist')?.value || '').trim();
+  if (allow_external_api && !external_api_whitelist) {
+    alert('开启外部三方 API 授权时，必须填写具体允许的外部接口/动作白名单范围');
+    return;
+  }
   try {
     await api(`/api/tasks/${taskId}/approve-plan`, {
       method: 'POST',
@@ -4170,6 +4290,8 @@ async function approvePlan(taskId) {
         test_command,
         implement_engine,
         implement_model,
+        allow_external_api,
+        external_api_whitelist: allow_external_api ? external_api_whitelist : '',
       }),
     });
     clearSlot('planApprove');
@@ -4677,7 +4799,9 @@ function renderMrWatchSection(t, mw, mrInq, art) {
   const archivedHandled = mwHandled.filter(c => c.resolution_status !== 'fixed_pending_reply');
   const productAnswersVal = getEffectiveMrAnswers(mw);
   const hasProductAnswers = Boolean(String(mw?.product_answers || '').trim() || productAnswersVal.trim());
-  const showMrPqaPanel = state.mrPqaOpen || cntAsk > 0 || Boolean(mrInq) || hasProductAnswers;
+  const mrPendingRepCnt = (mrInq?.pending_replies || []).length;
+  const mrPqaMustOpen = cntAsk > 0 || mrPendingRepCnt > 0 || mrInq?.status === 'SENT_WAITING';
+  const showMrPqaPanel = state.mrPqaOpen || mrPqaMustOpen;
 
   // 1. 待处理评论列表 HTML
   const pendingListHtml = mwPending.length ? `
@@ -4702,7 +4826,6 @@ function renderMrWatchSection(t, mw, mrInq, art) {
     <div class="form-field">
       <div class="row-between" style="margin-bottom:4px;">
         <label style="margin:0;">待处理评审评论（共 ${mwPending.length} 条；勾选要改代码项后一次性合并修复、只编译一次）：${state.mrDecFilter ? `<span style="color:var(--warn);"> 筛选中：显示 ${mwPending.filter(c => mrDecGroup(c) === state.mrDecFilter).length} 条，已勾选 ${mwPending.filter(c => isMrCommentChecked(c)).length} 条（含隐藏项）</span>` : ''}</label>
-        ${!showMrPqaPanel ? `<button class="mini-btn" onclick="state.mrPqaOpen=true;renderDetail()">📋 展开问产品/口径区</button>` : ''}
       </div>
       <div class="mr-comment-list">
         ${mwPending.map((c, idx) => {
@@ -4776,7 +4899,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
     ` : '';
 
     mrPqaHtml = `
-      <div class="mr-pqa-panel ${hasProductAnswers ? 'has-answers' : ''}">
+      <div class="mr-pqa-panel ${hasProductAnswers ? 'has-answers' : (!mrPqaMustOpen ? 'is-manual' : '')}">
         <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;">
           <strong>📋 MR 评审「问产品」与确认口径${cntAsk > 0 ? `（当前有 ${cntAsk} 条需问产品）` : ''}</strong>
           <div class="row" style="gap:6px;">
@@ -4784,6 +4907,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
               ${state.mrPqaLoading ? '处理中...' : (mrInq ? '重新提取待问项' : '一键提取待问清单 & 查产品同事')}
             </button>
             ${mwPending.length ? `<button class="mini-btn" ${state.mrPqaLoading ? 'disabled' : ''} onclick="prepareMrProductQA(${t.id}, true)">按已勾选评论生成提问</button>` : ''}
+            ${!mrPqaMustOpen ? `<button type="button" class="mini-btn" onclick="state.mrPqaOpen=false;renderDetail()">收起</button>` : ''}
           </div>
         </div>
         ${mrInq ? `
@@ -4849,6 +4973,22 @@ function renderMrWatchSection(t, mw, mrInq, art) {
           <textarea id="mrProductAnswersInput" rows="3" style="width:100%;font-size:12.5px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:5px;box-sizing:border-box;background:#fff;" placeholder="例如：产品确认：6. 交期+未超期不含无已发货货件的单；7. CANCELLED 货件不算已发货，需要排除..." oninput="onMrAnswersInput(this.value)">${esc(productAnswersVal)}</textarea>
           ${hasProductAnswers ? `<div class="muted-sm" style="color:#166534;margin-top:3px;">✓ 已就绪：勾选需要修改的评论（含原本需问产品的条目）后，点一次「合并修复」即可一并改完。</div>` : ''}
         </div>
+      </div>
+    `;
+  } else {
+    const mrPqaSummary = hasProductAnswers
+      ? '已有产品口径'
+      : (mrInq && (mrInq.status === 'REPLIED_DONE' || mrInq.status === 'REPLIED_UPDATING'))
+        ? '已收到回复'
+        : mrInq
+          ? '有未发送的草稿'
+          : '暂无';
+    mrPqaHtml = `
+      <div class="mr-pqa-collapsed" onclick="state.mrPqaOpen=true;renderDetail()">
+        <span class="collapse-arrow">▸</span>
+        <span>📋 问产品与确认口径</span>
+        <span class="muted-sm">· ${esc(mrPqaSummary)}</span>
+        <button type="button" class="mini-btn" style="margin-left:auto;">展开</button>
       </div>
     `;
   }
@@ -4970,7 +5110,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
             <span>🔍 AI 只读核实全文报告（mr-triage.md）</span>
             <a href="/api/tasks/${t.id}/docs/mr_triage" target="_blank" class="muted-sm" onclick="event.stopPropagation()">独立阅读页 ↗</a>
           </summary>
-          <div class="md-body" style="max-height:360px;overflow:auto;margin-top:8px;">${renderMarkdown(triageCleanMd)}</div>
+          <div class="md-body" style="margin-top:8px;">${renderMarkdown(triageCleanMd)}</div>
         </details>
       ` : ''}
       ${archivedHandled.length ? `
@@ -5494,6 +5634,39 @@ async function boot() {
   // 静默拉取指派给我的禅道待办计数和 AI 套餐额度，不阻塞首屏
   loadZentaoInbox(false).catch(() => {});
   loadQuotas(false).catch(() => {});
+  document.addEventListener('click', (e) => {
+    const mdImg = e.target.closest('.md-body img');
+    if (mdImg && mdImg.src && !mdImg.closest('a')) {
+      e.preventDefault();
+      openImageLightbox(mdImg.src, mdImg.alt || '');
+      return;
+    }
+    const sum = e.target.closest('details.more-menu > summary');
+    if (sum) {
+      document.querySelectorAll('details.more-menu[open]').forEach(el => {
+        if (el !== sum.parentElement) el.removeAttribute('open');
+      });
+      return;
+    }
+    if (e.target.closest('.more-menu-list button') || !e.target.closest('details.more-menu')) {
+      document.querySelectorAll('details.more-menu[open]').forEach(el => el.removeAttribute('open'));
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeImageLightbox();
+  });
+  window.addEventListener('resize', syncWorkbenchHeight);
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => syncWorkbenchHeight());
+    ['quotaOverviewSection', 'repoOverviewSection'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) ro.observe(el);
+    });
+    const hdr = document.querySelector('header');
+    if (hdr) ro.observe(hdr);
+  }
+  syncWorkbenchHeight();
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       if (state.adbTimer) { clearTimeout(state.adbTimer); state.adbTimer = null; }

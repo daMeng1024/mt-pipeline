@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -247,6 +248,117 @@ def render_zentao_markdown(
         parts.extend(["", "## 用户本轮补充与纠偏（高优先级）", "", user_notes.strip()])
 
     return title, "\n".join(parts) + "\n"
+
+
+_ZENTAO_IMG_PLACEHOLDER_RE = re.compile(r"\[图片:\s*([^\]]+?)\s*\]")
+_ZENTAO_IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+_ZENTAO_FILE_TAIL_RE = re.compile(
+    r"(?:file-read-)?([A-Za-z0-9_-]+\.(?:png|jpe?g|gif|webp))$",
+    re.IGNORECASE,
+)
+
+
+def _collect_zentao_image_dirs(zentao_api_script: str = "") -> List[Path]:
+    dirs: List[Path] = []
+    if zentao_api_script:
+        try:
+            cand = (Path(zentao_api_script).expanduser().resolve().parent.parent / "images").resolve()
+            if cand.is_dir():
+                dirs.append(cand)
+        except Exception:
+            pass
+    default_dir = Path("/home/epean/code/epean/epean-skills/skills/zentao-ops/images")
+    try:
+        if default_dir.is_dir():
+            resolved = default_dir.resolve()
+            if resolved not in dirs:
+                dirs.append(resolved)
+    except Exception:
+        pass
+    return dirs
+
+
+def _resolve_local_zentao_image(
+    raw_ref: str,
+    *,
+    allowed_dirs: List[Path],
+    workspace_dir: Path,
+) -> Optional[Path]:
+    ref = (raw_ref or "").strip().strip("{}").strip()
+    if not ref or ref.startswith(("http://", "https://", "data:")):
+        return None
+
+    ws_resolved = workspace_dir.resolve()
+    if ref.startswith("/"):
+        p = Path(ref)
+        if p.suffix.lower() in _ZENTAO_IMG_EXTS:
+            try:
+                resolved = p.resolve()
+            except Exception:
+                resolved = None
+            if resolved is not None and resolved.is_file():
+                in_allowed = any(
+                    resolved.parent == d or d in resolved.parents for d in allowed_dirs
+                )
+                is_zentao_ops_img = (
+                    resolved.parent.name == "images"
+                    and resolved.parent.parent.name == "zentao-ops"
+                )
+                in_ws = ws_resolved in resolved.parents
+                if in_allowed or is_zentao_ops_img or in_ws:
+                    return resolved
+
+    m = _ZENTAO_FILE_TAIL_RE.search(ref)
+    if m:
+        fname = m.group(1)
+        for d in allowed_dirs:
+            cand = (d / fname).resolve()
+            if cand.parent == d and cand.is_file():
+                return cand
+    return None
+
+
+def hydrate_zentao_markdown_images(
+    markdown_text: str,
+    *,
+    task_id: int,
+    workspace: Any,
+    zentao_api_script: str = "",
+) -> str:
+    """将 zentao.md 中的 `[图片: ...]` 本地禅道截图归档到任务 `evidence/.chat/` 并转为可预览 Markdown 图片。"""
+    if not markdown_text or "[图片:" not in markdown_text:
+        return markdown_text
+
+    allowed_dirs = _collect_zentao_image_dirs(zentao_api_script)
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_ref = match.group(1)
+        src_file = _resolve_local_zentao_image(
+            raw_ref,
+            allowed_dirs=allowed_dirs,
+            workspace_dir=workspace.dir,
+        )
+        if src_file is None:
+            return match.group(0)
+
+        safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", src_file.name)
+        dest_name = (
+            safe_base if safe_base.lower().startswith("zentao-") else f"zentao-{safe_base}"
+        )
+        dest_path = workspace.chat_uploads_dir / dest_name
+        try:
+            if (
+                not dest_path.is_file()
+                or dest_path.stat().st_size != src_file.stat().st_size
+            ):
+                shutil.copy2(src_file, dest_path)
+        except Exception:
+            return match.group(0)
+
+        url = f"/api/tasks/{int(task_id)}/attachments/{dest_name}"
+        return f"![{dest_name}]({url})\n*(本地图片：`{dest_path}`)*"
+
+    return _ZENTAO_IMG_PLACEHOLDER_RE.sub(_replace, markdown_text)
 
 
 def infer_project_from_title(

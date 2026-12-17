@@ -10,9 +10,9 @@ from typing import Any, Dict, List, Optional
 
 
 def is_chat_upload_filename(filename: str) -> bool:
-    """判断是否为聊天/钉钉沟通上传的讨论图片（非自测实证截图）。"""
+    """判断是否为聊天/钉钉沟通或禅道题面归档图片（非自测实证截图）。"""
     low = (Path(filename).name if filename else "").lower()
-    return low.startswith(("chat-", "dingtalk-"))
+    return low.startswith(("chat-", "dingtalk-", "zentao-"))
 
 
 def make_slug(title: str, max_len: int = 24) -> str:
@@ -152,6 +152,10 @@ class TaskWorkspace:
     @property
     def selftest_report_path(self) -> Path:
         return self.docs_dir / "selftest-report.md"
+
+    @property
+    def selftest_data_path(self) -> Path:
+        return self.docs_dir / "selftest-data.md"
 
     @property
     def selftest_progress_path(self) -> Path:
@@ -352,6 +356,7 @@ class TaskWorkspace:
             "plan_md": self.read_text(self.plan_path),
             "implement_report_md": self.read_text(self.implement_report_path),
             "build_test_report_md": self.read_text(self.build_test_report_path),
+            "selftest_data_md": self.read_text(self.selftest_data_path),
             "selftest_report_md": self.read_text(self.selftest_report_path),
             "selftest_progress": self.read_selftest_progress(),
             "review_report_md": self.read_text(self.review_report_path),

@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from mt_pipeline.config import RepoPoolEntry
 
@@ -507,12 +507,26 @@ class Database:
     def save_stage_session(self, task_id: int, stage: str, session_id: str) -> None:
         if not session_id:
             return
-        task = self.get_task(task_id)
-        if not task:
-            return
-        smap = dict(task.get("session_map") or {})
-        smap[stage] = session_id
-        self.update_task(task_id, session_map=smap)
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return
+            smap = dict(task.get("session_map") or {})
+            smap[stage] = session_id
+            self.update_task(task_id, session_map=smap)
+
+    def mutate_extra_context(
+        self, task_id: int, mutator: Callable[[Dict[str, Any]], None]
+    ) -> Dict[str, Any]:
+        """在可重入锁内原子读-改-写 tasks.extra_context_json，防止主线程与并行协线程互相覆盖。"""
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return {}
+            extra = dict(task.get("extra_context") or {})
+            mutator(extra)
+            self.update_task(task_id, extra_context=extra)
+            return extra
 
     def add_task_cost(self, task_id: int, delta_usd: float) -> None:
         if not delta_usd or delta_usd <= 0:

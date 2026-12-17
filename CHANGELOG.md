@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **并行测试数据准备（`PREP_TEST_DATA`）与正常流程/外部 API 双红线门禁**：
+  - 闸门 A 批准方案进入 `4. IMPLEMENT` 切好分支后，立即并行拉起后台造数协线程（`mt_pipeline/selftest_data_prep.py`，`unit_only` 模式自动跳过）：阶段 A 趁编码期间按已批准 `plan.md` 走公共测试环境正常页面/网关业务流程提前造出新单据并写入 `docs/selftest-data.md`（工作目录隔离、业务仓只读、不起本机 Java 服务防撞全局 `BUILD`/`RUN` 锁）；编码结束后 0 AI 额度检查 `implement-report.md` 末尾 `TEST_DATA_DELTA` 标记，仅在编码期改动了所需数据类型时趁 `5. BUILD_TEST` 编译窗口通过 `--resume` 增量补造（阶段 B），进 `6. SELFTEST`（含 `auto_local` 与 `manual_local`）前限时汇合注入现成单号（超时/异常软降级不阻断主流水线）。
+  - **两条硬红线门禁**：① 严禁写库 DML/DDL 裸造数，数据库仅限只读查库核验，新数据只能走正常业务流程创建；② 默认硬禁调用或间接触发任何外部三方 API（`allow_external_api=false`），闸门 A（Web 审批栏与钉钉 `允许外部API=<白名单>`）新增显式白名单授权开关（勾选后白名单必填，未授权环节一律停在前置状态）；新增 `/api/tasks/{id}/docs/selftest_data` 阅读页与钉钉 `看测试数据` 指令。
+- **「🧠 记忆库」可配置页签（内嵌本地 `mem web` 看板）**：新增 `memory_web.enabled` 配置开关（默认 `true`，设 `false` 时隐藏顶部页签且不挂载 `/api/memory/*` 路由）；点开页签时按需拉起本机 `mem web` 并同源反代内嵌完整看板（概览、混合检索、关键词、条目归档、待审核 staging 合入，全程 0 AI 额度），顶栏同步只读展示 Claude / AGY / Codex 记忆开关与本地 Hook 状态。
 - **「⏰ 定时任务」页签（当前用户 crontab 工作台）**：列出每条任务的用途（上方注释）、调度大白话 + 下次运行、命令、日志文件与最近运行（mtime + 日志尾），识别注释掉的任务为「已暂停」；支持暂停/恢复、编辑、新增、删除（均先看 diff，确认后才写；写入前备份到 `data/crontab-backups/`，`base_hash` 防覆盖）、看日志、立即执行（二次确认 + 副作用提醒，独立会话运行）。新增依赖 `croniter`。
 - **定时任务单条 AI 助手**（每行「🤖 AI」按钮，「+ 新增任务」同样走弹框）：描述需求 → AI 只读分析给执行计划（`cron_admin.ai`，默认 claude / sonnet / low）→ 计划与可改文件清单可编辑 → 确认后 AI 执行改动并做无副作用自测（`cron_admin.ai_exec`，默认 claude / sonnet / medium；只改 crontab 工作副本 + 确认的脚本，不新建文件、不真跑脚本）→ 展示报告、crontab 与脚本 diff、计划外变动提示，可一键回滚；执行前自动备份到 `data/cron-ai-runs/`。除 HOME 外可改的目录用 `cron_admin.ai_allowed_roots` 配置。
 - **自测检查点打卡进度**：自测 Agent 按方案拆检查点并逐点打卡（`mt_pipeline/selftest_progress.py`，写 `docs/selftest-progress.json`）；看板显示分组进度清单（超时标黄、失败/排查中标红、手动刷新）；检查点失败/转排查、超过 `pipeline.selftest_stall_alert_min`（默认 5）分钟未打卡时控制群告警。
@@ -27,12 +31,20 @@
   - 闸门 B 新增默认勾选的「推送成功后自动回复并标记 Resolved 本轮 MR 评审评论」（可展开微调每条文案），批准交付推送成功后一步完成 GitLab 回复与 Resolve；超时熔断排除 `wontfix` 项，待修复项归零时自动清除熔断红条。
 - **顶部套餐额度拆分为 3 个独立标签**：将 Antigravity (AGY) 下的 `Gemini` 与 `Claude / GPT` 两个模型池拆成独立额度 pill（`Claude`、`AGY · Gemini`、`AGY · Claude / GPT`），各自独立计算绿/黄/红预警色与悬停详情，避免其中一个池耗尽把整个 AGY 标红。
 - **顶部页签各管各的内容**：AI 套餐额度改为标题栏下一行的常驻单行概览（不再折叠，悬停 pill 看各窗口剩余与重置时间），所有页签可见；KPI 卡片、仓库池总览和顶部任务按钮（禅道待办 / 仓库池详情 / 刷新 / 手工录单）只在「任务工作台」显示。
+- **造数与 PDA 真机剧本技能联动**：`PREP_TEST_DATA` 与 `SELFTEST` 阶段提示词接入个人技能 `ep-test-data`（优先复用正常业务流程造数配方脚本，Playwright 运行目录统一收口至 `ep-test-data/.runtime/playwright/` 避免污染业务代码仓）以及 `test-app-with-adb` 的 `dt50-pda flow-run` 参数化 JSON 剧本回放。
+- **禅道原文（`docs/zentao.md`）图片内联预览与页内大图弹窗**：`1. INTAKE` 接单及查看存量单 `zentao.md` 时，自动将 `zentao-ops` 已下载的本地截图归档至任务 `evidence/.chat/zentao-*`（与自测证据物理隔离，不污染 Proof of Work）并转换为可内联渲染的 Markdown 图片（保留本地路径供 AI `Read` 读图）；控制台 `.md-body img` 与独立文档阅读页均支持点击遮罩大图预览（`Esc` 关闭 / 新标签页看原图）。
+- **任务工作台 UI 精简与双栏独立滚动**：
+  - 顶部区压缩：移除顶栏重复的「仓库池详情」按钮，将运行中/待审批/已交付 KPI 合并为仓库池折叠条左侧可点击筛选胶囊，首屏工作区大幅上移。
+  - 双栏定高独立滚动：`#workbenchGrid` 自适应视口剩余高度，左侧任务队列常驻可见，右侧详情区内部独立滚动且 9 阶段步骤条吸顶常驻（已完成阶段带 `✓` 标记）。
+  - 详情头与信息收敛：详情头仅保留标题、状态、刷新图标与「⋯ 更多」菜单（收纳引擎/预算、指定阶段重跑、释放仓库锁、取消任务）；元信息与终端接管命令合并为单行（支持一键复制分支、接管命令与产物目录）。
+  - MR 评审「问产品」面板按需折叠：无待问产品项、无待确认私聊回复且未处于等待产品回复状态时默认折叠为单行摘要，同时移除 `mr-triage.md` 报告的内嵌套娃滚动条。
 - 定时任务列表按状态排序：生效在前、已暂停沉底（同状态保持 crontab 原顺序）。
 
 ### Fixed
 - **独立审查（`7. REVIEW`）已确认口径 `[偏离]` 误阻断死循环与 `.jsp` 越界误报**：`parse_review_verdict()` 豁免注明“已确认/可接受/不阻断/口径变更”的受控 `[偏离]`，并在首行明确为 `PASS` / `PASS_WITH_NOTES` 且无硬性 `[缺失]`、`P0`、越界阻断时尊重审查结论直接放行；`build_review_prompt()` 自动注入 MR 评审返工评论与 `product_answers` 产品最新确认口径；`extract_mentioned_files()` 补齐 `jsp/html/css/sh` 等后缀并支持展开 `foo.jsp/js` 斜杠简写。
-- **进闸门 B 前未暂存行尾空白漏检与 `9. DELIVER` 失败不可重跑死胡同**：`8. DRAFT_MR` 与 `9. DELIVER` 前新增 `check_worktree_whitespace()` 自动清理本次新增行上的行尾空格与文件尾多余空行（不动历史行，若有残余冲突/空白错误直接在闸门 B 交付证明标红）；交付在产生新 commit 前被预检拦截或触发 `retry_from_stage("deliver")` 时，自动安全退回闸门 B（`WAIT_MR_APPROVAL`）而非卡死在 `FAILED(deliver)`。
+- **进闸门 B 前未暂存行尾空白漏检与 `9. DELIVER` 失败不可重跑死胡同**：`8. DRAFT_MR` 与 `9. DELIVER` 前新增 `check_worktree_whitespace()` 自动清理本次新增行上的行尾空格与文件尾多余空行（不动历史行，若有残余冲突/空白错误直接在闸门 B 交付证明标红）；交付在产生新 commit 前被预检拦截或触发 `retry_stage("deliver")` 时，自动安全退回闸门 B（`WAIT_MR_APPROVAL`）而非卡死在 `FAILED(deliver)`。
 - **AI 子进程继承 `mt/.venv` 导致外部 Skill 查库报缺 `PyMySQL`**：`run.sh` 改为 `uv sync --frozen -q` 后直接 `exec .venv/bin/uvicorn`（保持原生系统环境变量并消除 `uv run` 双层父进程包装），同时 `engines.py` 与 `cron_ai.py` 增加 `_clean_engine_env()` 兜底剥离外层 `VIRTUAL_ENV` 与 `$VIRTUAL_ENV/bin`，并在 `DEFAULT_CLAUDE_READONLY_TOOLS` 补齐 `Bash(python *)`，使 Claude / AGY 子进程调用 `ep-mysql-search` 等公共 Skill 时直接命中宿主机 Python 环境。
+- **闸门 B 交付暂存兼容 `git rm` 已暂存删除文件**：`stage_selected_files()` 逐文件暂存时识别已被 AI 通过 `git rm` 同时从工作区与 index 删除（`HEAD` 中存在）的路径，跳过向 `git add --` 重复传递，修复首次点批准交付报 `fatal: pathspec '...' did not match any files` 的问题，同时保留不存在路径的真实报错能力。
 - **闸门 B「同步写入禅道备注」误判已写过**：原来只要 `deliver_result` 落盘（交付失败也会写）或 MR 有修复轮次就默认不勾，导致首次交付被 `git diff --check` 拦截后重新批准时漏写禅道备注；改为仅当存在「带 `--zentao` 的正式交付执行成功」记录时才默认不勾（详情接口新增 `zentao_note_delivered`）。
 
 ## [0.4.0] - 2026-12-15

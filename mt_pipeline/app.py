@@ -32,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from mt_pipeline.config import AppConfig, load_config
 from mt_pipeline.cron_admin import CronAdmin, build_cron_router
 from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
+from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
 from mt_pipeline.db import Database
 from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_models import EngineModelCatalog
@@ -84,7 +85,12 @@ from mt_pipeline.repo_pool import RepoPoolManager, list_changed_relative_paths
 from mt_pipeline.runner import PipelineRunner
 from mt_pipeline.trace import TaskEventBus, prompt_file_path, read_trace_entries
 from mt_pipeline.workspace import TaskWorkspace, is_chat_upload_filename
-from mt_pipeline.zentao import ZentaoError, parse_zentao_ref, scan_assigned_to_me
+from mt_pipeline.zentao import (
+    ZentaoError,
+    hydrate_zentao_markdown_images,
+    parse_zentao_ref,
+    scan_assigned_to_me,
+)
 
 
 class PipelineContext:
@@ -235,6 +241,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 for st in ("clarify", "analyze", "implement", "selftest", "review", "draft_mr")
             },
             "projects": sorted({r.project for r in ctx.config.repo_pool}),
+            "features": {
+                "cron_admin": ctx.config.cron_admin.enabled,
+                "memory_web": ctx.config.memory_web.enabled,
+            },
         }
 
     # ---------- 钉钉专属控制群状态与手动触发轮询 ----------
@@ -274,6 +284,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         cron_admin = CronAdmin.from_config(cfg)
         app.include_router(build_cron_router(cron_admin))
         app.include_router(build_cron_ai_router(CronAiAssistant.from_config(cfg, cron_admin)))
+
+    # ---------- 本地记忆库看板（按需拉起本机 mem web + 同源反代，0 AI 额度） ----------
+    if cfg.memory_web.enabled:
+        memory_proxy = MemoryWebProxy.from_config(cfg)
+        app.state.memory_proxy = memory_proxy
+        app.include_router(build_memory_router(memory_proxy))
 
     # ---------- 禅道待办池（指派给我的 Bug / Task） ----------
     @app.get("/api/zentao/inbox")
@@ -471,6 +487,18 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 ctx.config.paths.agent_workspace_root, task["workspace_dir"]
             )
             artifacts = ws.snapshot_artifacts()
+            raw_zt = artifacts.get("zentao_md") or ""
+            if "[图片:" in raw_zt:
+                hydrated_zt = hydrate_zentao_markdown_images(
+                    raw_zt,
+                    task_id=task_id,
+                    workspace=ws,
+                    zentao_api_script=ctx.config.paths.zentao_api_script,
+                )
+                if hydrated_zt != raw_zt:
+                    artifacts["zentao_md"] = hydrated_zt
+                    if ws.zentao_md_path.exists():
+                        ws.write_text(ws.zentao_md_path, hydrated_zt)
             if artifacts.get("selftest_progress"):
                 artifacts["selftest_progress"]["stall_alert_min"] = (
                     ctx.config.pipeline.selftest_stall_alert_min
@@ -1207,6 +1235,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "plan": (ws.plan_path, "实施方案 (plan.md)"),
             "review": (ws.review_report_path, "独立代码审查 (code-review.md)"),
             "selftest": (ws.selftest_report_path, "本地自测报告 (selftest-report.md)"),
+            "selftest_data": (ws.selftest_data_path, "测试数据准备清单 (selftest-data.md)"),
             "build_test": (ws.build_test_report_path, "构建与单测报告 (build-test-report.md)"),
             "implement": (ws.implement_report_path, "编码实现报告 (implement-report.md)"),
             "mr_draft": (ws.mr_draft_md_path, "MR 交付草稿 (mr-draft.md)"),
@@ -1218,6 +1247,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"不支持的文档类型: {kind}")
         doc_path, doc_label = entry
         content = ws.read_text(doc_path).strip()
+        if kind == "zentao" and "[图片:" in content:
+            hydrated_doc = hydrate_zentao_markdown_images(
+                content,
+                task_id=task_id,
+                workspace=ws,
+                zentao_api_script=ctx.config.paths.zentao_api_script,
+            )
+            if hydrated_doc != content:
+                content = hydrated_doc
+                if doc_path.exists():
+                    ws.write_text(doc_path, hydrated_doc + "\n")
         if kind == "mr_draft" and not content and ws.mr_draft_json_path.exists():
             content = ws.render_mr_draft_markdown().strip()
         if raw:
@@ -1268,7 +1308,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     .reader code {{ background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:.9em; }}
     .reader pre code {{ background:transparent; padding:0; }}
     .reader blockquote {{ margin:10px 0; padding:6px 14px; border-left:3px solid #94a3b8; background:#f8fafc; color:#475569; }}
-    .reader img {{ max-width:100%; border-radius:6px; border:1px solid var(--border); cursor:zoom-in; }}
+    .reader img {{ max-width:100%; border-radius:6px; border:1px solid var(--border); cursor:zoom-in; transition:border-color .15s, box-shadow .15s; }}
+    .reader img:hover {{ border-color:var(--primary); box-shadow:0 2px 10px rgba(37,99,235,.14); }}
+    .lb {{ position:fixed; inset:0; z-index:999; background:rgba(15,23,42,.86); display:none; flex-direction:column; align-items:center; justify-content:center; padding:20px; }}
+    .lb.open {{ display:flex; }}
+    .lb-bar {{ position:fixed; top:14px; right:18px; display:flex; gap:8px; }}
+    .lb-btn {{ background:rgba(255,255,255,.14); color:#fff; border:1px solid rgba(255,255,255,.28); border-radius:6px; padding:5px 12px; font-size:12.5px; cursor:pointer; text-decoration:none; }}
+    .lb-btn:hover {{ background:rgba(255,255,255,.25); }}
+    .lb img {{ max-width:94vw; max-height:86vh; object-fit:contain; border-radius:6px; background:#fff; box-shadow:0 16px 48px rgba(0,0,0,.45); }}
     .mermaid-box {{ margin:16px 0; padding:16px; border:1px solid var(--border); border-radius:10px; background:#fcfdff; overflow-x:auto; text-align:center; }}
     .mermaid-box svg {{ max-width:100%; height:auto; }}
     @media (max-width:680px) {{ .reader {{ margin:10px; padding:18px 16px; }} }}
@@ -1288,6 +1335,13 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
   </div>
   <div class="nav-bar">{nav_html}</div>
   <article class="reader" id="docContent">渲染中...</article>
+  <div class="lb" id="docLb" onclick="closeLb()">
+    <div class="lb-bar" onclick="event.stopPropagation()">
+      <a class="lb-btn" id="docLbLink" href="#" target="_blank">新标签页打开原图 ↗</a>
+      <button class="lb-btn" type="button" onclick="closeLb()">✕ 关闭 (Esc)</button>
+    </div>
+    <img id="docLbImg" src="" alt="" onclick="event.stopPropagation()" />
+  </div>
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
@@ -1311,9 +1365,15 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         }} catch (_) {{}}
       }});
     }}
+    function closeLb() {{ document.getElementById('docLb').classList.remove('open'); }}
     rootEl.addEventListener('click', (e) => {{
-      if (e.target && e.target.tagName === 'IMG' && e.target.src) window.open(e.target.src, '_blank');
+      if (e.target && e.target.tagName === 'IMG' && e.target.src) {{
+        document.getElementById('docLbImg').src = e.target.src;
+        document.getElementById('docLbLink').href = e.target.src;
+        document.getElementById('docLb').classList.add('open');
+      }}
     }});
+    document.addEventListener('keydown', (e) => {{ if (e.key === 'Escape') closeLb(); }});
     async function copyRaw() {{
       try {{ await navigator.clipboard.writeText(RAW_MD); alert('已复制完整 Markdown 原文'); }}
       catch (_) {{ alert('复制失败，请点“原始 MD”查看'); }}
@@ -1416,6 +1476,13 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 detail=f"当前状态 {task['status']} 不在待审批方案阶段",
             )
 
+        ext_whitelist = (req.external_api_whitelist or "").strip()
+        if req.allow_external_api and not ext_whitelist:
+            raise HTTPException(
+                status_code=400,
+                detail="开启外部三方 API 授权时，必须填写明确允许的外部接口/业务动作白名单范围",
+            )
+
         updates: Dict[str, Any] = {}
         if req.selftest_mode is not None:
             updates["selftest_mode"] = req.selftest_mode.value
@@ -1442,6 +1509,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if updates:
             ctx.db.update_task(task_id, **updates)
 
+        def _sync_ext_api_policy(extra: Dict[str, Any]) -> None:
+            extra["allow_external_api"] = bool(req.allow_external_api)
+            extra["external_api_whitelist"] = (
+                ext_whitelist if req.allow_external_api else ""
+            )
+
+        ctx.db.mutate_extra_context(task_id, _sync_ext_api_policy)
+
         if req.plan_content is not None and task.get("workspace_dir"):
             ws = TaskWorkspace(
                 ctx.config.paths.agent_workspace_root, task["workspace_dir"]
@@ -1455,11 +1530,21 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             default_text="请参考下方附带截图按方案编码实现：",
         )
         ev_img_tag = f"，附 {len(valid_imgs)} 张图" if valid_imgs else ""
+        ext_api_tag = (
+            f"，⚠️ 显式允许外部API白名单={ext_whitelist}"
+            if req.allow_external_api
+            else "，外部API=严禁"
+        )
         ctx.db.add_event(
             task_id,
             "PLAN_APPROVED",
-            f"人工批准方案（闸门 A 通过，自测模式={req.selftest_mode.value if req.selftest_mode else task.get('selftest_mode')}{ev_img_tag}）",
-            {"extra_instructions": merged_extra, "images": valid_imgs},
+            f"人工批准方案（闸门 A 通过，自测模式={req.selftest_mode.value if req.selftest_mode else task.get('selftest_mode')}{ext_api_tag}{ev_img_tag}）",
+            {
+                "extra_instructions": merged_extra,
+                "images": valid_imgs,
+                "allow_external_api": bool(req.allow_external_api),
+                "external_api_whitelist": ext_whitelist if req.allow_external_api else "",
+            },
         )
         ctx.runner.approve_plan_and_continue(
             task_id, extra_instructions=merged_extra

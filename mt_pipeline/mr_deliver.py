@@ -218,16 +218,57 @@ def check_worktree_whitespace(
     return (2 if joined else 0), joined, fixed_files
 
 
+def _is_in_git_index(repo: Path, rel_path: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "--error-unmatch", "--", rel_path],
+            capture_output=True,
+            timeout=10,
+        ).returncode
+        == 0
+    )
+
+
+def _exists_in_git_head(repo: Path, rel_path: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", f"HEAD:{rel_path}"],
+            capture_output=True,
+            timeout=10,
+        ).returncode
+        == 0
+    )
+
+
 def stage_selected_files(repo_path: str | Path, files: List[str]) -> Tuple[int, str]:
-    """按用户勾选的文件逐个 git add，绝不执行 git add -A。"""
+    """按用户勾选的文件逐个 git add，绝不执行 git add -A。
+
+    兼容 AI 使用 `git rm <path>` 已同时从工作区和暂存区删除文件（D 态）的场景：
+    若路径既不在磁盘上也已不在当前 index 中，但在 HEAD 中存在，说明删除动作已在暂存区就绪，
+    无需再传给 `git add --`（避免触发 `pathspec ... did not match any files`）。
+    """
     p = Path(repo_path)
     cleaned = [f.strip() for f in files if f and f.strip()]
     if not cleaned:
         return 0, "未传新暂存文件（保留已有暂存区）"
 
+    to_add: List[str] = []
+    already_staged_deletions: List[str] = []
+    for rel in cleaned:
+        fp = p / rel
+        if fp.exists() or fp.is_symlink() or _is_in_git_index(p, rel):
+            to_add.append(rel)
+        elif _exists_in_git_head(p, rel):
+            already_staged_deletions.append(rel)
+        else:
+            to_add.append(rel)
+
+    if not to_add:
+        return 0, f"所选 {len(already_staged_deletions)} 个删除文件已在暂存区就绪"
+
     # 对 D 盘/CRLF 敏感仓库使用标准 git add -- <paths>
     proc = subprocess.run(
-        ["git", "-C", str(p), "add", "--", *cleaned],
+        ["git", "-C", str(p), "add", "--", *to_add],
         capture_output=True,
         text=True,
         timeout=60,

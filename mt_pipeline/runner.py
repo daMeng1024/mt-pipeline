@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
@@ -82,6 +82,10 @@ from mt_pipeline.repo_pool import (
     build_branch_name,
     list_changed_relative_paths,
 )
+from mt_pipeline.selftest_data_prep import (
+    STAGE_PREP_TEST_DATA,
+    SelftestDataPrepManager,
+)
 from mt_pipeline.selftest_progress import (
     STATUS_LABELS,
     SelftestProgressWatcher,
@@ -94,6 +98,7 @@ from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline.zentao import (
     ZentaoError,
     fetch_zentao_item,
+    hydrate_zentao_markdown_images,
     render_zentao_markdown,
 )
 
@@ -140,6 +145,18 @@ class PipelineRunner:
         self._active_lock = threading.Lock()
         self._active_tasks: Dict[int, threading.Thread] = {}
         self._cancel_events: Dict[int, threading.Event] = {}
+        self._data_prep = SelftestDataPrepManager(
+            config=self.config,
+            db=self.db,
+            load_workspace=self._load_workspace,
+            resolve_stage_engine=self.resolve_stage_engine,
+            resolve_reusable_session_id=lambda tid, st, eng, sid: self._resolve_reusable_session_id(
+                tid, stage=st, target_engine=eng, raw_sid=sid
+            ),
+            clear_stage_session=self._clear_stage_session,
+            execute_ai_step=self._execute_ai_step,
+            clock=lambda: self._clock(),
+        )
 
     def is_running(self, task_id: int) -> bool:
         with self._active_lock:
@@ -147,6 +164,7 @@ class PipelineRunner:
             return bool(t and t.is_alive())
 
     def stop_task(self, task_id: int) -> bool:
+        self._data_prep.cancel(task_id)
         with self._active_lock:
             ev = self._cancel_events.get(task_id)
             if ev is not None:
@@ -214,6 +232,7 @@ class PipelineRunner:
             t = self._active_tasks.get(task_id)
         if t and t.is_alive():
             t.join(timeout=timeout)
+        self._data_prep.wait_idle(task_id, timeout=min(timeout, 5.0))
 
     def resolve_stage_engine(
         self, task: Dict[str, Any], stage: str
@@ -230,6 +249,22 @@ class PipelineRunner:
                             min(int(an.max_tool_calls), 25)
                             if an.max_tool_calls
                             else 0
+                        ),
+                    }
+                )
+        if base is None and stage == STAGE_PREP_TEST_DATA:
+            src = self.config.engines.get("selftest") or self.config.engines.get(
+                "implement"
+            )
+            if src is not None:
+                base = src.model_copy(
+                    update={
+                        "readonly": False,
+                        "timeout_sec": min(int(src.timeout_sec or 600), 600),
+                        "max_tool_calls": (
+                            min(int(src.max_tool_calls), 45)
+                            if src.max_tool_calls
+                            else 45
                         ),
                     }
                 )
@@ -501,6 +536,7 @@ class PipelineRunner:
     # ==================== 内部编排链路 ====================
 
     def _fail_task(self, task_id: int, stage: str, err: str) -> None:
+        self._data_prep.cancel(task_id)
         for run in self.db.list_step_runs(task_id):
             if run.get("status") == "RUNNING":
                 self.db.finish_step_run(
@@ -610,8 +646,13 @@ class PipelineRunner:
         except Exception as exc:
             self._fail_task(task_id, "analyze", str(exc))
 
-    def _continue_from_build_test(self, task_id: int) -> None:
+    def _continue_from_build_test(
+        self, task_id: int, *, from_standalone_build: bool = False
+    ) -> None:
         """从 BUILD_TEST 推进到 SELFTEST → REVIEW → DRAFT_MR（遇人工暂停点自动停下）。"""
+        self._data_prep.trigger_after_implement_or_on_build(
+            task_id, from_standalone_build=from_standalone_build
+        )
         self._stage_build_test_with_autofix(task_id)
         paused_manual = self._stage_selftest(task_id)
         if paused_manual:
@@ -1118,7 +1159,9 @@ class PipelineRunner:
                         )
                 self._continue_from_build_test(task_id)
             elif start_stage == "build_test":
-                self._continue_from_build_test(task_id)
+                self._continue_from_build_test(
+                    task_id, from_standalone_build=True
+                )
             elif start_stage == "selftest":
                 paused = self._stage_selftest(
                     task_id, feedback=feedback, resume=resume_session
@@ -1220,19 +1263,18 @@ class PipelineRunner:
     ) -> None:
         if not session_id or raw_session_cost <= 0:
             return
-        task = self.db.get_task(task_id)
-        if not task:
-            return
-        extra = dict(task.get("extra_context") or {})
-        watermarks = dict(extra.get("session_cost_watermarks") or {})
-        prev = 0.0
-        try:
-            prev = float(watermarks.get(session_id) or 0.0)
-        except (TypeError, ValueError):
+
+        def _upd(extra: Dict[str, Any]) -> None:
+            watermarks = dict(extra.get("session_cost_watermarks") or {})
             prev = 0.0
-        watermarks[session_id] = max(prev, float(raw_session_cost))
-        extra["session_cost_watermarks"] = watermarks
-        self.db.update_task(task_id, extra_context=extra)
+            try:
+                prev = float(watermarks.get(session_id) or 0.0)
+            except (TypeError, ValueError):
+                prev = 0.0
+            watermarks[session_id] = max(prev, float(raw_session_cost))
+            extra["session_cost_watermarks"] = watermarks
+
+        self.db.mutate_extra_context(task_id, _upd)
 
     def _record_and_check_file_conflicts(
         self, task_id: int, *, files: List[str], field_key: str, stage_label: str
@@ -1240,16 +1282,18 @@ class PipelineRunner:
         task = self.db.get_task(task_id)
         if not task:
             return []
-        extra = dict(task.get("extra_context") or {})
-        extra[field_key] = files[:80]
         conflicts = detect_cross_task_file_conflicts(
             self.db,
             current_task_id=task_id,
             project=task["project"],
             candidate_files=files,
         )
-        extra["file_conflicts"] = conflicts
-        self.db.update_task(task_id, extra_context=extra)
+
+        def _upd(extra: Dict[str, Any]) -> None:
+            extra[field_key] = files[:80]
+            extra["file_conflicts"] = conflicts
+
+        self.db.mutate_extra_context(task_id, _upd)
         if conflicts:
             brief = "；".join(
                 f"#{c['zentao_id']}({c['status']}): {', '.join(c['overlap_files'][:3])}"
@@ -1321,26 +1365,24 @@ class PipelineRunner:
         skip_branch_prepare: bool,
         reason_label: str = "",
     ) -> None:
-        task = self.db.get_task(task_id)
-        if not task or not prompt.strip():
+        if not prompt.strip():
             return
-        extra = dict(task.get("extra_context") or {})
-        extra["pending_implement_retry"] = {
-            "prompt": prompt,
-            "fresh_session": bool(fresh_session),
-            "skip_branch_prepare": bool(skip_branch_prepare),
-            "reason_label": reason_label.strip() or "定向修复",
-        }
-        self.db.update_task(task_id, extra_context=extra)
+
+        def _upd(extra: Dict[str, Any]) -> None:
+            extra["pending_implement_retry"] = {
+                "prompt": prompt,
+                "fresh_session": bool(fresh_session),
+                "skip_branch_prepare": bool(skip_branch_prepare),
+                "reason_label": reason_label.strip() or "定向修复",
+            }
+
+        self.db.mutate_extra_context(task_id, _upd)
 
     def _clear_pending_implement_retry(self, task_id: int) -> None:
-        task = self.db.get_task(task_id)
-        if not task:
-            return
-        extra = dict(task.get("extra_context") or {})
-        if "pending_implement_retry" in extra:
+        def _upd(extra: Dict[str, Any]) -> None:
             extra.pop("pending_implement_retry", None)
-            self.db.update_task(task_id, extra_context=extra)
+
+        self.db.mutate_extra_context(task_id, _upd)
 
     def _execute_ai_step(
         self,
@@ -1354,6 +1396,9 @@ class PipelineRunner:
         workspace: TaskWorkspace,
         resume_session_id: Optional[str] = None,
         timeout_policy: Optional[Callable[[float], Optional[str]]] = None,
+        cwd_override: Optional[Path] = None,
+        extra_dirs_override: Optional[List[Path]] = None,
+        cancel_event_override: Optional[threading.Event] = None,
     ) -> tuple[int, EngineResult]:
         self._check_task_budget_fuse(task_id, stage)
         run_id = self.db.create_step_run(
@@ -1413,25 +1458,27 @@ class PipelineRunner:
         prior_session_cost = self._get_session_cost_watermark(
             task_id, resume_session_id
         )
-        extra_dirs = (
-            [Path(self.config.paths.agent_root_dir)]
-            if self.config.paths.agent_root_dir
-            else None
-        )
+        extra_dirs: List[Path] = []
+        if self.config.paths.agent_root_dir:
+            extra_dirs.append(Path(self.config.paths.agent_root_dir))
+        if extra_dirs_override:
+            for p in extra_dirs_override:
+                if p and p not in extra_dirs:
+                    extra_dirs.append(p)
         result = run_engine(
             eng_cfg,
             stage=stage,
             prompt=prompt,
-            cwd=repo_path,
+            cwd=cwd_override or repo_path,
             log_file=log_file,
             task=task,
             workspace=workspace,
-            extra_add_dirs=extra_dirs,
+            extra_add_dirs=extra_dirs or None,
             resume_session_id=resume_session_id,
             trace_writer=tw,
             on_progress=_on_progress,
             on_session=_on_session,
-            cancel_event=self._get_cancel_event(task_id),
+            cancel_event=cancel_event_override or self._get_cancel_event(task_id),
             prior_session_cost_usd=prior_session_cost,
             timeout_policy=timeout_policy,
         )
@@ -1584,6 +1631,12 @@ class PipelineRunner:
                 project=task["project"],
                 branch=branch_name,
                 existing_dir=task.get("workspace_dir"),
+            )
+            zentao_md = hydrate_zentao_markdown_images(
+                zentao_md,
+                task_id=task_id,
+                workspace=ws,
+                zentao_api_script=self.config.paths.zentao_api_script,
             )
             ws.write_text(ws.zentao_md_path, zentao_md)
 
@@ -2298,6 +2351,12 @@ class PipelineRunner:
                 f"分支就绪：{branch_info['branch']} ({branch_info['action']})",
             )
 
+        # 首次正式编码（非带报错回炉修复）在切好分支后立即并行启动阶段 A 测试数据预造
+        if not resume_prompt:
+            self._data_prep.start_on_implement(
+                task_id, extra_instructions=extra_instructions
+            )
+
         eng_cfg = self.resolve_stage_engine(task, "implement")
         eng_cfg.readonly = False
 
@@ -2585,6 +2644,9 @@ class PipelineRunner:
                     skip_branch_prepare=True,
                     retry_reason_label=f"构建/单测失败修复（第 {round_idx + 1} 轮）",
                 )
+                self._data_prep.trigger_after_implement_or_on_build(
+                    task_id, from_standalone_build=False
+                )
                 continue
 
             raise RuntimeError(
@@ -2726,6 +2788,9 @@ class PipelineRunner:
             )
             return False
 
+        # auto_local 与 manual_local 进入自测前与后台测试数据准备协线程限时汇合（超时软降级不阻断）
+        self._data_prep.join_before_selftest(task_id)
+
         if mode == SelftestMode.MANUAL_LOCAL.value:
             self.db.update_task(
                 task_id,
@@ -2739,10 +2804,16 @@ class PipelineRunner:
                 "模式为 manual_local：等待你在本地自测完成后在控制台确认通过或打回修复",
             )
             self._publish_state(task_id)
+            data_link_line = (
+                f"测试数据清单：{self._doc_url(task_id, 'selftest_data')}\n"
+                if ws.read_text(ws.selftest_data_path).strip()
+                else ""
+            )
             self._notify(
                 task_id,
                 f"【待人工本地自测】#{task['zentao_id']} {task['title']}\n"
                 f"编译与单测硬门禁已通过，请在本地验证后操作：\n"
+                f"{data_link_line}"
                 f"{format_next_actions_menu(TaskStatus.WAIT_MANUAL_SELFTEST.value, task['zentao_id'])}\n"
                 f"控制台：{self._task_url(task_id)}",
             )

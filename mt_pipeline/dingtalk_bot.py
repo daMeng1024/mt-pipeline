@@ -645,6 +645,10 @@ class DingTalkControlPoller:
             return self._cmd_view_doc(task, "review", "独立审查报告 (code-review.md)")
         if low in ("看自测", "自测", "selftest"):
             return self._cmd_view_doc(task, "selftest", "自测报告 (selftest-report.md)")
+        if low in ("看测试数据", "看造数", "测试数据", "selftest_data"):
+            return self._cmd_view_doc(
+                task, "selftest_data", "测试数据准备清单 (selftest-data.md)"
+            )
         if low in ("看构建", "构建", "build"):
             return self._cmd_view_doc(task, "build_test", "构建单测报告 (build-test-report.md)")
         if low in ("看草稿", "草稿", "draft"):
@@ -1163,6 +1167,7 @@ class DingTalkControlPoller:
             "plan": (ws.plan_path, "plan.md"),
             "review": (ws.review_report_path, "code-review.md"),
             "selftest": (ws.selftest_report_path, "selftest-report.md"),
+            "selftest_data": (ws.selftest_data_path, "selftest-data.md"),
             "build_test": (ws.build_test_report_path, "build-test-report.md"),
             "mr_draft": (ws.mr_draft_md_path, "mr-draft.md"),
             "mr_triage": (ws.mr_triage_path, "mr-triage.md"),
@@ -1655,6 +1660,26 @@ class DingTalkControlPoller:
             extra_instr = " ".join(tokens[1:]).strip()
             self.db.update_task(tid, selftest_mode=selftest_mode)
 
+        allow_ext_api = False
+        ext_whitelist = ""
+        m_ext = re.search(
+            r"(?:^|\s)允许外部API\s*[=:：]\s*(\S.+?)(?=\s*$)",
+            extra_instr,
+            re.IGNORECASE,
+        )
+        if m_ext:
+            ext_whitelist = m_ext.group(1).strip()
+            allow_ext_api = bool(ext_whitelist)
+            extra_instr = (
+                extra_instr[: m_ext.start()] + extra_instr[m_ext.end() :]
+            ).strip()
+
+        def _sync_dt_ext_policy(extra: Dict[str, Any]) -> None:
+            extra["allow_external_api"] = allow_ext_api
+            extra["external_api_whitelist"] = ext_whitelist if allow_ext_api else ""
+
+        self.db.mutate_extra_context(tid, _sync_dt_ext_policy)
+
         merged_extra, img_cnt = self._append_dingtalk_media(
             task,
             extra_instr,
@@ -1664,8 +1689,15 @@ class DingTalkControlPoller:
         )
         mode_now = selftest_mode or task.get("selftest_mode") or "auto_local"
         img_tip = f"，附 {img_cnt} 张图" if img_cnt else ""
+        ext_tip = (
+            f"，⚠️ 显式允许外部API={ext_whitelist}"
+            if allow_ext_api
+            else "，外部API=严禁"
+        )
         self.db.add_event(
-            tid, "PLAN_APPROVED", f"钉钉群控批准方案（闸门A通过，自测模式={mode_now}{img_tip}）"
+            tid,
+            "PLAN_APPROVED",
+            f"钉钉群控批准方案（闸门A通过，自测模式={mode_now}{ext_tip}{img_tip}）",
         )
         self.runner.approve_plan_and_continue(tid, extra_instructions=merged_extra)
         return (

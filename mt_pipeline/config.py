@@ -126,6 +126,9 @@ class PipelineBehaviorConfig(BaseModel):
     selftest_stall_alert_min: int = 5  # 自动自测超过 N 分钟未打卡即控制群告警「可能卡住」（0 关闭）
     selftest_idle_timeout_min: int = 15  # 自动自测连续 N 分钟无打卡进展才判定卡住终止（取代固定 1800s 硬顶；0 回退固定 timeout_sec）
     selftest_long_run_alert_min: int = 60  # 自动自测总耗时每满 N 分钟发控制群提醒但不终止（0 关闭）
+    parallel_prep_test_data: bool = True  # 闸门 A 批准后并行启动测试数据准备协线程（unit_only 自动跳过）
+    prep_test_data_join_timeout_sec: int = 180  # 进入 SELFTEST 前最多额外等待造数收尾秒数（超时软降级不阻断）
+    prep_test_data_build_delay_sec: float = 3.0  # 从 build_test 单跑时延迟秒数，避开 EXIT=3 构建锁秒退白烧额度
     build_lock_wait_timeout_min: int = 45  # BUILD_TEST 遇到全局 RUN 锁占用(EXIT=3)时自动排队最长等待分钟数（0 表示立即失败）
     build_lock_poll_sec: int = 20  # BUILD_TEST 排队等待全局 RUN 锁释放的探测间隔秒数
 
@@ -197,6 +200,15 @@ class CronAdminConfig(BaseModel):
     )
 
 
+class MemoryWebConfig(BaseModel):
+    """本地记忆库看板页签（按需拉起并同源反代 `mem web`，enabled 控制顶部页签展示与路由开关）。"""
+
+    enabled: bool = True
+    mem_bin: str = "mem"
+    host: str = "127.0.0.1"
+    port: int = 8770
+
+
 def _default_projects() -> Dict[str, ProjectHarnessConfig]:
     return {}
 
@@ -222,6 +234,7 @@ class AppConfig(BaseModel):
     projects: Dict[str, ProjectHarnessConfig] = Field(default_factory=_default_projects)
     git: GitConfig = Field(default_factory=GitConfig)
     cron_admin: CronAdminConfig = Field(default_factory=CronAdminConfig)
+    memory_web: MemoryWebConfig = Field(default_factory=MemoryWebConfig)
     engines: Dict[str, StageEngineConfig] = Field(
         default_factory=lambda: {
             "clarify": StageEngineConfig(

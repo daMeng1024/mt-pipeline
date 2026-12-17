@@ -68,6 +68,12 @@ pipeline:
   selftest_idle_timeout_min: 15
   # 自动自测总耗时每满 N 分钟在控制群提醒一次但不终止（0 关闭）
   selftest_long_run_alert_min: 60
+  # 闸门 A 批准方案后并行启动测试数据准备（与 IMPLEMENT + BUILD_TEST 并行；unit_only 自动跳过）
+  parallel_prep_test_data: true
+  # BUILD_TEST 完成后进入 SELFTEST 前最多额外等待造数收尾秒数（超时软降级不阻断主流程）
+  prep_test_data_join_timeout_sec: 180
+  # 从 build_test 节点单跑补触发造数时的延迟秒数（避开 EXIT=3 全局构建锁冲突秒退）
+  prep_test_data_build_delay_sec: 3.0
   # BUILD_TEST 撞上其他任务本地服务 RUN 租约（EXIT=3）时自动排队等待上限（分钟，0 表示立即失败）
   build_lock_wait_timeout_min: 45
   # BUILD_TEST 排队等待 RUN 锁释放的轮询间隔（秒）
@@ -177,6 +183,13 @@ cron_admin:
     timeout_sec: 900
     readonly: false
     max_tool_calls: 60
+
+# 本地记忆库看板页签：按需拉起并同源反代本机 `mem web`（0 AI 额度）；设 enabled: false 则隐藏顶部页签且不挂载路由
+memory_web:
+  enabled: true
+  mem_bin: "mem"
+  host: "127.0.0.1"
+  port: 8770
 
 # 按流水线阶段配置默认 AI 引擎（可选: claude | agy | codex | mock）
 engines:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from mt_pipeline.config import AppConfig
+from mt_pipeline.selftest_data_prep import resolve_external_api_policy
 from mt_pipeline.workspace import TaskWorkspace
 
 CHAT_REPLY_START = "<!-- CHAT_REPLY_START -->"
@@ -110,6 +111,24 @@ def render_project_harness_block(config: AppConfig, project: str) -> str:
         for r in proj_cfg.rules:
             lines.append(f"  - {r}")
     return "\n".join(lines) + "\n"
+
+
+def render_external_api_guard_block(task: Dict[str, Any]) -> str:
+    """渲染造数与自测阶段的外部三方 API 硬门禁（默认硬禁一切外部 API，仅按显式授权白名单放行）。"""
+    policy = resolve_external_api_policy(task)
+    if not policy.allowed:
+        return (
+            "## ⛔ 外部三方 API 硬门禁（当前：未授权，严格禁止）\n"
+            "- 用户**未显式授权**调用任何外部三方 API（`allow_external_api = false`）。\n"
+            "- **严禁直连外部域名**：除内部测试环境（如 `test.epean.cn`）及本机 `127.0.0.1` / `localhost` 外，禁止发起任何外部 HTTP/API 请求。\n"
+            "- **严禁间接触发测试环境后端调外部三方接口**：绝不点击或调用会触发外部三方 API 的按钮/接口（如推送元仓/海外仓出库、向喜运达/物流商申请真实运单或面单、向 Shopee/Lazada/Amazon 等平台同步发货/改库存/取消单据等——测试库常绑定真实生产账号！）。\n"
+            "- **遇此类环节的标准动作**：只能走正常业务流程准备到该动作的**前置状态**（如“待推送/待申请”），立即停止并标注 `⛔ 未获外部 API 显式授权，已按红线停在前置状态`。\n"
+        )
+    return (
+        "## ⚠️ 外部三方 API 有限白名单授权（仅限用户显式指定范围）\n"
+        f"- 用户已在闸门 A 显式授权，**仅允许**在以下白名单范围内触发外部接口：`{policy.whitelist}`\n"
+        "- **严禁越界**：上述白名单范围之外的任何其他外部三方 API（包括测试环境后端间接触发的三方推单/打单/平台回传）依然一律禁止！\n"
+    )
 
 
 def build_clarify_prompt(
@@ -247,7 +266,7 @@ def build_analyze_prompt(
 2. 已拍板决策清单（累计保留用户每一轮确认过的结论；首轮尚无拍板可省略）
 3. 根因或业务口径核实（附代码文件与行号、数据证据）
 4. 最小改动方案（列出具体文件、方法与复用说明；若有 DDL/配置变更单独列明）
-5. 自测验证清单（具体到单测类、页面入口/接口、预期数据变化；同时给出推荐自测模式：`unit_only` / `auto_local` / `manual_local`）
+5. 自测验证清单（具体到单测类、页面入口/接口、预期数据变化；同时给出推荐自测模式：`unit_only` / `auto_local` / `manual_local`；若造数或自测步骤会直接/间接触发外部三方 API，如海外仓/元仓推单、三方物流打单、电商平台回传等，必须用「⚠️ 涉及外部 API：<说明>」醒目标出供用户在闸门 A 决定是否显式授权）
 6. 待确认取舍点（**必须明确拆成两个小节**，已确认项移出，没有则写“无”）：
    - `### 5.1 技术/研发待确认`：只放表字段关联、DDL 策略、并发/缓存、兼容/架构等需开发自己拍板的技术问题；
    - `### 5.2 业务/需求待确认（问产品）`：只放业务口径、规则、原型差异、按钮权限、交互等需产品拍板的问题；**必须写成产品看得懂的大白话**（禁止出现 `.java` 类名、代码行号、数据库表名/字段名），每条给出我方推荐方案，方便产品直接按序号回复确认。
@@ -319,6 +338,7 @@ def build_implement_prompt(
 - 实际修改与新增的文件清单（含单测类全路径）
 - 核心改动要点与方案差异（如有）
 - 待执行 SQL 文件路径（如有）
+- **测试数据差异标记（必须放在报告最末尾单独一行）**：若本次实际编码与已批准方案（`plan.md`）相比未改变所需测试数据类型与前置条件，写 `TEST_DATA_DELTA: NONE`；若编码期间调整了方案（如新增/改动了校验字段、状态流转条件、枚举或表结构）需要补充或更新造数类型，写 `TEST_DATA_DELTA: <一句话写清需新增或更新的测试数据类型与条件>`
 """
 
 
@@ -342,7 +362,7 @@ def build_fix_build_failure_resume_prompt(
 {error_tail[-3500:]}
 ```
 
-请直接定位并修复上述编译或单测失败问题（最小改动，不提交、不 push），修完后更新 `{workspace.implement_report_path}` 简要说明修复点。修复完成后流水台会再次自动执行 BUILD_TEST 验证。
+请直接定位并修复上述编译或单测失败问题（最小改动，不提交、不 push），修完后更新 `{workspace.implement_report_path}` 简要说明修复点（报告最末尾保留或更新 `TEST_DATA_DELTA: NONE` 或 `TEST_DATA_DELTA: <因修复导致需新增/调整的测试数据类型>`）。修复完成后流水台会再次自动执行 BUILD_TEST 验证。
 """
 
 
@@ -366,7 +386,7 @@ def build_fix_review_resume_prompt(
 {review_md[:5000]}
 {note_block}
 
-请逐项核实并修复真实缺陷（若某条审查意见与事实不符，在 `{workspace.implement_report_path}` 中用代码证据说明原因即可），完成后流水台会自动重跑 BUILD_TEST 与 REVIEW。
+请逐项核实并修复真实缺陷（若某条审查意见与事实不符，在 `{workspace.implement_report_path}` 中用代码证据说明原因即可；报告最末尾输出 `TEST_DATA_DELTA: NONE` 或 `TEST_DATA_DELTA: <因修复需新增/调整的测试数据类型>`），完成后流水台会自动重跑 BUILD_TEST 与 REVIEW。
 """
 
 
@@ -429,7 +449,7 @@ def build_fix_fresh_prompt(
 {triage_block}{product_block}{note_block}
 
 ## 输出要求
-修复完毕后，更新 `{workspace.implement_report_path}`，逐条记录本次修复点（或核实不需改动的证据）与涉及文件。
+修复完毕后，更新 `{workspace.implement_report_path}`，逐条记录本次修复点（或核实不需改动的证据）与涉及文件，并在报告最末尾单独一行输出 `TEST_DATA_DELTA: NONE` 或 `TEST_DATA_DELTA: <因本次修复需新增/更新的测试数据类型>`。
 """
 
 
@@ -512,6 +532,117 @@ def build_mr_triage_prompt(
 """
 
 
+def build_prep_selftest_data_prompt(
+    *,
+    config: AppConfig,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    repo_path: Path,
+    extra_instructions: str = "",
+    implement_report: str = "",
+    pending_sql_files: Optional[List[str]] = None,
+) -> str:
+    """并行测试数据准备提示词（阶段 A）：与 IMPLEMENT + BUILD_TEST 并行，按正常业务流程预造测试数据。"""
+    plan_md = workspace.read_text(workspace.plan_path)
+    harness_block = render_project_harness_block(config, task.get("project", ""))
+    ext_guard = render_external_api_guard_block(task)
+    extra_block = (
+        f"\n## 用户批准方案时附加说明\n{extra_instructions.strip()[:2000]}\n"
+        if extra_instructions.strip()
+        else ""
+    )
+    impl_block = (
+        f"\n## 当前编码实现报告（辅助对齐最新实现细节）\n{implement_report.strip()[:3500]}\n"
+        if implement_report.strip()
+        else ""
+    )
+    sql_list = pending_sql_files or []
+    sql_block = (
+        f"\n## 待执行 SQL 目录文件（{workspace.sql_pending_dir}，注意：禁止直接对测试库执行写 SQL）\n"
+        + "\n".join(f"- `{name}`" for name in sql_list)
+        + "\n"
+        if sql_list
+        else ""
+    )
+
+    return f"""你是用户的 WSL2 研发自动化代理，当前处于【并行测试数据准备（PREP_TEST_DATA · 阶段 A）】。
+主线程正在并行执行编码与编译单测，请你提前为自测清单中的各个业务场景准备好可直接开测的测试数据并写入 `{workspace.selftest_data_path}`。
+
+## 两条不可逾越的最高铁律（必须严格遵守）
+1. **只能通过正常业务流程造出新数据（数据库严格只读）**：
+   - **严禁写库造数**：只允许使用只读查库工具（如 `ep-mysql-search --env 测试`）查询表结构、前置基础原料（仓库/SKU/账号/库存）并回读核实造出的新单号；**严禁使用任何读写数据库账号、严禁执行 `INSERT` / `UPDATE` / `DELETE` / `DDL` 直接改数据库造数**！
+   - **优先复用 `ep-test-data` 造数配方技能，其次走正常业务流程造新单据**：先查看 `/home/epean/code/epean/my-skills/ep-test-data/SKILL.md` 是否有现成确定性造数配方脚本（如海外仓调拨单→分配单 `winit_tran_to_deliver.py`、PDA 移库批次 `pda_transfer_batch.py`）；命中现成配方直接调用脚本造单回读，无现成配方时再通过公共测试环境（如 `https://test.epean.cn` 前端真实页面 Playwright 登录操作或网关正常业务 HTTP 接口）走正常上下游业务流程创建全新测试单据（公共测试环境与后续本地自测共享同一个测试库 `ep_trade_test`），并在报告末尾标注「可沉淀至 `ep-test-data` 的新配方线索」。
+   - **存量基础数据保护**：若为造新单据确需在测试环境页面上临时修改某个共享商品/配置开关，必须先只读查清原值并在报告中单列「待还原基础数据原值」，新造出的业务单据默认保留不清理。
+2. **外部三方 API 门禁**：
+{ext_guard.strip()}
+
+## 并行期执行边界（防止与主线程编码/构建锁冲突）
+1. **业务代码仓 `{repo_path}` 严格只读**：主线程正在该仓库改代码/编译，**严禁在 `{repo_path}` 中创建、修改、格式化任何文件，严禁执行 `git checkout/commit/push/clean`**（仅允许只读查阅源码确认接口路径或业务校验条件）。
+2. **严禁启动或重启本机 Java 微服务**：主线程即将或正在占用全局 `BUILD` 构建锁，本机 `RUN` 服务租约与之互斥，因此**绝不能执行本机服务启动脚本或 `java -jar`**！
+3. **新代码专属步骤的分界**：
+   - 凡上游前置单据（如待包装的入库单/调拨单、待审核的业务单）可由公共测试环境既有正常流程造出的，直接造好并核实单号与状态；
+   - 凡必须依赖**本次新写接口/新改逻辑/尚未上线的新表字段**才能执行的步骤，只读查清并备好全部前置原料（可用测试账号、仓库、SKU、充足库存、前置单号）及待调用的本地接口/页面路径，在清单中标明「留待本地新服务启动后执行」。
+
+{harness_block}## 任务上下文
+- 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']} | 项目：{task['project']}
+- 只读参考代码仓：`{repo_path}`
+- 输出文件路径：`{workspace.selftest_data_path}`
+
+## 已批准实施方案（{workspace.plan_path}）
+{plan_md[:6500]}
+{extra_block}{impl_block}{sql_block}
+## 输出要求
+请把结构化测试数据准备清单写入 `{workspace.selftest_data_path}`（并在回复中给出简明摘要），包含：
+1. **场景 → 测试数据映射表**：逐条对应方案自测场景，写明「准备状态（已通过正常流程造妥 / 留待本地新服务启动后执行 / 因外部 API 红线停在前置状态）」、「业务单号 / 主键 ID / 测试账号」、「造数所走的正常页面或接口路径」。
+2. **只读 SQL 核验快照**：贴出关键单据在测试库中的当前状态字段回读结果，确保状态干净可用。
+3. **待还原存量基础数据清单**：列出临时通过页面修改过的共享商品/配置原值（若无写“无”）。
+4. **本地新服务启动后待办提示**：给后续自测阶段（或人工自测）的一步到位操作指引。
+"""
+
+
+def build_prep_selftest_data_delta_prompt(
+    *,
+    config: AppConfig,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    repo_path: Path,
+    delta_note: str,
+    implement_report: str,
+    existing_data_md: str,
+    pending_sql_files: Optional[List[str]] = None,
+) -> str:
+    """并行测试数据增量补造提示词（阶段 B）：编码期调整了方案数据要求时，趁 BUILD_TEST 增量补齐。"""
+    ext_guard = render_external_api_guard_block(task)
+    sql_list = pending_sql_files or []
+    sql_block = (
+        "\n- 当前 `sql/pending/` 文件：" + "、".join(f"`{n}`" for n in sql_list)
+        if sql_list
+        else ""
+    )
+
+    return f"""当前进入【并行测试数据增量更新（PREP_TEST_DATA · 阶段 B）】。
+编码阶段已完成，实现报告指出了实际代码与原方案在测试数据类型/条件上的差异，主线程正在执行 `BUILD_TEST` 编译单测，请针对差异增量补充或更新测试数据。
+
+## 本次需增量更新的数据差异（TEST_DATA_DELTA）
+{delta_note}
+
+## 必须继续遵守的最高铁律与并行边界
+1. **只能通过公共测试环境正常业务流程（页面/网关接口）造新数据**，数据库保持**严格只读**（仅用 `ep-mysql-search --env 测试` 查询核验，严禁任何写库 `INSERT/UPDATE/DELETE/DDL`）。
+2. **保留阶段 A 已造妥的有效单据**：不要重复重造未受影响的单据，仅补充或替换受上述差异影响的场景数据。
+3. **业务代码仓 `{repo_path}` 严格只读**，**严禁启动本机任何 Java 微服务**（防与 `BUILD_TEST` 构建锁冲突）。
+{ext_guard.strip()}
+
+## 最新编码实现报告摘要
+{implement_report[:3500]}{sql_block}
+
+## 阶段 A 已准备的测试数据清单（{workspace.selftest_data_path}）
+{existing_data_md[:5000]}
+
+## 输出要求
+完成增量正常流程造数与只读核验后，将合并更新后的完整最新清单覆盖写入 `{workspace.selftest_data_path}`，并在修改处注明 `[阶段 B 按编码差异更新]`。
+"""
+
+
 def build_selftest_prompt(
     *,
     config: AppConfig,
@@ -528,6 +659,15 @@ def build_selftest_prompt(
         f"--file {workspace.selftest_progress_path}"
     )
     stall_min = config.pipeline.selftest_stall_alert_min
+    ext_guard = render_external_api_guard_block(task)
+    prepped_data_md = workspace.read_text(workspace.selftest_data_path).strip()
+    prepped_data_block = (
+        f"\n## 已提前并行准备好的测试数据清单（{workspace.selftest_data_path}，请优先直接使用）\n"
+        "> 说明：下方单据/前置原料已在编码与编译期间通过正常业务流程提前备妥，请直接拿对应单号验证，避免重复大海捞针摸库造数；仅对标注「留待本地新服务启动后执行」或已被消耗的场景按正常页面/接口流程补造（严禁直接写库 `INSERT/UPDATE`）。\n\n"
+        f"{prepped_data_md[:5500]}\n"
+        if prepped_data_md
+        else ""
+    )
     feedback_block = (
         f"\n## 用户重跑补充要求（最高优先级）\n{feedback.strip()}\n"
         if feedback.strip()
@@ -538,8 +678,9 @@ def build_selftest_prompt(
 
 ## 强约束（必须遵守）
 1. 禁止只做“服务启动/登录冒烟”，必须按方案中的业务场景进入真实入口验证，并查库/查日志回读确认结果。
-2. 后端微服务必须走项目契约中声明的受管启动脚本，禁止直接起裸 `java -jar`；调本地接口加 `curl --noproxy '*'`。
-3. **严格保护外部正式环境**：绝不触发真实三方下单/提交/取消，遇到此类边界只能用只读/mock/单测覆盖并如实标明未覆盖原因。
+2. 后端微服务必须走项目契约中声明的受管启动脚本，禁止直接起裸 `java -jar`；调本地接口加 `curl --noproxy '*'`；若需现场补造数据，先查 `/home/epean/code/epean/my-skills/ep-test-data/SKILL.md` 优先复用现成配方脚本（可传 `--base-url http://127.0.0.1:18051`），无现成配方时**只能走真实页面或正常业务接口流程造数，数据库保持只读核验（禁止直接写库裸 `INSERT/UPDATE`）**。
+3. **严格遵守外部三方 API 门禁**：
+{ext_guard.strip()}
 4. 自测完成后：**保留本地服务继续运行**、**保留自测数据痕迹不清理**（仅还原临时修改的存量基础商品字段并记录原值），方便用户亲自复核。
 5. **改动页面必截 + 绿框与左上角标高亮改动元素**（核心实证要求）：
    - 凡涉及 Web 页面或 PDA 界面改动（新增/修改按钮、表格列、筛选框、弹窗提示、文案或页面展示字段变化），**必须打开本次实际改动的测试页面并完成业务操作后截图**，保存到 `{workspace.evidence_dir}/selftest-<序号>-<场景简称>.jpg`（PDA 保存到 `{workspace.evidence_dir}/dt40/`、`dt50/`）；禁止截无关登录页凑数，纯后端无对应界面的改动在报告说明原因即可。
@@ -567,10 +708,10 @@ def build_selftest_prompt(
             }}
           }}
           ```
-       2) 立即执行压缩截图并落盘到证据目录（注意 `pshot` 默认写到 `.playwright-cli/` 并输出路径，**必须 `cp` 到 `{workspace.evidence_dir}`**）：
+       2) 立即执行压缩截图并落盘到证据目录（`pshot` 默认输出到统一运行目录 `ep-test-data/.runtime/playwright/` 并打印绝对路径，**必须 `cp` 到 `{workspace.evidence_dir}`**）：
           `SHOT="$(pshot -s=st)" && cp "$SHOT" "{workspace.evidence_dir}/selftest-01-main.jpg"`
        3) 截完清理浮层：`playwright_cli.sh -s=st eval "() => document.querySelectorAll('.__mt_hl').forEach(e => e.remove())"`。
-     - **Android PDA 真机标准做法（ADB + Pillow）**：通过 `uiautomator dump` 获取本次改动控件的 `bounds="[x1,y1][x2,y2]"`，调用 `uv run --with pillow python3`（或预装 `Pillow` 的 Python 环境，可用 `fc-list :lang=zh` 取本机中文字体）使用 `PIL.ImageDraw` 在截图 `(x1-3, y1-3, x2+3, y2+3)` 画 `3px` `#16a34a` 绿框，并在左上角画 `#16a34a` 绿底白字角标 `✓ 本次改动` 后存入 `{workspace.evidence_dir}/dt40/` 与 `dt50/`。
+     - **Android PDA 真机标准做法（`test-app-with-adb` 剧本回放 + Pillow 绿框）**：多步扫码/页面回归优先使用 `/home/epean/code/epean/my-skills/test-app-with-adb/SKILL.md` 的 `GenericPdaFlowRunnerTest` + `dt50-pda flow-run`（同进程安全登录 + Toast 瞬时截图，无需每单重编 Java 测试类）；通过 `uiautomator dump` 获取本次改动控件的 `bounds="[x1,y1][x2,y2]"`，调用 `uv run --with pillow python3`（或预装 `Pillow` 的 Python 环境，可用 `fc-list :lang=zh` 取本机中文字体）使用 `PIL.ImageDraw` 在截图 `(x1-3, y1-3, x2+3, y2+3)` 画 `3px` `#16a34a` 绿框，并在左上角画 `#16a34a` 绿底白字角标 `✓ 本次改动` 后存入 `{workspace.evidence_dir}/dt40/` 与 `dt50/`。
    - 绝不在报告或截图中泄露 token/密码/cookie。
 6. 禁止 `git commit` / `git push` / 建 MR / 写禅道。
 7. **边测边打卡（用户靠它掌握进度，必须执行）**：
@@ -598,7 +739,7 @@ def build_selftest_prompt(
 
 ## 方案中的自测清单
 {plan_md[:4500]}
-{feedback_block}
+{prepped_data_block}{feedback_block}
 ## 输出要求
 请把结构化自测报告写入 `{workspace.selftest_report_path}`（并在回复中给出摘要），包含：
 - 测试环境（本地服务端口/访问地址/数据库）
@@ -650,6 +791,13 @@ def build_selftest_resume_prompt(
         if feedback.strip()
         else ""
     )
+    ext_guard = render_external_api_guard_block(task)
+    prepped_data_md = workspace.read_text(workspace.selftest_data_path).strip()
+    prepped_resume_block = (
+        f"\n## 已提前准备好的测试数据清单（{workspace.selftest_data_path}）\n{prepped_data_md[:4000]}\n"
+        if prepped_data_md and not is_same_session
+        else ""
+    )
 
     context_tail = ""
     if not is_same_session:
@@ -682,7 +830,8 @@ def build_selftest_resume_prompt(
 
 ## 本轮待补测检查点（共 {len(todo_lines)} 项，仅测这些）
 {todo_block}
-{feedback_block}{context_tail}"""
+
+{ext_guard}{prepped_resume_block}{feedback_block}{context_tail}"""
 
 
 def build_review_prompt(

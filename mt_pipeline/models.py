@@ -123,6 +123,14 @@ class ApprovePlanRequest(BaseModel):
     implement_model: Optional[str] = Field(
         default=None, description="可选：批准时顺便指定编码阶段模型名"
     )
+    allow_external_api: bool = Field(
+        default=False,
+        description="显式授权开关：默认 false（严禁造数/自测调用或间接触发任何外部三方 API）；仅勾选并填写白名单后按范围放行",
+    )
+    external_api_whitelist: str = Field(
+        default="",
+        description="当 allow_external_api=true 时必填：允许触发的具体外部三方 API / 业务动作范围",
+    )
 
 
 class RejectPlanRequest(BaseModel):

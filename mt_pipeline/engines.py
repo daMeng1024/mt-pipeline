@@ -737,14 +737,52 @@ def _run_mock_stage(
         if resume_session_id:
             content += "resumed fix applied\n"
         marker.write_text(content, encoding="utf-8")
+        delta_line = "NONE"
+        m_delta = re.search(r"MOCK_FORCE_DATA_DELTA:\s*(.+)", prompt or "")
+        if m_delta:
+            delta_line = m_delta.group(1).strip()
         report = (
             f"# 编码实现报告（#{zentao_id}）\n\n"
             f"- 分支：`{branch}`\n"
             f"- 修改文件：`{marker.name}`\n"
             f"- 会话：`{mock_sid}`\n"
+            f"TEST_DATA_DELTA: {delta_line}\n"
         )
         workspace.write_text(workspace.implement_report_path, report)
         out = f"[mock] 已完成编码并写入 {marker.name}"
+
+    elif stage == "prep_test_data":
+        extra_ctx = task.get("extra_context") or {}
+        ext_allowed = bool(extra_ctx.get("allow_external_api")) and bool(
+            str(extra_ctx.get("external_api_whitelist") or "").strip()
+        )
+        ext_tag = (
+            f"有限授权白名单（{str(extra_ctx.get('external_api_whitelist')).strip()}）"
+            if ext_allowed
+            else "未授权（严格禁止触发外部三方 API，涉外环节均停在前置状态）"
+        )
+        if "PREP_TEST_DATA · 阶段 B" in (prompt or "") or resume_session_id:
+            prev_md = workspace.read_text(workspace.selftest_data_path).strip()
+            data_doc = (
+                (prev_md + "\n\n" if prev_md else f"# 测试数据准备清单（#{zentao_id}）\n\n")
+                + "## [阶段 B 按编码差异更新]\n"
+                + f"- 会话：`{mock_sid}`\n"
+                + f"- 造数路径：公共测试环境正常业务流程（只读 SQL 核验，0 写库）\n"
+                + f"- 外部 API 门禁：{ext_tag}\n"
+                + f"- 增量补充单号：`MOCK-DELTA-{zentao_id}-02`\n"
+            )
+            out = "[mock] 已按编码期差异增量更新 docs/selftest-data.md"
+        else:
+            data_doc = (
+                f"# 测试数据准备清单（#{zentao_id}）\n\n"
+                f"- 会话：`{mock_sid}`\n"
+                "- 造数路径：公共测试环境正常业务页面/网关流程（数据库严格只读核验，无写库 DML）\n"
+                f"- 外部 API 门禁：{ext_tag}\n"
+                f"- 场景 1 预造单号：`MOCK-BIZ-{zentao_id}-01`（状态已由只读 SQL 回读确认）\n"
+                "- 待还原基础数据原值：无\n"
+            )
+            out = "[mock] 已完成并行测试数据准备 docs/selftest-data.md"
+        workspace.write_text(workspace.selftest_data_path, data_doc)
 
     elif stage == "selftest":
         report = (
