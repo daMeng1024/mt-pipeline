@@ -52,9 +52,11 @@ from mt_pipeline.sql_risk import (
     ENV_EP,
     ENV_LABELS,
     ENV_MX,
+    ProdQueryFn,
     RowCounterFn,
     SqlReleasePlan,
     build_sql_release_plan,
+    make_ep_mysql_query_runner,
     make_ep_mysql_row_counter,
 )
 from mt_pipeline.workspace import TaskWorkspace
@@ -132,6 +134,7 @@ class MasterReleaseReport:
     trigger_source: str
     sql_plan: SqlReleasePlan
     odc_tickets: List[OdcTicketResult] = field(default_factory=list)
+    existing_odc_flows: List[Dict[str, Any]] = field(default_factory=list)
     skipped_existing_odc: List[str] = field(default_factory=list)
     mrs: List[PromotedMrRecord] = field(default_factory=list)
     blocked_reason: str = ""
@@ -544,6 +547,7 @@ class MasterReleaseCoordinator:
         gitlab_client: Optional[GitLabReleaseClient] = None,
         odc_client_factory: Optional[Callable[[], OdcClient]] = None,
         row_counter: Optional[RowCounterFn] = None,
+        prod_query: Optional[ProdQueryFn] = None,
         engine_runner: Callable[..., Any] = run_engine,
         build_gate_runner: Callable[..., Any] = run_build_and_test_gate,
         zentao_fetcher: Callable[..., Dict[str, Any]] = fetch_zentao_item,
@@ -559,7 +563,15 @@ class MasterReleaseCoordinator:
             verify_ssl=config.master_release.gitlab_verify_ssl,
         )
         self._odc_client_factory = odc_client_factory or self._default_odc_client
-        self._row_counter = row_counter or make_ep_mysql_row_counter()
+        default_q = (
+            prod_query
+            if prod_query is not None
+            else (make_ep_mysql_query_runner() if row_counter is None else None)
+        )
+        self._prod_query = default_q
+        self._row_counter = row_counter or make_ep_mysql_row_counter(
+            query_runner=default_q
+        )
         self._engine_runner = engine_runner
         self._build_gate_runner = build_gate_runner
         self._zentao_fetcher = zentao_fetcher
@@ -1427,12 +1439,13 @@ class MasterReleaseCoordinator:
             sql_pending_dir=sql_pending_dir,
             trigger_message=trigger_message,
             row_counter=self._row_counter,
+            prod_query=self._prod_query,
             small_table_max_rows=self.config.master_release.small_table_max_rows,
             schedule_hour=self.config.master_release.schedule_hour,
             schedule_minute=self.config.master_release.schedule_minute,
             default_schema=self.config.master_release.default_schema,
         )
-        if strategy_override in ("AUTO", "TIMER") and sql_plan.has_sql:
+        if strategy_override in ("AUTO", "TIMER") and sql_plan.has_pending_sql:
             sql_plan.execution_strategy = strategy_override
             if strategy_override == "TIMER" and not sql_plan.scheduled_time_ms:
                 from mt_pipeline.sql_risk import compute_next_schedule_time
@@ -1454,6 +1467,26 @@ class MasterReleaseCoordinator:
             warnings=list(sql_plan.warnings),
         )
 
+        # 若有生产 SQL 且 ODC 已配凭据，只读核查线上是否已有该单关联的已执行/在途 ODC 工单
+        odc_cfg = self.config.odc
+        if sql_plan.has_sql and odc_cfg.enabled and odc_cfg.username and odc_cfg.password:
+            try:
+                odc_ro = self._odc_client_factory()
+                if hasattr(odc_ro, "find_related_flow_instances"):
+                    report.existing_odc_flows = odc_ro.find_related_flow_instances(
+                        zentao_id
+                    )
+            except Exception:
+                pass
+
+        partial_errs = sql_plan.partial_conflicts()
+        if partial_errs:
+            report.blocked_reason = (
+                "生产库只读核验发现部分表结构已存在、部分未生效（直接提单将报 Duplicate/冲突，请人工核查）："
+                + "；".join(partial_errs)
+            )
+            return report
+
         # 1. 查找 GitLab Master MR
         opened_mrs, merged_mrs = self._discover_target_master_mrs(
             zentao_id, local_task=local_task, author_username=self_gl_user
@@ -1474,7 +1507,7 @@ class MasterReleaseCoordinator:
                             already_merged=True,
                         )
                     )
-                if not sql_plan.has_sql:
+                if not sql_plan.has_pending_sql:
                     return report
             else:
                 report.blocked_reason = (
@@ -1554,122 +1587,132 @@ class MasterReleaseCoordinator:
                 )
             return report
 
-        # 3. 若有待上线生产 SQL，先提交 ODC 工单（成功后再把 Master MR 去 Draft 交给组长，严防先合代码漏跑 SQL）
-        if sql_plan.has_sql:
-            odc_cfg = self.config.odc
-            if not odc_cfg.enabled:
-                report.blocked_reason = (
-                    f"检测到 {len(sql_plan.items)} 条生产上线 SQL，但 config.yaml 中 odc.enabled=false；"
-                    "为防止先合代码漏执行 SQL，已暂停将 Master MR 去 Draft，请启用 ODC 配置或手工提完 SQL 后处理。"
-                )
-                return report
-            if not odc_cfg.username or not odc_cfg.password:
-                report.blocked_reason = (
-                    f"检测到 {len(sql_plan.items)} 条生产上线 SQL，但尚未在 config.yaml 填写 odc.username / odc.password；"
-                    f"已保留 Master MR 为 Draft，请补全配置后在控制群发 `#{zentao_id} 提master`。"
-                )
-                return report
-
-            # 过滤已提交过的同指纹环境 SQL（防重试时重复提单）
-            with self._state_lock:
-                submitted_map = dict(
-                    self._state.get("submitted_odc_fingerprints") or {}
-                )
-
-            pending_envs: List[str] = []
-            for env_k in sql_plan.envs_with_sql():
-                env_sql = sql_plan.build_sql_for_env(env_k)
-                fp = self._sql_odc_fingerprint(zentao_id, env_k, env_sql)
-                if fp in submitted_map:
-                    prev = submitted_map[fp]
+        # 3. 若有【尚未在生产执行】的 SQL，先提交 ODC 工单（若生产已全部执行或线上已有在途工单则自动跳过提单）
+        in_flight_flows = [f for f in report.existing_odc_flows if f.get("in_flight")]
+        if sql_plan.has_pending_sql:
+            if in_flight_flows:
+                for f in in_flight_flows:
                     report.skipped_existing_odc.append(
-                        f"{ENV_LABELS.get(env_k, env_k)}(已提单 id={prev.get('flow_ids')})"
+                        f"ODC 线上已有在途工单 #{f['id']} ({f['status']})"
                     )
-                else:
-                    pending_envs.append(env_k)
-
-            if pending_envs:
-                try:
-                    odc = self._odc_client_factory()
-                    dbs = odc.list_databases()
-                    resolved_targets: Dict[str, ResolvedOdcDatabase] = {}
-                    for env_k in pending_envs:
-                        t_cfg = odc_cfg.targets.get(env_k)
-                        if not t_cfg or not t_cfg.enabled:
-                            raise OdcError(
-                                f"待执行 SQL 涉及 {ENV_LABELS.get(env_k, env_k)} ({env_k})，但 config.yaml 中未启用 odc.targets.{env_k}"
-                            )
-                        resolved_targets[env_k] = odc.resolve_database(
-                            env_k,
-                            explicit_database_id=t_cfg.database_id,
-                            explicit_project_id=t_cfg.project_id,
-                            schema_name=t_cfg.schema_name,
-                            keywords=t_cfg.keywords,
-                            cached_databases=dbs,
-                        )
-
-                    # 构造仅包含未提单环境的子计划提交
-                    filtered_plan = SqlReleasePlan(
-                        items=[
-                            SqlItem_copy
-                            for it in sql_plan.items
-                            for SqlItem_copy in [
-                                type(it)(
-                                    sql=it.sql,
-                                    stmt_type=it.stmt_type,
-                                    table_name=it.table_name,
-                                    schema_name=it.schema_name,
-                                    target_envs=[
-                                        e for e in it.target_envs if e in pending_envs
-                                    ],
-                                    source=it.source,
-                                    purpose=it.purpose,
-                                    risk_level=it.risk_level,
-                                    risk_reason=it.risk_reason,
-                                    table_rows=dict(it.table_rows),
-                                )
-                            ]
-                            if SqlItem_copy.target_envs
-                        ],
-                        execution_strategy=sql_plan.execution_strategy,
-                        scheduled_time_ms=sql_plan.scheduled_time_ms,
-                        scheduled_time_str=sql_plan.scheduled_time_str,
-                    )
-                    tickets = odc.submit_sql_plan(
-                        filtered_plan,
-                        zentao_id=zentao_id,
-                        title=title,
-                        resolved_targets=resolved_targets,
-                        ticket_mode=odc_cfg.ticket_mode,
-                        error_strategy=odc_cfg.error_strategy,
-                        timeout_hours=odc_cfg.timeout_hours,
-                        generate_rollback_plan=odc_cfg.generate_rollback_plan,
-                    )
-                    report.odc_tickets.extend(tickets)
-
-                    with self._state_lock:
-                        sub_store = self._state.setdefault(
-                            "submitted_odc_fingerprints", {}
-                        )
-                        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        for tk in tickets:
-                            for env_k in tk.env_keys:
-                                env_sql = sql_plan.build_sql_for_env(env_k)
-                                fp = self._sql_odc_fingerprint(
-                                    zentao_id, env_k, env_sql
-                                )
-                                sub_store[fp] = {
-                                    "flow_ids": tk.flow_instance_ids,
-                                    "urls": tk.ticket_urls,
-                                    "strategy": tk.execution_strategy,
-                                    "at": now_iso,
-                                }
-                        self._save_state()
-                except Exception as exc:
+            else:
+                if not odc_cfg.enabled:
                     report.blocked_reason = (
-                        f"提交 ODC 生产 SQL 工单失败：{exc}。为安全起见暂未将 Master MR 去 Draft，处理后发 `#{zentao_id} 提master` 可幂等续跑。"
+                        f"检测到 {len(sql_plan.items)} 条待执行生产 SQL，但 config.yaml 中 odc.enabled=false；"
+                        "为防止先合代码漏执行 SQL，已暂停将 Master MR 去 Draft，请启用 ODC 配置或手工提完 SQL 后处理。"
                     )
                     return report
+                if not odc_cfg.username or not odc_cfg.password:
+                    report.blocked_reason = (
+                        f"检测到待执行生产 SQL，但尚未在 config.yaml 填写 odc.username / odc.password；"
+                        f"已保留 Master MR 为 Draft，请补全配置后在控制群发 `#{zentao_id} 提master`。"
+                    )
+                    return report
+
+                # 过滤本地台账已提交过的同指纹环境 SQL（防重试时重复提单）
+                with self._state_lock:
+                    submitted_map = dict(
+                        self._state.get("submitted_odc_fingerprints") or {}
+                    )
+
+                pending_envs: List[str] = []
+                for env_k in sql_plan.envs_with_sql(pending_only=True):
+                    env_sql = sql_plan.build_sql_for_env(env_k, pending_only=True)
+                    fp = self._sql_odc_fingerprint(zentao_id, env_k, env_sql)
+                    if fp in submitted_map:
+                        prev = submitted_map[fp]
+                        report.skipped_existing_odc.append(
+                            f"{ENV_LABELS.get(env_k, env_k)}(已提单 id={prev.get('flow_ids')})"
+                        )
+                    else:
+                        pending_envs.append(env_k)
+
+                if pending_envs:
+                    try:
+                        odc = self._odc_client_factory()
+                        dbs = odc.list_databases()
+                        resolved_targets: Dict[str, ResolvedOdcDatabase] = {}
+                        for env_k in pending_envs:
+                            t_cfg = odc_cfg.targets.get(env_k)
+                            if not t_cfg or not t_cfg.enabled:
+                                raise OdcError(
+                                    f"待执行 SQL 涉及 {ENV_LABELS.get(env_k, env_k)} ({env_k})，但 config.yaml 中未启用 odc.targets.{env_k}"
+                                )
+                            resolved_targets[env_k] = odc.resolve_database(
+                                env_k,
+                                explicit_database_id=t_cfg.database_id,
+                                explicit_project_id=t_cfg.project_id,
+                                schema_name=t_cfg.schema_name,
+                                keywords=t_cfg.keywords,
+                                cached_databases=dbs,
+                            )
+
+                        # 构造仅包含尚未在生产执行且未提过单的环境子计划
+                        filtered_plan = SqlReleasePlan(
+                            items=[
+                                SqlItem_copy
+                                for it in sql_plan.items
+                                for SqlItem_copy in [
+                                    type(it)(
+                                        sql=it.sql,
+                                        stmt_type=it.stmt_type,
+                                        table_name=it.table_name,
+                                        schema_name=it.schema_name,
+                                        target_envs=[
+                                            e
+                                            for e in it.pending_envs
+                                            if e in pending_envs
+                                        ],
+                                        source=it.source,
+                                        purpose=it.purpose,
+                                        risk_level=it.risk_level,
+                                        risk_reason=it.risk_reason,
+                                        table_rows=dict(it.table_rows),
+                                    )
+                                ]
+                                if SqlItem_copy.target_envs
+                            ],
+                            execution_strategy=sql_plan.execution_strategy,
+                            scheduled_time_ms=sql_plan.scheduled_time_ms,
+                            scheduled_time_str=sql_plan.scheduled_time_str,
+                        )
+                        tickets = odc.submit_sql_plan(
+                            filtered_plan,
+                            zentao_id=zentao_id,
+                            title=title,
+                            resolved_targets=resolved_targets,
+                            ticket_mode=odc_cfg.ticket_mode,
+                            error_strategy=odc_cfg.error_strategy,
+                            timeout_hours=odc_cfg.timeout_hours,
+                            generate_rollback_plan=odc_cfg.generate_rollback_plan,
+                        )
+                        report.odc_tickets.extend(tickets)
+
+                        with self._state_lock:
+                            sub_store = self._state.setdefault(
+                                "submitted_odc_fingerprints", {}
+                            )
+                            now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            for tk in tickets:
+                                for env_k in tk.env_keys:
+                                    env_sql = sql_plan.build_sql_for_env(
+                                        env_k, pending_only=True
+                                    )
+                                    fp = self._sql_odc_fingerprint(
+                                        zentao_id, env_k, env_sql
+                                    )
+                                    sub_store[fp] = {
+                                        "flow_ids": tk.flow_instance_ids,
+                                        "urls": tk.ticket_urls,
+                                        "strategy": tk.execution_strategy,
+                                        "at": now_iso,
+                                    }
+                            self._save_state()
+                    except Exception as exc:
+                        report.blocked_reason = (
+                            f"提交 ODC 生产 SQL 工单失败：{exc}。为安全起见暂未将 Master MR 去 Draft，处理后发 `#{zentao_id} 提master` 可幂等续跑。"
+                        )
+                        return report
 
         # 4. 将各 open Master MR 去 Draft 并指派组长 + 回读核验
         for proj, fresh_m, heal_outcome in checked_open_mrs:
@@ -1810,17 +1853,33 @@ def format_master_release_markdown(report: MasterReleaseReport) -> str:
     if not plan.has_sql:
         lines.append("- 无待执行生产 SQL（无需提 ODC 工单）")
     else:
-        strat_zh = (
-            "⚡ **立即执行 (AUTO)**（判定不影响业务）"
-            if plan.execution_strategy == "AUTO"
-            else f"🕙 **定时执行 (TIMER: `{plan.scheduled_time_str}`)**"
-        )
+        if plan.execution_strategy == "ALREADY_EXECUTED":
+            strat_zh = "✅ **全部已在生产库执行生效（无需再提 ODC 工单）**"
+        elif plan.execution_strategy == "AUTO":
+            strat_zh = "⚡ **立即执行 (AUTO)**（判定不影响业务）"
+        else:
+            strat_zh = f"🕙 **定时执行 (TIMER: `{plan.scheduled_time_str}`)**"
         lines.append(f"- 执行策略：{strat_zh}")
         for idx, it in enumerate(plan.items, 1):
-            envs_zh = "+".join(ENV_LABELS.get(e, e) for e in it.target_envs)
+            env_tags: List[str] = []
+            for e in it.target_envs:
+                lbl = ENV_LABELS.get(e, e)
+                if e in it.executed_envs:
+                    env_tags.append(f"✓{lbl}已执行")
+                elif e in it.partial_conflict_envs:
+                    env_tags.append(f"⚠{lbl}半截冲突")
+                else:
+                    env_tags.append(f"{lbl}待执行")
+            envs_zh = " / ".join(env_tags)
             lines.append(
                 f"  {idx}. `[{envs_zh}]` `{it.stmt_type}` `{it.table_name or '-'}` — {it.risk_reason}"
             )
+        if report.existing_odc_flows:
+            flow_links = " / ".join(
+                f"[#{f['id']} ({f['status']})]({f['url']})"
+                for f in report.existing_odc_flows[:5]
+            )
+            lines.append(f"- 🔎 **ODC 线上关联工单**：{flow_links}")
         if report.odc_tickets:
             for tk in report.odc_tickets:
                 links = (
@@ -1830,12 +1889,12 @@ def format_master_release_markdown(report: MasterReleaseReport) -> str:
                     )
                     or "已提交"
                 )
-                lines.append(f"- ✅ **ODC 工单已提交**：{tk.database_summary} → {links}")
+                lines.append(f"- ✅ **本次新提 ODC 工单**：{tk.database_summary} → {links}")
         elif report.skipped_existing_odc:
             lines.append(
-                f"- ℹ️ **幂等跳过已提过工单**：{', '.join(report.skipped_existing_odc)}"
+                f"- ℹ️ **幂等跳过已提工单**：{', '.join(report.skipped_existing_odc)}"
             )
-        elif report.dry_run:
+        elif report.dry_run and plan.has_pending_sql:
             lines.append("- （预检模式未实际提交 ODC 工单）")
 
     # 3. 非 SQL 人工待办高亮提醒（防巡检漏配 XXL-JOB / 权限 / Nacos）

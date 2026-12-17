@@ -175,3 +175,78 @@ def test_compute_next_schedule_time_rollover() -> None:
     ms2, s2 = compute_next_schedule_time(datetime(2026, 12, 17, 21, 56, 0, tzinfo=TZ_CN))
     assert s2 == "2026-12-18 22:00:00"
     assert ms2 - ms1 == 86400 * 1000
+
+
+def test_prod_query_detects_already_executed_and_partial_env() -> None:
+    note = """
+【相关SQL】
+用途：DDL 加列
+ALTER TABLE msg_self_img
+  ADD COLUMN need_video tinyint(1) NOT NULL DEFAULT 0,
+  ADD COLUMN video_maker varchar(50) NULL;
+
+用途：新增角色
+INSERT INTO sys_role (app_code, name)
+SELECT app_code, '视频专员'
+FROM sys_role
+WHERE name = '摄影专员'
+  AND NOT EXISTS (SELECT 1 FROM (SELECT id FROM sys_role WHERE name = '视频专员') t);
+"""
+
+    # 场景 1：亿品与梦旋两库均已在生产执行过 -> ALREADY_EXECUTED，待提单 SQL 为空
+    def _both_done_query(env_k: str, db_name: str, sql: str):
+        if "information_schema.COLUMNS" in sql:
+            return [
+                {"COLUMN_NAME": "need_video", "COLUMN_TYPE": "tinyint(1)"},
+                {"COLUMN_NAME": "video_maker", "COLUMN_TYPE": "varchar(50)"},
+            ]
+        if "_mt_ne_chk" in sql:
+            return [{"hit": 1}]
+        return []
+
+    plan_done = build_sql_release_plan(
+        zentao_note_text=note,
+        prod_query=_both_done_query,
+        row_counter=lambda e, s, t: 500_000,  # 即使是大表，因已执行也不应再定 22:00 提单
+        now=datetime(2026, 12, 17, 15, 0, 0, tzinfo=TZ_CN),
+    )
+    assert plan_done.all_executed_in_prod is True
+    assert plan_done.has_pending_sql is False
+    assert plan_done.execution_strategy == "ALREADY_EXECUTED"
+    assert plan_done.envs_with_sql(pending_only=True) == []
+
+    # 场景 2：亿品已执行过，梦旋尚未执行 -> 仅对梦旋(mx)生成待提单 SQL
+    def _ep_only_done_query(env_k: str, db_name: str, sql: str):
+        if env_k == "ep":
+            return _both_done_query(env_k, db_name, sql)
+        if "information_schema.COLUMNS" in sql:
+            return [{"COLUMN_NAME": "id", "COLUMN_TYPE": "bigint"}]
+        if "_mt_ne_chk" in sql:
+            return []
+        if "_mt_ins_sel" in sql:
+            return [{"pending_cnt": 1}]
+        return []
+
+    plan_half = build_sql_release_plan(
+        zentao_note_text=note,
+        prod_query=_ep_only_done_query,
+        row_counter=lambda e, s, t: 20_000,
+        now=datetime(2026, 12, 17, 15, 0, 0, tzinfo=TZ_CN),
+    )
+    assert plan_half.has_pending_sql is True
+    assert plan_half.envs_with_sql(pending_only=True) == [ENV_MX]
+    assert plan_half.build_sql_for_env(ENV_EP, pending_only=True) == ""
+    assert "ALTER TABLE" in plan_half.build_sql_for_env(ENV_MX, pending_only=True)
+
+    # 场景 3：同一条 ALTER 要加 2 列，生产库只存在其中 1 列 -> 报半截冲突告警防止盲提报错
+    def _partial_col_query(env_k: str, db_name: str, sql: str):
+        if "information_schema.COLUMNS" in sql:
+            return [{"COLUMN_NAME": "need_video", "COLUMN_TYPE": "tinyint(1)"}]
+        return [{"hit": 1}]
+
+    plan_conflict = build_sql_release_plan(
+        zentao_note_text=note,
+        prod_query=_partial_col_query,
+        row_counter=lambda e, s, t: 20_000,
+    )
+    assert len(plan_conflict.partial_conflicts()) == 2

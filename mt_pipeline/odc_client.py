@@ -16,6 +16,7 @@ import base64
 import http.cookiejar
 import json
 import os
+import re
 import ssl
 import sys
 import urllib.error
@@ -25,6 +26,15 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from mt_pipeline.sql_risk import ENV_EP, ENV_LABELS, ENV_MX, SqlReleasePlan
+
+
+IN_FLIGHT_ODC_STATUSES = {
+    "CREATED",
+    "APPROVING",
+    "WAIT_FOR_EXECUTION",
+    "EXECUTING",
+    "WAIT_FOR_CONFIRM",
+}
 
 
 class OdcError(RuntimeError):
@@ -492,6 +502,61 @@ class OdcClient:
         )
         return f"{self.base_url}/#/task?taskId={flow_instance_id}&taskType={task_type}{org_qs}"
 
+    def find_related_flow_instances(
+        self, zentao_id: str, *, size: int = 30
+    ) -> List[Dict[str, Any]]:
+        """只读检索当前用户在 ODC 中创建的与该禅道单号关联的历史/在途变更工单。"""
+        zid = str(zentao_id or "").strip()
+        if not zid:
+            return []
+        self.ensure_login()
+        zid_re = re.compile(rf"(?:^|[^\d]){re.escape(zid)}(?:$|[^\d])")
+        seen_ids: set[int] = set()
+        matched: List[Dict[str, Any]] = []
+        for ttype in ("MULTIPLE_ASYNC", "ASYNC"):
+            try:
+                resp = self._request_json(
+                    "GET",
+                    "/api/v2/flow/flowInstances/",
+                    params={
+                        "page": 1,
+                        "size": size,
+                        "taskType": ttype,
+                        "createdByCurrentUser": "true",
+                        "approveByCurrentUser": "false",
+                        "containsAll": "false",
+                    },
+                )
+            except Exception:
+                continue
+            contents = ((resp.get("data") or {}).get("contents")) or []
+            for item in contents:
+                if not isinstance(item, dict) or item.get("id") is None:
+                    continue
+                fid = int(item["id"])
+                if fid in seen_ids:
+                    continue
+                desc = str(item.get("description") or "")
+                if not zid_re.search(desc):
+                    continue
+                seen_ids.add(fid)
+                status = str(item.get("status") or "").upper()
+                actual_type = str(item.get("type") or ttype).upper()
+                matched.append(
+                    {
+                        "id": fid,
+                        "task_type": actual_type,
+                        "status": status,
+                        "in_flight": status in IN_FLIGHT_ODC_STATUSES,
+                        "succeeded": status == "EXECUTION_SUCCEEDED",
+                        "description": desc,
+                        "create_time": item.get("createTime"),
+                        "url": self.ticket_web_url(fid, actual_type),
+                    }
+                )
+        matched.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+        return matched
+
     @staticmethod
     def _extract_flow_ids(resp: Dict[str, Any]) -> List[int]:
         data = resp.get("data")
@@ -620,11 +685,14 @@ class OdcClient:
         timeout_hours: int = 2,
         generate_rollback_plan: bool = True,
     ) -> List[OdcTicketResult]:
-        """按 SqlReleasePlan 向目标生产库提交 ODC 工单（支持 per_db 单库提单与 multi_db 多库合并提单）。"""
-        if not plan.has_sql or plan.execution_strategy == "NONE":
+        """按 SqlReleasePlan 向目标生产库提交尚未执行的 ODC 工单（支持 multi_db 多库合并与 per_db 单库提单）。"""
+        if not plan.has_pending_sql or plan.execution_strategy in (
+            "NONE",
+            "ALREADY_EXECUTED",
+        ):
             return []
 
-        envs = [e for e in plan.envs_with_sql() if e in resolved_targets]
+        envs = [e for e in plan.envs_with_sql(pending_only=True) if e in resolved_targets]
         if not envs:
             raise OdcError("存在待上线 SQL，但未配置匹配的目标生产库")
 

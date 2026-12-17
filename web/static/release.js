@@ -118,6 +118,9 @@ function _renderStrategyBadge(strat, schedStr, sqlCount) {
   if (!sqlCount || strat === 'NONE') {
     return '<span class="cron-badge off">无生产 SQL</span>';
   }
+  if (strat === 'ALREADY_EXECUTED') {
+    return `<span class="cron-badge on">✓ 生产已执行 (${Number(sqlCount)}条)</span>`;
+  }
   if (strat === 'AUTO') {
     return `<span class="cron-badge on">⚡ 立即执行 (${Number(sqlCount)}条)</span>`;
   }
@@ -149,13 +152,20 @@ function _renderLastReportCard(taskIndex) {
   const linkedTask = taskIndex[String(rep.zentao_id || '')];
   const borderCol = rep.ok ? '#16a34a' : '#d97706';
   const bgCol = rep.ok ? '#f0fdf4' : '#fffbeb';
+  const allMrsMerged = (rep.mrs || []).length > 0 && (rep.mrs || []).every(m => m.already_merged);
+  const noPendingSql = !rep.sql_count || rep.execution_strategy === 'NONE' || rep.execution_strategy === 'ALREADY_EXECUTED';
+  const alreadyAllDone = rep.ok && allMrsMerged && noPendingSql;
   return `
     <div class="section-card" style="margin-bottom:14px;border-color:${borderCol};background:${bgCol};">
       <h4 style="margin-bottom:8px;">
         <span>${rep.dry_run ? '🔎 最近一次预检报告' : '🚀 最近一次正式执行结果'} · <code>#${esc(rep.zentao_id)}</code></span>
         <div class="row" style="gap:6px;">
           ${linkedTask ? `<button class="mini-btn" onclick="jumpToWorkbenchTask(${Number(linkedTask.id)})">📋 跳回工作台 #${esc(rep.zentao_id)}</button>` : ''}
-          ${rep.dry_run ? `<button class="mini-btn primary" onclick="runReleaseByInput(false, '${esc(rep.zentao_id)}')">🚀 按此结果正式执行</button>` : ''}
+          ${rep.dry_run
+            ? (alreadyAllDone
+              ? '<span class="cron-badge on">✓ 代码与生产 SQL 均已上线完结</span>'
+              : `<button class="mini-btn primary" onclick="runReleaseByInput(false, '${esc(rep.zentao_id)}')">🚀 按此结果正式执行</button>`)
+            : ''}
           <button class="mini-btn" onclick="releaseState.lastReport=null;renderReleasePage();">收起</button>
         </div>
       </h4>

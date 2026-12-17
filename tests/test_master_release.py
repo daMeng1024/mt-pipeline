@@ -547,3 +547,53 @@ def test_control_bot_and_api_master_release_for_external_zentao_id(tmp_path: Pat
     assert idx_resp.status_code == 200
     assert "tabBtnRelease" in idx_resp.text
     assert "/static/release.js" in idx_resp.text
+
+
+def test_release_skips_odc_submission_when_sql_already_executed_in_prod(
+    tmp_path: Path,
+) -> None:
+    cfg, db, pool = _make_test_env(tmp_path)
+    task_ws = Path(cfg.paths.agent_workspace_root) / "tasks" / "18813-自拍图" / "docs"
+    task_ws.mkdir(parents=True)
+    (task_ws / "zentao-note.txt").write_text(
+        "【相关SQL】\n"
+        "ALTER TABLE msg_self_img ADD COLUMN need_video tinyint(1) NOT NULL DEFAULT 0;\n"
+        "INSERT INTO sys_role (app_code, name) VALUES ('lms', '视频专员');\n",
+        encoding="utf-8",
+    )
+    fake_gl = _FakeGitLab(
+        cfg,
+        mr_data={
+            "iid": 44320,
+            "state": "opened",
+            "title": "Draft: feat(#18813): 自拍图视频",
+            "draft": True,
+            "source_branch": "feature/mengtian/task-18813",
+            "web_url": "https://gitlab.epean.cn/root/trade_cloud/-/merge_requests/44320",
+            "has_conflicts": False,
+            "assignees": [{"id": 17, "username": "mengtian"}],
+        },
+    )
+    fake_odc = _FakeOdc()
+    coord = MasterReleaseCoordinator(
+        cfg,
+        db,
+        pool,
+        ShaniuNotifier(cfg),
+        gitlab_client=fake_gl,
+        odc_client_factory=lambda: fake_odc,  # type: ignore[return-value]
+        prod_query=lambda env_k, db_n, sql: (
+            [{"COLUMN_NAME": "need_video", "COLUMN_TYPE": "tinyint(1)"}]
+            if "information_schema.COLUMNS" in sql
+            else [{"hit": 1}]
+        ),
+        row_counter=lambda e, s, t: 465_000,
+        zentao_fetcher=lambda *a, **k: {"task": {"name": "自拍图新增视频"}},
+    )
+    rep = coord.execute_release(zentao_id="18813", dry_run=False)
+    assert rep.ok
+    assert rep.sql_plan.execution_strategy == "ALREADY_EXECUTED"
+    # 生产已执行过，绝不重复向 ODC 提交工单，同时正常将 Master MR 去 Draft 指派 wupy
+    assert len(fake_odc.submitted) == 0
+    assert len(fake_gl.update_calls) == 1
+    assert fake_gl.update_calls[0]["assignee_ids"] == [16]
