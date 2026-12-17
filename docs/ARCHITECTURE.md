@@ -18,7 +18,7 @@ flowchart TB
     API["REST API + SSE 推流\nmt_pipeline/app.py"]
     BUS["内存事件总线 TaskEventBus\n实时广播 progress / state"]
     DB[("SQLite 数据库\ndata/mt_pipeline.db\n6 张核心表")]
-    POLLERS["0 AI 额度后台常驻轮询线程\n• DingTalkControlPoller (15s)\n• ProductQAPoller (5m)\n• MrWatchPoller (5m)"]
+    POLLERS["0 AI 额度后台常驻轮询线程\n• DingTalkControlPoller (15s)\n• MasterReleasePoller (30s)\n• ProductQAPoller (5m)\n• MrWatchPoller (5m)"]
     QUOTA["AI 套餐额度缓存\nQuotaService (只读)"]
     CRON["定时任务工作台\ncron_admin.py + cron_ai.py\n备份 · diff 确认 · AI 分析/执行/回滚"]
   end
@@ -143,8 +143,9 @@ sequenceDiagram
 
 ### 3.1 当前单进程模型的构成
 1. **主进程（`uvicorn mt_pipeline.app:app`）**：提供 HTTP API、静态控制台、极简阅读页与 SSE 推流。
-2. **3 个后台 0 额度轮询守护线程**（随 FastAPI `lifespan` 启停，纯只读外部状态）：
+2. **4 个后台 0 额度轮询守护线程**（随 FastAPI 启动，日常空跑 0 AI 额度）：
    - `mt-dingtalk-control-poller`：每 15 秒轮询钉钉控制群新消息并路由指令；
+   - `mt-master-release-poller`：每 30 秒轮询钉钉「订单组代码提交通知群」测试 `@本人` 的提 master 通知，自动完成冲突自愈、生产 SQL 风险分级提 ODC 工单与 Master MR 去 Draft 指派组长；
    - `mt-product-qa-poller`：每 5 分钟轮询产品专项群/私聊回复并自动吸收；
    - `mt-mr-watch-poller`：每 5 分钟轮询已交付任务的 GitLab MR 评审意见。
 3. **每任务编排线程（`mt-task-{id}`，`daemon=True`）**：
@@ -179,6 +180,9 @@ sequenceDiagram
 | `mt_pipeline/product_qa.py` | 方案技术/业务问题自动拆分、钉钉项目表查产品/测试、建专项群/私聊发送与 5 分钟轮询防串单回读 |
 | `mt_pipeline/mr_watch.py` | GitLab MR 评审意见 0 额度轮询、结构化只读核实分流（`fix`/`wontfix`/`ask_product`）、一键回复并 `Resolve`、多评论批量打包与熔断升级（墙钟超时熔断仅限 `auto_fix` 全自动模式） |
 | `mt_pipeline/mr_deliver.py` | 工作区新增行尾空白自动清理与 `git diff --check` 预检、`mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
+| `mt_pipeline/sql_risk.py` | 生产上线 SQL 提取（禅道【相关SQL】+ `sql/pending/` 防测试造数/回退注释污染，区分亿品 `ep` / 梦旋 `mx`）、非 SQL 人工待办提取（定时任务/授权/配置），以及语法 + `ep-mysql-search` 生产表真实行数风险分级（立即执行 `AUTO` vs 晚上 22:00 定时 `TIMER`） |
+| `mt_pipeline/odc_client.py` | OceanBase Developer Center（ODC 4.4.x）纯标准库客户端：SPKI 公钥解析与 RSA PKCS#1 v1.5 密码加密、XSRF 会话管理、生产库自动发现、单库(`ASYNC`)/多库(`MULTIPLE_ASYNC`)工单提交与 `--check` CLI 只读自检 |
+| `mt_pipeline/master_release.py` | 「订单组代码提交通知群」0 额度轮询与上线编排：测试 `@本人` 提 master 信号识别、跨仓/外部手工 Master MR 检索、三级冲突自愈（自动合入 `origin/master` / 受限预算 AI 解轻量位置冲突 + 全局构建锁编译门禁 / 失败无损回滚告警）、ODC 指纹幂等提单、Master MR 去 Draft 指派组长回读校验与研发控制群汇总推送 |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI 套餐额度只读缓存查询 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
@@ -189,7 +193,8 @@ sequenceDiagram
 | `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |
 | `mt_pipeline/cron_ai.py` | 定时任务单条 AI 助手：分析给建议（只读引擎 `cron_admin.ai`）→ 用户编辑计划与可改文件清单 → 后台执行（`cron_admin.ai_exec`，claude 工具白名单：只编辑已有文件 + 语法检查类命令）→ 校验 crontab 工作副本并经 `CronAdmin.apply` 安装 → 脚本/crontab diff、计划外变动提示、一键回滚；同一时间只允许一个执行任务；`/api/cron/ai*` 路由 |
 | `mt_pipeline/memory_web.py` | 本地记忆库看板页签（`memory_web.enabled` 控制显隐与路由挂载）：按需拉起本机 `mem web` 子进程并同源反代（`/api/memory/*`，自动改写 API 前缀与亮色嵌入样式，0 AI 额度），只读检测 Claude / AGY / Codex 记忆开关与 Hook 状态 |
-| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🗺️ 任务流程流转图 / ⏰ 定时任务 / 🧠 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；9 节点点击直达视图、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
+| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🚀 Master 上线 / 🗺️ 任务流程流转图 / ⏰ 定时任务 / 🧠 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；9 节点点击直达视图、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
+| `web/static/release.js` | 「🚀 Master 上线」页签前端：通知群监听与 ODC 连通状态巡检、任意禅道单号预检/提交（支持切换自动/强制立即/强制 22:00 定时）、流水台已交付待上线候选池、历史执行台账，以及与「📋 任务工作台」、禅道、GitLab MR、ODC 工单的双向/外链跳转 |
 | `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |
 | `web/static/memory.js` | 「🧠 记忆库」页签前端：展示 Claude / AGY / Codex 记忆开关与本地 Hook 状态徽标，并同源内嵌完整 `mem web` 看板 |
 
@@ -204,6 +209,7 @@ mt/
 ├── data/
 │   ├── mt_pipeline.db               # SQLite 主库（6 张表）
 │   ├── dingtalk_control_state.json  # 控制群轮询游标与已消费 msg_id 去重集
+│   ├── master_release_state.json    # 提交通知群轮询游标、ODC 已提工单指纹去重集与已转正 MR 台账
 │   ├── server.log                   # uvicorn 运行日志
 │   ├── crontab-backups/<时间戳>.txt  # 定时任务工作台每次写入前的 crontab 备份
 │   ├── cron-runs/<时间戳>-L<行号>.log  # 「立即执行」输出

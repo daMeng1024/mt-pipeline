@@ -63,10 +63,22 @@ from mt_pipeline.models import (
     UpdateQuotaConfigRequest,
     UpdateRequirementRequest,
     UploadAttachmentRequest,
+    MasterReleaseRequest,
 )
 from mt_pipeline.dingtalk_bot import DingTalkControlPoller
+from mt_pipeline.master_release import (
+    MasterReleaseCoordinator,
+    MasterReleaseError,
+    MasterReleasePoller,
+    MasterReleaseReport,
+    format_master_release_markdown,
+)
 from mt_pipeline.mr_deliver import zentao_note_delivered
-from mt_pipeline.mr_watch import MrReviewPoller, MrWatchError
+from mt_pipeline.mr_watch import (
+    MrReviewPoller,
+    MrWatchError,
+    filter_resolvable_review_comments,
+)
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.quotas import QuotaService
 from mt_pipeline.product_qa import (
@@ -114,6 +126,19 @@ class PipelineContext:
         self.runner.mr_poller = self.mr_poller
         self.mr_poller.start()
         self.quota_service = QuotaService(config)
+        self.master_release = MasterReleaseCoordinator(
+            config,
+            self.db,
+            self.repo_pool,
+            self.notifier,
+            runner=self.runner,
+        )
+        self.master_release_poller = MasterReleasePoller(
+            config,
+            self.master_release,
+            self.notifier,
+        )
+        self.master_release_poller.start()
         self.dingtalk_poller = DingTalkControlPoller(
             config,
             self.db,
@@ -122,6 +147,7 @@ class PipelineContext:
             self.repo_pool,
             self.mr_poller,
             quota_service=self.quota_service,
+            master_release=self.master_release,
         )
         self.dingtalk_poller.start()
         self._inbox_cache: Optional[Dict[str, Any]] = None
@@ -244,6 +270,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "features": {
                 "cron_admin": ctx.config.cron_admin.enabled,
                 "memory_web": ctx.config.memory_web.enabled,
+                "master_release": True,
             },
         }
 
@@ -607,6 +634,23 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             }
 
         mr_watch_data = extra_ctx.get("mr_watch") or None
+        if isinstance(mr_watch_data, dict) and mr_watch_data.get("pending_comments"):
+            open_iids_set = {
+                int(m["iid"])
+                for m in (mr_watch_data.get("mrs") or [])
+                if isinstance(m, dict)
+                and m.get("state") == "opened"
+                and m.get("iid") is not None
+            }
+            old_pend = list(mr_watch_data.get("pending_comments") or [])
+            cleaned_pend = filter_resolvable_review_comments(
+                old_pend,
+                open_mr_iids=open_iids_set if mr_watch_data.get("mrs") else None,
+            )
+            if len(cleaned_pend) != len(old_pend):
+                mr_watch_data = {**mr_watch_data, "pending_comments": cleaned_pend}
+                extra_ctx = {**extra_ctx, "mr_watch": mr_watch_data}
+                ctx.db.update_task(task_id, extra_context=extra_ctx)
         if (
             isinstance(mr_watch_data, dict)
             and artifacts.get("mr_triage_md")
@@ -1751,6 +1795,157 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             dry_run_only=req.dry_run_only,
         )
         return {"ok": True}
+
+    def _serialize_master_release_report(
+        report: MasterReleaseReport,
+    ) -> Dict[str, Any]:
+        md = format_master_release_markdown(report)
+        return {
+            "ok": report.ok,
+            "zentao_id": report.zentao_id,
+            "item_type": report.item_type,
+            "title": report.title,
+            "dry_run": report.dry_run,
+            "blocked_reason": report.blocked_reason,
+            "execution_strategy": report.sql_plan.execution_strategy,
+            "scheduled_time_str": report.sql_plan.scheduled_time_str,
+            "sql_count": len(report.sql_plan.items),
+            "non_sql_todos": list(report.sql_plan.non_sql_todos),
+            "warnings": list(report.warnings),
+            "mrs": [
+                {
+                    "project_path": m.project_path,
+                    "mr_iid": m.mr_iid,
+                    "web_url": m.web_url,
+                    "source_branch": m.source_branch,
+                    "assignee_username": m.assignee_username,
+                    "already_merged": m.already_merged,
+                    "conflict_resolved": bool(
+                        m.conflict_heal and m.conflict_heal.resolved
+                    ),
+                }
+                for m in report.mrs
+            ],
+            "odc_tickets": [
+                {
+                    "env_keys": tk.env_keys,
+                    "flow_instance_ids": tk.flow_instance_ids,
+                    "task_type": tk.task_type,
+                    "execution_strategy": tk.execution_strategy,
+                    "database_summary": tk.database_summary,
+                    "ticket_urls": tk.ticket_urls,
+                }
+                for tk in report.odc_tickets
+            ],
+            "markdown": md,
+        }
+
+    @app.get("/api/master-release/overview")
+    def get_master_release_overview() -> Dict[str, Any]:
+        ov = ctx.master_release.get_overview_state()
+        tasks = ctx.db.list_tasks(limit=200)
+        promoted_set = set(ov.get("promoted_zentao_ids") or [])
+        delivered_candidates: List[Dict[str, Any]] = []
+        task_by_zid: Dict[str, Dict[str, Any]] = {}
+        for t in tasks:
+            zid = str(t.get("zentao_id") or "")
+            if zid and zid not in task_by_zid and t.get("status") != "CANCELLED":
+                task_by_zid[zid] = {
+                    "id": t["id"],
+                    "zentao_id": zid,
+                    "item_type": t.get("item_type") or "task",
+                    "title": t.get("title") or "",
+                    "status": t.get("status") or "",
+                    "project": t.get("project") or "",
+                    "branch_name": t.get("branch_name") or "",
+                    "zentao_url": t.get("zentao_url") or "",
+                }
+            if t.get("status") == TaskStatus.DELIVERED.value:
+                delivered_candidates.append(
+                    {
+                        "id": t["id"],
+                        "zentao_id": zid,
+                        "item_type": t.get("item_type") or "task",
+                        "title": t.get("title") or "",
+                        "project": t.get("project") or "",
+                        "branch_name": t.get("branch_name") or "",
+                        "zentao_url": t.get("zentao_url") or "",
+                        "updated_at": t.get("updated_at") or "",
+                        "promoted": zid in promoted_set,
+                    }
+                )
+        oc = ctx.config.odc
+        return {
+            "poller": ctx.master_release_poller.get_status(),
+            "odc": {
+                "enabled": oc.enabled,
+                "base_url": oc.base_url,
+                "web_task_url": f"{oc.base_url.rstrip('/')}/#/task",
+                "ticket_mode": oc.ticket_mode,
+                "configured": bool(oc.username and oc.password),
+            },
+            "delivered_tasks": delivered_candidates,
+            "task_index": task_by_zid,
+            "history": ov["history"],
+        }
+
+    @app.post("/api/master-release/poll")
+    def manual_poll_master_release() -> Dict[str, Any]:
+        try:
+            return ctx.master_release_poller.poll_once()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/master-release/odc-check")
+    def check_master_release_odc() -> Dict[str, Any]:
+        return ctx.master_release.check_odc_connectivity()
+
+    @app.post("/api/tasks/{task_id}/master-release")
+    def trigger_task_master_release(
+        task_id: int, req: MasterReleaseRequest
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        try:
+            report = ctx.master_release.execute_release(
+                zentao_id=str(task["zentao_id"]),
+                item_type=str(task.get("item_type") or "task"),
+                trigger_source="Web 控制台手动触发",
+                dry_run=req.dry_run,
+                strategy_override=req.strategy_override,
+            )
+            payload = _serialize_master_release_report(report)
+            if not req.dry_run and req.notify_control_group:
+                ctx.notifier.send_to_control_group(
+                    payload["markdown"],
+                    title=f"Master 上线 #{report.zentao_id}",
+                )
+            return payload
+        except MasterReleaseError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/master-release/{zentao_id}")
+    def trigger_zentao_master_release(
+        zentao_id: str, req: MasterReleaseRequest
+    ) -> Dict[str, Any]:
+        _, zid, _ = parse_zentao_ref(zentao_id, base_url=ctx.config.paths.zentao_base_url)
+        try:
+            report = ctx.master_release.execute_release(
+                zentao_id=zid,
+                trigger_source="API 按单号触发",
+                dry_run=req.dry_run,
+                strategy_override=req.strategy_override,
+            )
+            payload = _serialize_master_release_report(report)
+            if not req.dry_run and req.notify_control_group:
+                ctx.notifier.send_to_control_group(
+                    payload["markdown"],
+                    title=f"Master 上线 #{report.zentao_id}",
+                )
+            return payload
+        except MasterReleaseError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # ---------- GitLab MR 评审意见闭环 & 单任务预算微调 ----------
     @app.post("/api/tasks/{task_id}/mr-watch/poll")

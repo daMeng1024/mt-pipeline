@@ -246,6 +246,35 @@ def discover_open_mrs(
     return project_path, mrs
 
 
+def filter_resolvable_review_comments(
+    comments: List[Dict[str, Any]],
+    *,
+    open_mr_iids: Optional[ set[int] ] = None,
+    resolved_note_ids: Optional[ set[int] ] = None,
+) -> List[Dict[str, Any]]:
+    """过滤掉未开启审查的普通评论(resolvable is False)、已关闭/已合并 MR 的旧评论及已在 GitLab 标记解决的评论。"""
+    kept: List[Dict[str, Any]] = []
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("resolvable") is False:
+            continue
+        if open_mr_iids is not None and c.get("mr_iid") is not None:
+            try:
+                if int(c["mr_iid"]) not in open_mr_iids:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        if resolved_note_ids is not None and c.get("note_id") is not None:
+            try:
+                if int(c["note_id"]) in resolved_note_ids:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        kept.append(c)
+    return kept
+
+
 def fetch_mr_review_comments(
     project_path: str,
     mrs: List[Dict[str, Any]],
@@ -255,7 +284,7 @@ def fetch_mr_review_comments(
     config: Optional[AppConfig] = None,
     hostname: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """只读拉取所有追踪 MR 的最新状态与新增非本人人工评审评论。
+    """只读拉取所有追踪 MR 的最新状态与新增非本人可解决评审意见（跳过未开启审查的普通评论）。
     返回 (updated_mrs, new_comments)。
     """
     enc_proj = urllib.parse.quote(project_path, safe="")
@@ -290,6 +319,9 @@ def fetch_mr_review_comments(
         for disc in discussions:
             if not isinstance(disc, dict):
                 continue
+            # 未开启审查/讨论串的普通评论（individual_note=True）无需开发修复或 Resolve，直接跳过
+            if bool(disc.get("individual_note")):
+                continue
             disc_id = str(disc.get("id") or "")
             notes = disc.get("notes") or []
             if not isinstance(notes, list):
@@ -299,14 +331,14 @@ def fetch_mr_review_comments(
                     continue
                 if note.get("system"):
                     continue
+                # 仅采集开启审查的可解决讨论/行内评审（resolvable=True 且未 resolved）
+                if not note.get("resolvable") or note.get("resolved"):
+                    continue
                 nid = note.get("id")
                 if nid is None:
                     continue
                 nid_int = int(nid)
                 if nid_int in seen_set:
-                    continue
-                # 若是可解决讨论且已标记 resolved，跳过
-                if note.get("resolvable") and note.get("resolved"):
                     continue
                 author = note.get("author") if isinstance(note.get("author"), dict) else {}
                 uname = str(author.get("username") or "").strip()
@@ -322,7 +354,7 @@ def fetch_mr_review_comments(
                     {
                         "note_id": nid_int,
                         "discussion_id": disc_id,
-                        "resolvable": bool(note.get("resolvable", True)),
+                        "resolvable": True,
                         "mr_iid": iid,
                         "mr_target": target,
                         "mr_url": web_url,
@@ -834,10 +866,12 @@ class MrReviewPoller:
 
         # 检查是否所有 MR 都已合并或关闭
         open_mrs = [m for m in updated_mrs if m.get("state") == "opened"]
+        open_iids = {int(m["iid"]) for m in open_mrs if m.get("iid") is not None}
         if not open_mrs:
             was_enabled = bool(watch.get("enabled"))
             watch["enabled"] = False
             watch["waiting_quiet_sec"] = 0
+            watch["pending_comments"] = []
             extra["mr_watch"] = watch
             self.db.update_task(task_id, extra_context=extra)
             if was_enabled:
@@ -856,7 +890,10 @@ class MrReviewPoller:
             return {"new_count": 0, "mr_watch": watch, "auto_triggered": False}
 
         seen = list(watch.get("seen_note_ids") or [])
-        pending = list(watch.get("pending_comments") or [])
+        pending = filter_resolvable_review_comments(
+            list(watch.get("pending_comments") or []),
+            open_mr_iids=open_iids,
+        )
         for c in new_comments:
             nid = int(c["note_id"])
             if nid not in seen:

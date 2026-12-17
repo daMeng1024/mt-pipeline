@@ -27,6 +27,7 @@ from mt_pipeline.db import Database
 from mt_pipeline.gates import evaluate_proof_of_work
 from mt_pipeline.models import TaskStatus
 from mt_pipeline.mr_watch import format_mr_comments_brief
+from mt_pipeline.master_release import format_master_release_markdown
 from mt_pipeline.notifier import BOT_MSG_PREFIX, ShaniuNotifier
 from mt_pipeline.product_qa import (
     ProductQAError,
@@ -396,6 +397,7 @@ class DingTalkControlPoller:
         repo_pool: Any,
         mr_poller: Any,
         quota_service: Any = None,
+        master_release: Any = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -404,6 +406,7 @@ class DingTalkControlPoller:
         self.repo_pool = repo_pool
         self.mr_poller = mr_poller
         self.quota_service = quota_service
+        self.master_release = master_release
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._state_lock = threading.RLock()
@@ -610,6 +613,26 @@ class DingTalkControlPoller:
         if m_create:
             return self._cmd_create_task(m_create.group(1).strip())
 
+        # 支持任意单号（含未在流水台录单的手工 MR）直接触发提 Master + ODC 工单
+        mr_rel_cmd = self._parse_master_release_cmd(cmd_body)
+        if mr_rel_cmd is not None:
+            explicit_zid = _extract_zentao_id_from_text(
+                raw
+            ) or _extract_zentao_id_from_text(qtext)
+            if explicit_zid:
+                dry_flag, strat_ov = mr_rel_cmd
+                inferred_type = (
+                    "bug"
+                    if re.search(r"bug[-_#\s]*\d+", f"{raw} {qtext}", re.IGNORECASE)
+                    else "task"
+                )
+                return self._cmd_master_release(
+                    explicit_zid,
+                    item_type=inferred_type,
+                    dry_run=dry_flag,
+                    strategy_override=strat_ov,
+                )
+
         # ---------- 2. 任务级指令（解析目标任务） ----------
         task, err_msg = self._resolve_task(raw, qtext, is_reply=is_reply)
         if not task:
@@ -678,6 +701,15 @@ class DingTalkControlPoller:
 
         if low in ("释放仓库", "释放锁", "release"):
             return self._cmd_release_slot(task)
+
+        if mr_rel_cmd is not None:
+            dry_flag, strat_ov = mr_rel_cmd
+            return self._cmd_master_release(
+                str(task["zentao_id"]),
+                item_type=str(task.get("item_type") or "task"),
+                dry_run=dry_flag,
+                strategy_override=strat_ov,
+            )
 
         if low in ("取消", "取消任务", "cancel"):
             return self._cmd_cancel(task)
@@ -1521,6 +1553,52 @@ class DingTalkControlPoller:
             self.db.add_event(tid, "TASK_STOP_REQUESTED", "钉钉群控触发中止当前步骤")
             return f"🛑 已向 #{task['zentao_id']} 发送中止信号，当前步骤结束后将停下。"
         return f"#{task['zentao_id']} 当前没有正在运行的步骤。"
+
+    @staticmethod
+    def _parse_master_release_cmd(cmd_body: str) -> Optional[Tuple[bool, str]]:
+        """解析控制群『提master / 预检master』指令，返回 (dry_run, strategy_override) 或 None。"""
+        s = (cmd_body or "").strip()
+        if not s:
+            return None
+        if re.match(r"^(?:预检\s*master|master\s*预检)$", s, re.IGNORECASE):
+            return True, ""
+        m = re.match(
+            r"^(?:提|提到|提交|合|合并|上)\s*master(?:\s+(预检|dry[-_]?run|立即|立即执行|auto|定时|定时执行|timer))?$",
+            s,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        opt = (m.group(1) or "").strip().lower()
+        if opt in ("预检", "dry-run", "dry_run", "dryrun"):
+            return True, ""
+        if opt in ("立即", "立即执行", "auto"):
+            return False, "AUTO"
+        if opt in ("定时", "定时执行", "timer"):
+            return False, "TIMER"
+        return False, ""
+
+    def _cmd_master_release(
+        self,
+        zentao_id: str,
+        *,
+        item_type: str = "task",
+        dry_run: bool = False,
+        strategy_override: str = "",
+    ) -> str:
+        if not self.master_release:
+            return "⚠️ 当前未初始化 Master 上线编排器。"
+        try:
+            report = self.master_release.execute_release(
+                zentao_id=zentao_id,
+                item_type=item_type,
+                trigger_source="钉钉研发控制群手动指令",
+                dry_run=dry_run,
+                strategy_override=strategy_override,
+            )
+            return format_master_release_markdown(report)
+        except Exception as exc:
+            return f"❌ Master 上线执行失败 (`#{zentao_id}`)：{exc}"
 
     def _cmd_release_slot(self, task: Dict[str, Any]) -> str:
         tid = int(task["id"])

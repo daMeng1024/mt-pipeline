@@ -209,6 +209,107 @@ class MemoryWebConfig(BaseModel):
     port: int = 8770
 
 
+class OdcTargetDbConfig(BaseModel):
+    """ODC 单个生产环境目标数据库匹配契约。"""
+
+    enabled: bool = True
+    database_id: int = 0  # 若填写 >0 的整数则直接精确指定 ODC databaseId；0 表示按 schema_name + keywords 自动唯一匹配
+    project_id: int = 0  # 可选：0 表示自动读取匹配数据库所属的 ODC project.id
+    schema_name: str = "trade_online"
+    keywords: List[str] = Field(default_factory=list)
+
+
+class OdcConfig(BaseModel):
+    """OceanBase Developer Center (ODC 4.4.x) 数据库变更工单自动提交配置。"""
+
+    enabled: bool = True
+    base_url: str = "https://odc.epean.cn"
+    username: str = ""
+    password: str = ""
+    verify_ssl: bool = False
+    timeout_sec: int = 25
+    ticket_mode: str = "multi_db"  # multi_db=同SQL同项目合并提1张多库变更单(MULTIPLE_ASYNC, 如 [[18,34]]) | per_db=按库分别提单(ASYNC)
+    error_strategy: str = "ABORT"  # ABORT(停止任务) | CONTINUE(忽略错误继续)
+    timeout_hours: int = 48
+    generate_rollback_plan: bool = True
+    targets: Dict[str, OdcTargetDbConfig] = Field(
+        default_factory=lambda: {
+            "ep": OdcTargetDbConfig(
+                enabled=True,
+                schema_name="trade_online",
+                keywords=["亿品", "epean", "ep"],
+            ),
+            "mx": OdcTargetDbConfig(
+                enabled=True,
+                schema_name="trade_online",
+                keywords=["梦旋", "梦璇", "mengxuan", "mx"],
+            ),
+        }
+    )
+
+
+class MasterReleaseConfig(BaseModel):
+    """测试测完通知群监听、Master MR 冲突自愈与自动去 Draft 指派组长配置。"""
+
+    enabled: bool = False  # 默认 False 避免单测环境起真实 dws 轮询；本机 config.yaml 设为 true 启用
+    notify_group_id: str = ""  # 订单组代码提交通知群 openConversationId（留空也可按 notify_group_name 自动搜索）
+    notify_group_name: str = "订单组代码提交通知群"
+    mention_names: List[str] = Field(default_factory=lambda: ["孟田"])
+    poll_interval_sec: int = 30
+    state_file: str = "data/master_release_state.json"
+
+    gitlab_hostname: str = "gitlab.epean.cn"
+    gitlab_verify_ssl: bool = False
+    gitlab_projects: List[str] = Field(
+        default_factory=lambda: [
+            "root/trade_cloud",
+            "web/trade-web",
+            "root/epean_trade_print",
+            "root/epean_trade_app",
+        ]
+    )
+    project_key_to_gitlab: Dict[str, str] = Field(
+        default_factory=lambda: {
+            "trade_cloud": "root/trade_cloud",
+            "trade-web": "web/trade-web",
+            "epean_trade_print": "root/epean_trade_print",
+            "epean_trade_app": "root/epean_trade_app",
+        }
+    )
+    project_assignees: Dict[str, str] = Field(
+        default_factory=lambda: {
+            "root/trade_cloud": "wupy",
+            "web/trade-web": "wupy",
+            "root/epean_trade_print": "",
+            "root/epean_trade_app": "",
+        }
+    )
+
+    # SQL 业务影响与定时更新阈值
+    default_schema: str = "trade_online"
+    small_table_max_rows: int = 100_000  # 小表可空/默认值加列或插入判立即执行的行数上限
+    schedule_hour: int = 22  # 有业务影响的 SQL 定时执行小时（默认晚上 22:00）
+    schedule_minute: int = 0
+
+    # Master MR 冲突自动处理护栏
+    auto_resolve_conflicts: bool = True
+    max_merge_commits: int = 190  # 低于 GitLab 200 commit push hook 限制
+    ai_conflict_heal_enabled: bool = True
+    max_ai_conflict_files: int = 5
+    conflict_heal_engine: StageEngineConfig = Field(
+        default_factory=lambda: StageEngineConfig(
+            engine="claude",
+            model="sonnet",
+            effort="medium",
+            timeout_sec=420,
+            readonly=False,
+            allowed_tools=DEFAULT_CLAUDE_WRITE_TOOLS,
+            max_budget_usd=0.8,
+            max_tool_calls=25,
+        )
+    )
+
+
 def _default_projects() -> Dict[str, ProjectHarnessConfig]:
     return {}
 
@@ -235,6 +336,8 @@ class AppConfig(BaseModel):
     git: GitConfig = Field(default_factory=GitConfig)
     cron_admin: CronAdminConfig = Field(default_factory=CronAdminConfig)
     memory_web: MemoryWebConfig = Field(default_factory=MemoryWebConfig)
+    odc: OdcConfig = Field(default_factory=OdcConfig)
+    master_release: MasterReleaseConfig = Field(default_factory=MasterReleaseConfig)
     engines: Dict[str, StageEngineConfig] = Field(
         default_factory=lambda: {
             "clarify": StageEngineConfig(

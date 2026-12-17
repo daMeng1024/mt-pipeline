@@ -191,6 +191,70 @@ memory_web:
   host: "127.0.0.1"
   port: 8770
 
+# ODC (OceanBase Developer Center 4.4.x) 数据库变更工单自动提交配置
+# 填好账号密码后可执行只读连通性与库匹配自检：uv run python -m mt_pipeline.odc_client --check
+odc:
+  enabled: true
+  base_url: "https://odc.example.com"
+  username: ""
+  password: ""
+  verify_ssl: false
+  timeout_sec: 25
+  # multi_db=同SQL同项目合并提1张多库变更单(MULTIPLE_ASYNC) | per_db=按亿品/梦旋分别提单库变更(ASYNC)
+  ticket_mode: "multi_db"
+  error_strategy: "ABORT"
+  timeout_hours: 48
+  generate_rollback_plan: true
+  targets:
+    ep:
+      enabled: true
+      database_id: 0   # 0=按 schema_name + keywords 自动唯一匹配；也可填精确 database_id 整数
+      project_id: 0
+      schema_name: "trade_online"
+      keywords: ["亿品", "epean", "ep"]
+    mx:
+      enabled: true
+      database_id: 0
+      project_id: 0
+      schema_name: "trade_online"
+      keywords: ["梦旋", "梦璇", "mengxuan", "mx"]
+
+# 测试通过后自动提 ODC SQL 工单 & Master MR 去 Draft 指派组长（日常轮询 0 AI 额度）
+master_release:
+  enabled: false
+  notify_group_id: ""
+  notify_group_name: "订单组代码提交通知群"
+  mention_names: ["你的姓名"]
+  poll_interval_sec: 30
+  state_file: "data/master_release_state.json"
+  gitlab_hostname: "gitlab.example.com"
+  gitlab_verify_ssl: false
+  gitlab_projects:
+    - "root/backend-service"
+    - "web/web-app"
+  project_key_to_gitlab:
+    backend-service: "root/backend-service"
+    web-app: "web/web-app"
+  project_assignees:
+    "root/backend-service": "team_lead_username"
+    "web/web-app": "team_lead_username"
+  default_schema: "trade_online"
+  small_table_max_rows: 100000
+  schedule_hour: 22
+  schedule_minute: 0
+  auto_resolve_conflicts: true
+  max_merge_commits: 190
+  ai_conflict_heal_enabled: true
+  max_ai_conflict_files: 5
+  conflict_heal_engine:
+    engine: "claude"
+    model: "sonnet"
+    effort: "medium"
+    timeout_sec: 420
+    readonly: false
+    max_budget_usd: 0.8
+    max_tool_calls: 25
+
 # 按流水线阶段配置默认 AI 引擎（可选: claude | agy | codex | mock）
 engines:
   clarify:

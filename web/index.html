@@ -15,6 +15,7 @@
       </h1>
       <nav class="top-page-tabs" id="topPageTabs">
         <button type="button" class="top-tab-btn active" data-page="workbench" onclick="switchMainPage('workbench')">📋 任务工作台</button>
+        <button type="button" class="top-tab-btn" id="tabBtnRelease" data-page="release" onclick="switchMainPage('release')">🚀 Master 上线</button>
         <button type="button" class="top-tab-btn" data-page="flowmap" onclick="switchMainPage('flowmap')">🗺️ 任务流程流转图</button>
         <button type="button" class="top-tab-btn" id="tabBtnCron" data-page="cron" onclick="switchMainPage('cron')">⏰ 定时任务</button>
         <button type="button" class="top-tab-btn" id="tabBtnMemory" data-page="memory" style="display:none;" onclick="switchMainPage('memory')">🧠 记忆库</button>
@@ -96,6 +97,9 @@
       </div>
     </div>
   </div>
+
+  <!-- 项目级页签：Master 上线 & ODC 工单工作台 -->
+  <div class="flowmap-page" id="releasePage" style="display:none;"></div>
 
   <!-- 项目级页签：任务全生命周期流程流转图 -->
   <div class="flowmap-page" id="flowmapPage" style="display:none;"></div>
@@ -366,7 +370,8 @@
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/app.js?v=20261217-1"></script>
+  <script src="/static/app.js?v=20261217-2"></script>
+  <script src="/static/release.js?v=20261217-2"></script>
   <script src="/static/cron.js?v=20261216-5"></script>
   <script src="/static/memory.js?v=20261216-5"></script>
 </body>

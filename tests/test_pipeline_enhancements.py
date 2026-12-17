@@ -210,6 +210,15 @@ def test_mr_watch_batching_debounce_and_escalation(monkeypatch: pytest.MonkeyPat
                         {"id": 2, "system": False, "body": "我自己回的", "author": {"username": "devuser"}},
                         {"id": 3, "system": False, "resolvable": True, "resolved": True, "body": "已解决", "author": {"username": "reviewer1"}},
                         {
+                            "id": 4,
+                            "system": False,
+                            "resolvable": False,
+                            "resolved": None,
+                            "body": "已审核，未发现阻断问题，建议合并。",
+                            "author": {"username": "reviewer1", "name": "审核人"},
+                            "created_at": "2026-12-12T05:59:00Z",
+                        },
+                        {
                             "id": 10,
                             "system": False,
                             "resolvable": True,

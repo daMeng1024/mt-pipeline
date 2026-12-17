@@ -360,3 +360,19 @@ class UpdateQuotaConfigRequest(BaseModel):
         le=86400,
         description="额度缓存有效期（秒）：0 表示仅手动刷新，其他需在 60~86400 之间",
     )
+
+
+class MasterReleaseRequest(BaseModel):
+    dry_run: bool = Field(
+        default=False,
+        description="true=只读预检冲突、SQL风险与目标MR而不做外部写操作；false=正式执行",
+    )
+    strategy_override: str = Field(
+        default="",
+        pattern="^(|AUTO|TIMER|auto|timer)$",
+        description="可选：人工覆盖 SQL 执行时间策略（AUTO=强制立即执行，TIMER=强制22:00定时）",
+    )
+    notify_control_group: bool = Field(
+        default=True,
+        description="正式执行完成后是否同步推送汇总汇报卡到个人研发控制群",
+    )

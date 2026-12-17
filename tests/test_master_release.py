@@ -1,0 +1,549 @@
+"""Master 上线全链路单元测试：钉钉通知群消息解析、三级冲突自愈、ODC 防重与控制群/API 集成。"""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi.testclient import TestClient
+
+from mt_pipeline.app import create_app
+from mt_pipeline.config import AppConfig, RepoPoolEntry
+from mt_pipeline.db import Database
+from mt_pipeline.master_release import (
+    GitLabReleaseClient,
+    MasterReleaseCoordinator,
+    parse_master_release_message,
+)
+from mt_pipeline.notifier import ShaniuNotifier
+from mt_pipeline.odc_client import OdcTicketResult, ResolvedOdcDatabase
+from mt_pipeline.repo_pool import RepoPoolManager, inspect_repo
+
+SELF_OID = "DmockSelfOpenId10001"
+TESTER_OID = "DmockTesterOpenId20002"
+
+
+# ==================== 1. 钉钉提交通知群真实消息识别测试 ====================
+
+
+def test_parse_master_release_message_real_samples() -> None:
+    # 样本 1：单条带禅道链接 + 提master@孟田
+    sig1, defer1 = parse_master_release_message(
+        {
+            "openMessageId": "m1",
+            "senderOpenDingTalkId": TESTER_OID,
+            "senderName": "朱浩杰",
+            "createTime": "2026-12-17 09:23:38",
+            "content": "https://zentao.epean.cn/zentao/task-view-18813.html\n提master@孟田",
+        },
+        self_open_id=SELF_OID,
+    )
+    assert not defer1 and sig1 is not None
+    assert sig1.zentao_id == "18813" and sig1.item_type == "task"
+
+    # 样本 2：禅道链接在引用消息中 + atOpenDingTalkIds 命中本人
+    sig2, defer2 = parse_master_release_message(
+        {
+            "openMessageId": "m2",
+            "senderOpenDingTalkId": TESTER_OID,
+            "senderName": "王鹏程",
+            "content": "提到master++定时任务 每天凌晨1点",
+            "atOpenDingTalkIds": [SELF_OID],
+            "quotedMessage": {
+                "content": "https://zentao.epean.cn/zentao/bug-view-20329.html",
+            },
+        },
+        self_open_id=SELF_OID,
+    )
+    assert not defer2 and sig2 is not None
+    assert sig2.zentao_id == "20329" and sig2.item_type == "bug"
+
+    # 样本 3：引用尚未回填（延迟 1 轮等待钉钉服务端回填）
+    sig3, defer3 = parse_master_release_message(
+        {
+            "openMessageId": "m3",
+            "senderOpenDingTalkId": TESTER_OID,
+            "content": "提master@孟田",
+            "quotedMessageId": "q_pending",
+            "quotedMessage": {},
+        },
+        self_open_id=SELF_OID,
+    )
+    assert sig3 is None and defer3 is True
+
+    # 样本 4：@其他同事（绝不误触）
+    sig_other, _ = parse_master_release_message(
+        {
+            "openMessageId": "m4",
+            "senderOpenDingTalkId": TESTER_OID,
+            "content": "https://zentao.epean.cn/zentao/task-view-18927.html @赵芬 提到master",
+        },
+        self_open_id=SELF_OID,
+    )
+    assert sig_other is None
+
+    # 样本 5：否定语气拦截 + 群机器人系统通知拦截 + 本人消息拦截
+    sig_neg, _ = parse_master_release_message(
+        {
+            "openMessageId": "m5",
+            "senderOpenDingTalkId": TESTER_OID,
+            "content": "https://zentao.epean.cn/zentao/task-view-18813.html @孟田 有个小问题先别提master",
+        },
+        self_open_id=SELF_OID,
+    )
+    assert sig_neg is None
+
+    sig_bot, _ = parse_master_release_message(
+        {
+            "openMessageId": "m6",
+            "senderOpenDingTalkId": "bot_oid",
+            "content": "✅ 代码已合并至 master | 任务： #18813 ... @孟田 @朱浩杰",
+        },
+        self_open_id=SELF_OID,
+    )
+    assert sig_bot is None
+
+    sig_self, _ = parse_master_release_message(
+        {
+            "openMessageId": "m7",
+            "senderOpenDingTalkId": SELF_OID,
+            "content": "#18813 提master @孟田",
+        },
+        self_open_id=SELF_OID,
+    )
+    assert sig_self is None
+
+
+# ==================== 2. 伪造 GitLab / ODC 替身与真实本地裸仓冲突自愈测试 ====================
+
+
+class _FakeGitLab(GitLabReleaseClient):
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        mr_data: Dict[str, Any],
+        on_check_conflict: Optional[Any] = None,
+    ) -> None:
+        super().__init__(config, token="fake-tok")
+        self.mr_data = mr_data
+        self.on_check_conflict = on_check_conflict
+        self.update_calls: List[Dict[str, Any]] = []
+
+    def get_current_username(self) -> str:
+        return "mengtian"
+
+    def resolve_user_id(self, username: str) -> int:
+        return {"wupy": 16, "mengtian": 17}[username]
+
+    def list_project_master_mrs(
+        self,
+        project_path: str,
+        *,
+        state: str = "opened",
+        author_username: str = "",
+    ) -> List[Dict[str, Any]]:
+        if project_path == "root/trade_cloud" and self.mr_data.get("state") == state:
+            return [dict(self.mr_data)]
+        return []
+
+    def get_mr_fresh(
+        self,
+        project_path: str,
+        mr_iid: int,
+        *,
+        wait_merge_check_sec: float = 12.0,
+    ) -> Dict[str, Any]:
+        if self.on_check_conflict:
+            self.on_check_conflict(self.mr_data)
+        return dict(self.mr_data)
+
+    def update_mr(
+        self,
+        project_path: str,
+        mr_iid: int,
+        *,
+        title: str,
+        assignee_ids: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        self.update_calls.append({"title": title, "assignee_ids": assignee_ids})
+        self.mr_data["title"] = title
+        self.mr_data["draft"] = title.lower().startswith("draft:")
+        if assignee_ids == [16]:
+            self.mr_data["assignees"] = [{"id": 16, "username": "wupy"}]
+        return dict(self.mr_data)
+
+
+class _FakeOdc:
+    def __init__(self) -> None:
+        self.submitted: List[Any] = []
+
+    def list_databases(self) -> List[Dict[str, Any]]:
+        return [
+            {"id": 101, "name": "trade_online", "dataSource": {"name": "亿品生产"}},
+            {"id": 102, "name": "trade_online", "dataSource": {"name": "梦旋生产"}},
+        ]
+
+    def resolve_database(self, env_key: str, **kwargs: Any) -> ResolvedOdcDatabase:
+        did = 101 if env_key == "ep" else 102
+        return ResolvedOdcDatabase(
+            env_key=env_key,
+            database_id=did,
+            database_name="trade_online",
+            datasource_name="亿品生产" if env_key == "ep" else "梦旋生产",
+            project_id=5,
+        )
+
+    def submit_sql_plan(self, plan: Any, **kwargs: Any) -> List[OdcTicketResult]:
+        self.submitted.append((plan, kwargs))
+        return [
+            OdcTicketResult(
+                env_keys=plan.envs_with_sql(),
+                flow_instance_ids=[9001],
+                task_type="ASYNC",
+                execution_strategy=plan.execution_strategy,
+                scheduled_time_str=plan.scheduled_time_str,
+                database_summary="亿品+梦旋",
+                ticket_urls=["https://odc.epean.cn/#/task?taskId=9001"],
+            )
+        ]
+
+
+def _init_git_remote_and_clone(
+    tmp_path: Path,
+    *,
+    feature_branch: str,
+    create_real_conflict: bool,
+) -> Tuple[Path, Path]:
+    """构造真实的 bare origin 与仓库池本地 clone，模拟 feature 分支与 origin/master 并行演进。"""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    for k, v in [("user.email", "dev@test.local"), ("user.name", "mengtian")]:
+        subprocess.run(["git", "-C", str(seed), "config", k, v], check=True)
+
+    (seed / "Service.java").write_text(
+        "class Service {\n    int a = 1;\n    int b = 2;\n}\n", encoding="utf-8"
+    )
+    (seed / "Other.java").write_text("class Other {}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "branch", "-M", "master"], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "master"], check=True, capture_output=True)
+
+    # 切出任务分支提交改动
+    subprocess.run(["git", "-C", str(seed), "checkout", "-b", feature_branch], check=True, capture_output=True)
+    (seed / "Service.java").write_text(
+        "class Service {\n    int a = 1;\n    int b = 2;\n    int feat18813 = 10;\n}\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(seed), "commit", "-am", "feat(#18813): add field"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", feature_branch], check=True, capture_output=True)
+
+    # master 随后演进
+    subprocess.run(["git", "-C", str(seed), "checkout", "master"], check=True, capture_output=True)
+    if create_real_conflict:
+        # 同一位置改了另一行触发相邻冲突
+        (seed / "Service.java").write_text(
+            "class Service {\n    int a = 1;\n    int b = 2;\n    int masterNew = 99;\n}\n",
+            encoding="utf-8",
+        )
+    else:
+        (seed / "Other.java").write_text("class Other { int x = 1; }\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "commit", "-am", "feat: master advance"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "origin", "master"], check=True, capture_output=True)
+
+    slot_clone = tmp_path / "slot-1"
+    subprocess.run(["git", "clone", str(bare), str(slot_clone)], check=True, capture_output=True)
+    for k, v in [("user.email", "dev@test.local"), ("user.name", "mengtian")]:
+        subprocess.run(["git", "-C", str(slot_clone), "config", k, v], check=True)
+    return bare, slot_clone
+
+
+def _make_test_env(tmp_path: Path, slot_path: Optional[Path] = None) -> Tuple[AppConfig, Database, RepoPoolManager]:
+    ws_root = tmp_path / "agent-workspace"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    pool = []
+    if slot_path:
+        pool.append(
+            RepoPoolEntry(
+                name="tc-slot-1",
+                project="trade_cloud",
+                path=str(slot_path),
+                base_branch="master",
+            )
+        )
+    cfg = AppConfig.model_validate(
+        {
+            "paths": {
+                "db_path": str(tmp_path / "test.db"),
+                "log_dir": str(tmp_path / "logs"),
+                "agent_workspace_root": str(ws_root),
+            },
+            "odc": {
+                "enabled": True,
+                "base_url": "https://odc.epean.cn",
+                "username": "mengtian",
+                "password": "dummy_test_password",
+            },
+            "master_release": {
+                "enabled": False,
+                "state_file": str(tmp_path / "mr_release_state.json"),
+            },
+            "repo_pool": [p.model_dump() for p in pool],
+        }
+    )
+    db = Database(cfg.paths.db_path)
+    db.sync_repo_slots(cfg.repo_pool)
+    return cfg, db, RepoPoolManager(cfg, db)
+
+
+def test_release_submits_odc_idempotently_and_promotes_mr(tmp_path: Path) -> None:
+    cfg, db, pool = _make_test_env(tmp_path)
+    task_ws = Path(cfg.paths.agent_workspace_root) / "tasks" / "18813-自拍图" / "docs"
+    task_ws.mkdir(parents=True)
+    (task_ws / "zentao-note.txt").write_text(
+        "【相关SQL】\n用途：角色配置\nINSERT INTO sys_role (name) VALUES ('视频专员');\n"
+        "【需人工处理】\n1. 授权：给视频同事绑角色。\n",
+        encoding="utf-8",
+    )
+    fake_gl = _FakeGitLab(
+        cfg,
+        mr_data={
+            "iid": 44320,
+            "state": "opened",
+            "title": "Draft: feat(#18813): 自拍图视频",
+            "draft": True,
+            "source_branch": "feature/mengtian/task-18813-自拍图",
+            "web_url": "https://gitlab.epean.cn/root/trade_cloud/-/merge_requests/44320",
+            "has_conflicts": False,
+            "merge_status": "can_be_merged",
+            "assignees": [{"id": 17, "username": "mengtian"}],
+        },
+    )
+    fake_odc = _FakeOdc()
+    coord = MasterReleaseCoordinator(
+        cfg,
+        db,
+        pool,
+        ShaniuNotifier(cfg),
+        gitlab_client=fake_gl,
+        odc_client_factory=lambda: fake_odc,  # type: ignore[return-value]
+        row_counter=lambda e, s, t: 50,
+        zentao_fetcher=lambda *a, **k: {"task": {"name": "自拍图新增视频"}},
+    )
+
+    rep1 = coord.execute_release(zentao_id="18813", trigger_source="测试群通知")
+    assert rep1.ok
+    assert rep1.sql_plan.execution_strategy == "AUTO"
+    assert len(fake_odc.submitted) == 1
+    assert len(fake_gl.update_calls) == 1
+    assert fake_gl.update_calls[0] == {
+        "title": "feat(#18813): 自拍图视频",
+        "assignee_ids": [16],
+    }
+    assert rep1.mrs[0].assignee_username == "wupy"
+    assert "绑角色" in rep1.sql_plan.non_sql_todos[0]
+
+    # 第二次重跑：ODC 工单按指纹幂等跳过，绝不重复提单
+    rep2 = coord.execute_release(zentao_id="18813", trigger_source="重试")
+    assert rep2.ok
+    assert len(fake_odc.submitted) == 1
+    assert len(rep2.skipped_existing_odc) == 2
+
+
+def test_release_blocks_mr_un_draft_when_odc_credentials_missing(tmp_path: Path) -> None:
+    cfg, db, pool = _make_test_env(tmp_path)
+    cfg.odc.username = ""
+    cfg.odc.password = ""
+    task_ws = Path(cfg.paths.agent_workspace_root) / "tasks" / "18813-自拍图" / "docs"
+    task_ws.mkdir(parents=True)
+    (task_ws / "zentao-note.txt").write_text(
+        "【相关SQL】\nINSERT INTO sys_role (name) VALUES ('视频专员');\n",
+        encoding="utf-8",
+    )
+    fake_gl = _FakeGitLab(
+        cfg,
+        mr_data={
+            "iid": 44320,
+            "state": "opened",
+            "title": "Draft: feat(#18813): 自拍图视频",
+            "draft": True,
+            "source_branch": "feature/mengtian/task-18813",
+            "web_url": "https://gitlab.epean.cn/root/trade_cloud/-/merge_requests/44320",
+            "has_conflicts": False,
+            "assignees": [{"id": 17, "username": "mengtian"}],
+        },
+    )
+    coord = MasterReleaseCoordinator(
+        cfg,
+        db,
+        pool,
+        ShaniuNotifier(cfg),
+        gitlab_client=fake_gl,
+        row_counter=lambda e, s, t: 10,
+        zentao_fetcher=lambda *a, **k: {},
+    )
+    rep = coord.execute_release(zentao_id="18813")
+    assert not rep.ok
+    assert "odc.username" in rep.blocked_reason
+    # 关键安全断言：有生产 SQL 但未提单成功前，绝不能把 Master MR 去 Draft 指给组长！
+    assert len(fake_gl.update_calls) == 0
+
+
+def test_conflict_ai_heal_success_and_rollback_on_unresolvable(tmp_path: Path) -> None:
+    branch = "feature/mengtian/task-19001-冲突自愈"
+    bare, slot_clone = _init_git_remote_and_clone(
+        tmp_path, feature_branch=branch, create_real_conflict=True
+    )
+    cfg, db, pool = _make_test_env(tmp_path, slot_path=slot_clone)
+
+    def _refresh_conflict_from_bare(mr_dict: Dict[str, Any]) -> None:
+        # 检查 origin/master 是否已是 origin/<branch> 的祖先
+        rc = subprocess.run(
+            ["git", "--git-dir", str(bare), "merge-base", "--is-ancestor", "master", branch],
+            capture_output=True,
+        ).returncode
+        mr_dict["has_conflicts"] = rc != 0
+        mr_dict["merge_status"] = "can_be_merged" if rc == 0 else "cannot_be_merged"
+
+    @dataclass
+    class _FakeEngRes:
+        exit_code: int
+        output_text: str
+
+    @dataclass
+    class _FakeGateRes:
+        passed: bool
+        summary: str = "PASS"
+
+    # 先测试 AI 判定业务语义冲突无法安全自动消解 -> 必须回滚保持槽位 100% 干净并告警
+    fake_gl_fail = _FakeGitLab(
+        cfg,
+        mr_data={
+            "iid": 501,
+            "state": "opened",
+            "title": "Draft: feat(#19001): test",
+            "draft": True,
+            "source_branch": branch,
+            "web_url": "https://gitlab.epean.cn/root/trade_cloud/-/merge_requests/501",
+            "has_conflicts": True,
+            "assignees": [{"id": 17, "username": "mengtian"}],
+        },
+        on_check_conflict=_refresh_conflict_from_bare,
+    )
+    coord_fail = MasterReleaseCoordinator(
+        cfg,
+        db,
+        pool,
+        ShaniuNotifier(cfg),
+        gitlab_client=fake_gl_fail,
+        engine_runner=lambda *a, **kw: _FakeEngRes(
+            0, "CONFLICT_UNRESOLVABLE: 双方改动了同一计费公式"
+        ),
+        build_gate_runner=lambda *a, **kw: _FakeGateRes(True),
+        zentao_fetcher=lambda *a, **k: {},
+    )
+    rep_fail = coord_fail.execute_release(zentao_id="19001")
+    assert not rep_fail.ok
+    assert "同一计费公式" in rep_fail.blocked_reason
+    assert len(fake_gl_fail.update_calls) == 0
+    # 仓库槽位必须已完全恢复干净且锁已释放
+    assert inspect_repo(slot_clone, cfg.git.ignored_untracked)["is_clean"]
+    assert db.list_repo_slots()[0]["lock_task_id"] is None
+
+    # 再测试 AI 轻量移位解冲突成功 + 通过编译门禁 -> 自动 push -> 去 Draft 指派 wupy
+    def _heal_runner(*args: Any, **kwargs: Any) -> _FakeEngRes:
+        cwd: Path = kwargs["cwd"]
+        (cwd / "Service.java").write_text(
+            "class Service {\n    int a = 1;\n    int b = 2;\n    int feat18813 = 10;\n    int masterNew = 99;\n}\n",
+            encoding="utf-8",
+        )
+        return _FakeEngRes(0, "已合并双方新增字段")
+
+    fake_gl_ok = _FakeGitLab(
+        cfg,
+        mr_data={
+            "iid": 501,
+            "state": "opened",
+            "title": "Draft: feat(#19001): test",
+            "draft": True,
+            "source_branch": branch,
+            "web_url": "https://gitlab.epean.cn/root/trade_cloud/-/merge_requests/501",
+            "has_conflicts": True,
+            "assignees": [{"id": 17, "username": "mengtian"}],
+        },
+        on_check_conflict=_refresh_conflict_from_bare,
+    )
+    coord_ok = MasterReleaseCoordinator(
+        cfg,
+        db,
+        pool,
+        ShaniuNotifier(cfg),
+        gitlab_client=fake_gl_ok,
+        engine_runner=_heal_runner,
+        build_gate_runner=lambda *a, **kw: _FakeGateRes(True),
+        zentao_fetcher=lambda *a, **k: {},
+    )
+    rep_ok = coord_ok.execute_release(zentao_id="19001")
+    assert rep_ok.ok
+    assert rep_ok.mrs[0].conflict_heal is not None
+    assert rep_ok.mrs[0].conflict_heal.method == "ai_merge"
+    assert fake_gl_ok.update_calls[0]["assignee_ids"] == [16]
+    assert db.list_repo_slots()[0]["lock_task_id"] is None
+
+
+def test_control_bot_and_api_master_release_for_external_zentao_id(tmp_path: Path) -> None:
+    cfg, _, _ = _make_test_env(tmp_path)
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    fake_gl = _FakeGitLab(
+        cfg,
+        mr_data={
+            "iid": 44500,
+            "state": "opened",
+            "title": "Draft: fix(#20555): 外部手工提的MR",
+            "draft": True,
+            "source_branch": "hotfix/mengtian/bug-20555",
+            "web_url": "https://gitlab.epean.cn/root/trade_cloud/-/merge_requests/44500",
+            "has_conflicts": False,
+            "assignees": [{"id": 17, "username": "mengtian"}],
+        },
+    )
+    ctx.master_release.gitlab = fake_gl
+    ctx.master_release._zentao_fetcher = lambda *a, **k: {"bug": {"title": "外部Bug"}}
+
+    # 1. 钉钉控制群直接发未录单单号预检
+    bot_reply = ctx.dingtalk_poller.handle_command(text="#20555 预检master")
+    assert "【预检 Dry-Run】" in bot_reply
+    assert len(fake_gl.update_calls) == 0
+
+    # 2. REST API 正式执行
+    client = TestClient(app)
+    resp = client.post(
+        "/api/master-release/20555",
+        json={"dry_run": False, "notify_control_group": False},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["mrs"][0]["assignee_username"] == "wupy"
+    assert len(fake_gl.update_calls) == 1
+
+    # 3. 页面总览与执行台账回读验证
+    ov_resp = client.get("/api/master-release/overview")
+    assert ov_resp.status_code == 200
+    ov_body = ov_resp.json()
+    assert len(ov_body["history"]) == 1
+    assert ov_body["history"][0]["zentao_id"] == "20555"
+    assert ov_body["history"][0]["ok"] is True
+    assert ov_body["odc"]["configured"] is True
+
+    # 4. 页面静态首页已挂载顶部『🚀 Master 上线』页签与 release.js
+    idx_resp = client.get("/")
+    assert idx_resp.status_code == 200
+    assert "tabBtnRelease" in idx_resp.text
+    assert "/static/release.js" in idx_resp.text

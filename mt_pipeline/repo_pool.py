@@ -175,7 +175,10 @@ class RepoPoolManager:
         candidates = [
             s
             for s in slots
-            if s["project"] == project and s["exists"] and s["lock_task_id"] is None
+            if s["project"] == project
+            and s["exists"]
+            and s["lock_task_id"] is None
+            and not (Path(s["path"]) / ".git" / "mt_conflict_heal.lock").exists()
         ]
         if not candidates:
             raise RepoPoolError(

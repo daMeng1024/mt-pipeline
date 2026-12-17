@@ -3213,7 +3213,7 @@ async function absorbProductReplies(taskId) {
 
 function switchMainPage(page) {
   const feat = state.health?.features || {};
-  const allowed = ['flowmap'];
+  const allowed = ['release', 'flowmap'];
   if (feat.cron_admin !== false) allowed.push('cron');
   if (feat.memory_web) allowed.push('memory');
   state.mainPage = allowed.includes(page) ? page : 'workbench';
@@ -3221,10 +3221,12 @@ function switchMainPage(page) {
     btn.classList.toggle('active', btn.dataset.page === state.mainPage);
   });
   const wb = document.getElementById('workbenchGrid');
+  const rp = document.getElementById('releasePage');
   const fm = document.getElementById('flowmapPage');
   const cp = document.getElementById('cronPage');
   const mp = document.getElementById('memoryPage');
   if (wb) wb.style.display = state.mainPage === 'workbench' ? '' : 'none';
+  if (rp) rp.style.display = state.mainPage === 'release' ? 'block' : 'none';
   if (fm) fm.style.display = state.mainPage === 'flowmap' ? 'block' : 'none';
   if (cp) cp.style.display = state.mainPage === 'cron' ? 'block' : 'none';
   if (mp) mp.style.display = state.mainPage === 'memory' ? 'block' : 'none';
@@ -3232,7 +3234,9 @@ function switchMainPage(page) {
     const el = document.getElementById(id);
     if (el) el.style.display = state.mainPage === 'workbench' ? '' : 'none';
   });
-  if (state.mainPage === 'flowmap') {
+  if (state.mainPage === 'release') {
+    if (typeof loadReleasePage === 'function') loadReleasePage();
+  } else if (state.mainPage === 'flowmap') {
     renderFlowmapPage();
   } else if (state.mainPage === 'cron') {
     if (typeof loadCronPage === 'function') loadCronPage();
@@ -4348,6 +4352,36 @@ async function pollMrWatch(taskId) {
   } catch (e) { alert('拉取 MR 评论失败：' + e.message); }
 }
 
+async function triggerMasterRelease(taskId, dryRun) {
+  if (!dryRun && !confirm('确认自动检查/合入 master 冲突、提交生产 ODC SQL 工单（若无 SQL 则跳过），并将 Master MR 去 Draft 指派组长？')) {
+    return;
+  }
+  const box = document.getElementById(`masterReleaseResultBox-${taskId}`);
+  if (box) {
+    box.style.display = 'block';
+    box.innerHTML = `<div class="hint">${dryRun ? '正在只读预检 Master MR 与生产 SQL 风险...' : '正在执行冲突检查、ODC 提单与 Master MR 转正...'}</div>`;
+  }
+  try {
+    const res = await api(`/api/tasks/${taskId}/master-release`, {
+      method: 'POST',
+      body: JSON.stringify({ dry_run: Boolean(dryRun), notify_control_group: !dryRun }),
+    });
+    toast(res.ok ? (dryRun ? 'Master 上线预检完成' : 'Master 上线自动化执行完成') : '需人工介入，请看详情卡片');
+    if (box) {
+      box.style.display = 'block';
+      box.style.borderColor = res.ok ? '#16a34a' : '#d97706';
+      box.innerHTML = `<div class="md-body">${renderMarkdown(res.markdown || '')}</div>`;
+    }
+  } catch (e) {
+    if (box) {
+      box.style.display = 'block';
+      box.style.borderColor = '#dc2626';
+      box.innerHTML = `<div class="hint" style="color:var(--danger);">执行异常：${esc(e.message)}</div>`;
+    }
+    alert('Master 上线操作失败：' + e.message);
+  }
+}
+
 async function toggleMrWatch(taskId, enabled) {
   try {
     await api(`/api/tasks/${taskId}/mr-watch/toggle`, {
@@ -5042,12 +5076,16 @@ function renderMrWatchSection(t, mw, mrInq, art) {
     <div class="section-card" style="border-color:${mw?.escalated ? '#dc2626' : (mwPending.length ? '#d97706' : (fixedPendingReply.length ? '#16a34a' : '#cbd5e1'))};">
       <h4>
         <span>🔁 GitLab MR 评审意见闭环（核实分流 · 问产品 · 回复解决 · 合并修复）</span>
-        <div class="row" style="gap:6px;">
+        <div class="row" style="gap:6px;flex-wrap:wrap;">
           ${triageNeedsSync ? `<button class="mini-btn" onclick="syncMrWatchTriage(${t.id})">同步解析核实结论</button>` : ''}
+          <button class="mini-btn" onclick="openMasterReleaseForTask('${esc(t.zentao_id)}', true)" title="跳转到顶部『🚀 Master 上线』页签并带入当前单号预检">🚀 去 Master 上线台 ↗</button>
+          <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, true)">🔎 预检 Master</button>
+          <button class="mini-btn" style="background:#0f766e;color:#fff;border-color:#0f766e;" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">🚀 提 Master & SQL</button>
           <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="pollMrWatch(${t.id})">立即拉取评审评论</button>
           <button class="mini-btn" onclick="toggleMrWatch(${t.id}, ${mw?.enabled ? 'false' : 'true'})">${mw?.enabled ? '暂停监听' : '开启监听'}</button>
         </div>
       </h4>
+      <div id="masterReleaseResultBox-${t.id}" style="display:none;margin-bottom:10px;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;"></div>
       <div class="hint" style="margin-bottom:8px;">
         监听状态：<strong>${mw?.enabled ? '运行中' : '已暂停/未登记'}</strong>
         · 已修复轮次：<code>${mw?.fix_rounds || 0} / ${mwMaxRetries}</code>

@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **测试完成后自动提 ODC SQL 工单与 GitLab Master MR 转正指派闭环（`master_release` + `odc_client` + `sql_risk`）**：
+  - **0 AI 额度监听提交通知群与「🚀 Master 上线」独立顶部页签**：新增 `MasterReleasePoller`（30s 增量轮询「订单组代码提交通知群」，首次启动锚定当前时间不回放历史），精准捕捉测试 `@本人` 的「提/合/上 master」通知（兼容正文或引用消息提取禅道号、否定语气拦截、引用未回填延迟 1 轮）；在顶部导航栏「📋 任务工作台」紧右侧新增「🚀 Master 上线」页签（`web/static/release.js`），提供通知群轮询与 ODC 一键连通自检、任意禅道号（含未在流水台录单的外部手工 `/mr` 任务）预检与时间策略覆盖（自动/强制立即/强制 22:00）、已交付候选池与历史执行台账，并支持与任务工作台双向跳转及禅道 / GitLab MR / ODC 工单直达跳转。
+  - **Master MR 冲突三级自愈**：检测到 Master MR 与最新 `master` 冲突时，借用空闲干净仓库槽位（校验落后提交数 < 190 避开 GitLab 200 commit hook）先尝试 `git merge -X ignore-space-at-eol origin/master`；若存在 `<= 5` 个文件的轻量位置冲突，调用受限预算 AI 引擎消解并强制通过「无残留冲突标记 + 零越界改非冲突文件 + 全局构建锁编译单测门禁」校验后推送；处理不了则立即无损回滚本地仓库并在控制群告警介入。
+  - **生产 SQL 防污染提取、表行数风险分级与 ODC 4.4.x 自动提单**：优先提取禅道最新交付备注 `【相关SQL】` 并交叉核对 `sql/pending/`（硬剔除 `test/`、`testdata*`、`query*`、只读查询与 `-- 回退` 注释，区分亿品 `ep` / 梦旋 `mx`）；按语法规则 + `ep-mysql-search` 生产只读查 `information_schema.TABLES.TABLE_ROWS` 自动分流：`CREATE TABLE`、白名单配置/字典/角色表 `INSERT`、以及生产表行数 `< 10 万` 的安全加列选 **立即执行 (`AUTO`)**，大表 `ALTER`/索引变更/存量业务表 `UPDATE`·`DELETE` 选 **晚上 22:00 定时 (`TIMER`)**；纯标准库实现 ODC RSA PKCS#1 v1.5 加密登录与指纹幂等防重提单（提供 `uv run python -m mt_pipeline.odc_client --check` 只读自检），先确保 SQL 工单就绪再将 Master MR 去 Draft 指派组长 `wupy` 并回读校验，结果及非 SQL 人工待办（如定时任务/授权）仅汇总推送到个人研发控制群。
 - **并行测试数据准备（`PREP_TEST_DATA`）与正常流程/外部 API 双红线门禁**：
   - 闸门 A 批准方案进入 `4. IMPLEMENT` 切好分支后，立即并行拉起后台造数协线程（`mt_pipeline/selftest_data_prep.py`，`unit_only` 模式自动跳过）：阶段 A 趁编码期间按已批准 `plan.md` 走公共测试环境正常页面/网关业务流程提前造出新单据并写入 `docs/selftest-data.md`（工作目录隔离、业务仓只读、不起本机 Java 服务防撞全局 `BUILD`/`RUN` 锁）；编码结束后 0 AI 额度检查 `implement-report.md` 末尾 `TEST_DATA_DELTA` 标记，仅在编码期改动了所需数据类型时趁 `5. BUILD_TEST` 编译窗口通过 `--resume` 增量补造（阶段 B），进 `6. SELFTEST`（含 `auto_local` 与 `manual_local`）前限时汇合注入现成单号（超时/异常软降级不阻断主流水线）。
   - **两条硬红线门禁**：① 严禁写库 DML/DDL 裸造数，数据库仅限只读查库核验，新数据只能走正常业务流程创建；② 默认硬禁调用或间接触发任何外部三方 API（`allow_external_api=false`），闸门 A（Web 审批栏与钉钉 `允许外部API=<白名单>`）新增显式白名单授权开关（勾选后白名单必填，未授权环节一律停在前置状态）；新增 `/api/tasks/{id}/docs/selftest_data` 阅读页与钉钉 `看测试数据` 指令。
@@ -41,6 +45,7 @@
 - 定时任务列表按状态排序：生效在前、已暂停沉底（同状态保持 crontab 原顺序）。
 
 ### Fixed
+- **MR 评审监听忽略未开启审查的普通评论（`individual_note` / `resolvable=false`）并自动清理已合并 MR 残留评论**：`fetch_mr_review_comments()` 现严格只采集开启审查的可解决讨论/行内评审意见（`individual_note=False` 且 `resolvable=True` 且 `resolved=False`），不再把审核人或 AI 审查机器人发出的“建议合并 / 未发现缺陷”等普通非审查评论误判为待修复项；同时在轮询与详情读取时自动剔除历史已缓存的 `resolvable=False` 普通评论及已合并/关闭 MR 上的完结评论。
 - **独立审查（`7. REVIEW`）已确认口径 `[偏离]` 误阻断死循环与 `.jsp` 越界误报**：`parse_review_verdict()` 豁免注明“已确认/可接受/不阻断/口径变更”的受控 `[偏离]`，并在首行明确为 `PASS` / `PASS_WITH_NOTES` 且无硬性 `[缺失]`、`P0`、越界阻断时尊重审查结论直接放行；`build_review_prompt()` 自动注入 MR 评审返工评论与 `product_answers` 产品最新确认口径；`extract_mentioned_files()` 补齐 `jsp/html/css/sh` 等后缀并支持展开 `foo.jsp/js` 斜杠简写。
 - **进闸门 B 前未暂存行尾空白漏检与 `9. DELIVER` 失败不可重跑死胡同**：`8. DRAFT_MR` 与 `9. DELIVER` 前新增 `check_worktree_whitespace()` 自动清理本次新增行上的行尾空格与文件尾多余空行（不动历史行，若有残余冲突/空白错误直接在闸门 B 交付证明标红）；交付在产生新 commit 前被预检拦截或触发 `retry_stage("deliver")` 时，自动安全退回闸门 B（`WAIT_MR_APPROVAL`）而非卡死在 `FAILED(deliver)`。
 - **AI 子进程继承 `mt/.venv` 导致外部 Skill 查库报缺 `PyMySQL`**：`run.sh` 改为 `uv sync --frozen -q` 后直接 `exec .venv/bin/uvicorn`（保持原生系统环境变量并消除 `uv run` 双层父进程包装），同时 `engines.py` 与 `cron_ai.py` 增加 `_clean_engine_env()` 兜底剥离外层 `VIRTUAL_ENV` 与 `$VIRTUAL_ENV/bin`，并在 `DEFAULT_CLAUDE_READONLY_TOOLS` 补齐 `Bash(python *)`，使 Claude / AGY 子进程调用 `ep-mysql-search` 等公共 Skill 时直接命中宿主机 Python 环境。
