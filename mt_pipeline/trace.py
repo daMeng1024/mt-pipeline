@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 
 def _ts() -> str:
-    return datetime.now().strftime("%H:%M:%S")
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def prompt_file_path(log_path: Path | str) -> Path:

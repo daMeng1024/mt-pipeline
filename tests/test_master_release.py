@@ -597,3 +597,125 @@ def test_release_skips_odc_submission_when_sql_already_executed_in_prod(
     assert len(fake_odc.submitted) == 0
     assert len(fake_gl.update_calls) == 1
     assert fake_gl.update_calls[0]["assignee_ids"] == [16]
+
+
+def test_task_10th_release_stage_artifacts_step_runs_and_status_labels(
+    tmp_path: Path,
+) -> None:
+    """验证第 10 阶段(10.上线 / release)的状态细分推导、master-release.md 落盘、step_runs 轨迹与全文阅读页。"""
+    from mt_pipeline.master_release import derive_task_release_status
+    from mt_pipeline.workspace import TaskWorkspace
+
+    cfg, db, pool = _make_test_env(tmp_path)
+    ws = TaskWorkspace.ensure(
+        Path(cfg.paths.agent_workspace_root),
+        zentao_id="20888",
+        title="独立上线阶段验证",
+        project="trade_cloud",
+        branch="feature/mengtian/task-20888",
+    )
+    t_created = db.create_task(
+        zentao_id="20888",
+        item_type="task",
+        zentao_url="https://zentao.example.com/zentao/task-view-20888.html",
+        title="独立上线阶段验证",
+        project="trade_cloud",
+    )
+    tid = t_created["id"]
+    db.update_task(
+        tid,
+        status="DELIVERED",
+        current_stage="deliver",
+        workspace_dir=str(ws.dir),
+        branch_name="feature/mengtian/task-20888",
+        extra_context={
+            "mr_watch": {
+                "enabled": True,
+                "mrs": [
+                    {"iid": 900, "target": "dev", "state": "merged", "web_url": "https://gl/900"},
+                    {"iid": 901, "target": "master", "state": "opened", "web_url": "https://gl/901"},
+                ],
+                "pending_comments": [],
+            }
+        },
+    )
+
+    # 1. 刚交付且无待修评论 -> 已交付·待测
+    t0 = db.get_task(tid)
+    assert t0 is not None
+    assert derive_task_release_status(t0) == ("pending_test", "已交付·待测")
+
+    # 2. 若有未解决的开启审查评论 -> 已交付·待修1条评论（普通 resolvable=False 评论不计入）
+    t_with_rev = dict(t0)
+    t_with_rev["extra_context"] = {
+        "mr_watch": {
+            "mrs": [{"iid": 901, "target": "master", "state": "opened"}],
+            "pending_comments": [
+                {"note_id": 1, "mr_iid": 901, "resolvable": False},
+                {"note_id": 2, "mr_iid": 901, "resolvable": True},
+            ],
+        }
+    }
+    assert derive_task_release_status(t_with_rev) == (
+        "review_fixes",
+        "已交付·待修1条评论",
+    )
+
+    # 3. 通过 API 先只读预检、再正式执行 10.上线
+    app = create_app(cfg)
+    fake_gl = _FakeGitLab(
+        cfg,
+        mr_data={
+            "iid": 901,
+            "state": "opened",
+            "title": "Draft: feat(#20888): 独立上线阶段",
+            "draft": True,
+            "source_branch": "feature/mengtian/task-20888",
+            "web_url": "https://gitlab.epean.cn/root/trade_cloud/-/merge_requests/901",
+            "has_conflicts": False,
+            "assignees": [{"id": 17, "username": "mengtian"}],
+        },
+    )
+    app.state.ctx.master_release.gitlab = fake_gl
+    app.state.ctx.master_release._zentao_fetcher = lambda *a, **k: {
+        "task": {"name": "独立上线阶段验证"}
+    }
+    client = TestClient(app)
+
+    # 预检后：master-release.md 已落盘，但尚未写入正式 step_runs，状态保持 pending_test
+    pre = client.post(f"/api/tasks/{tid}/master-release", json={"dry_run": True})
+    assert pre.status_code == 200
+    assert ws.master_release_md_path.is_file()
+    detail_pre = client.get(f"/api/tasks/{tid}").json()
+    assert detail_pre["task"]["release_phase"] == "pending_test"
+    assert detail_pre["task"]["release_label"] == "已交付·待测"
+    assert "20888" in detail_pre["artifacts"]["master_release_md"]
+    assert len(detail_pre["step_runs"]) == 0
+
+    # 正式执行后：记录 stage="release" 的 step_run，current_stage 推进到 release，状态变为 已提Master
+    exe = client.post(f"/api/tasks/{tid}/master-release", json={"dry_run": False})
+    assert exe.status_code == 200
+    assert exe.json()["ok"] is True
+
+    detail_after = client.get(f"/api/tasks/{tid}").json()
+    assert detail_after["task"]["current_stage"] == "release"
+    assert detail_after["task"]["release_phase"] == "promoted"
+    assert detail_after["task"]["release_label"] == "已提Master"
+    assert any(
+        r["stage"] == "release" and r["status"] == "SUCCESS"
+        for r in detail_after["step_runs"]
+    )
+
+    # 全文阅读页 /api/tasks/{tid}/docs/master_release 可直接打开
+    doc_resp = client.get(f"/api/tasks/{tid}/docs/master_release")
+    assert doc_resp.status_code == 200
+    assert "10.上线与 ODC 工单报告" in doc_resp.text
+
+    # 4. 当 Master MR 合并后，状态自动推导为 已上线
+    extra_merged = dict(db.get_task(tid)["extra_context"])  # type: ignore[index]
+    extra_merged["mr_watch"]["mrs"][1]["state"] = "merged"
+    db.update_task(tid, extra_context=extra_merged)
+    tasks_list = client.get("/api/tasks").json()["tasks"]
+    matched = next(x for x in tasks_list if x["id"] == tid)
+    assert matched["release_phase"] == "merged"
+    assert matched["release_label"] == "已上线"

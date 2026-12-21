@@ -212,3 +212,92 @@ def test_execute_ai_step_persists_prompt(tmp_path):
     )
     r = client.get(f"/api/tasks/{tid}/runs/{run_id}/prompt")
     assert r.text == "完整提示词-ABC"
+
+
+def test_cross_engine_switch_clears_old_model_and_effort(tmp_path):
+    app, client, tid = _make_client(tmp_path)
+    runner = app.state.ctx.runner
+    # 让 review 默认配置为 agy + 专属模型/思考强度
+    runner.config.engines["review"] = StageEngineConfig(
+        engine="agy",
+        model="Gemini 4 Neon (High)",
+        effort="high",
+    )
+
+    # 1. 仅传 engine="claude" 时，不应继承 agy 的 model / effort
+    r = client.post(
+        f"/api/tasks/{tid}/budget",
+        json={"stage_engines": {"review": {"engine": "claude"}}},
+    )
+    assert r.status_code == 200, r.text
+    sb = client.get(f"/api/tasks/{tid}").json()["budget"]["stage_budgets"]["review"]
+    assert sb["engine"] == "claude"
+    assert sb["model"] == ""
+    assert sb["effort"] == ""
+
+    # 2. 即使数据库里遗留了只含 {"engine": "claude"} 的覆盖，resolve_stage_engine 也不得继承 agy 模型
+    eff = runner.resolve_stage_engine({"engine_overrides": {"review": {"engine": "claude"}}}, "review")
+    assert eff.engine == "claude"
+    assert eff.model == ""
+    assert eff.effort == ""
+
+
+def test_full_modal_save_prunes_unchanged_defaults_and_resets_overridden(tmp_path):
+    app, client, tid = _make_client(tmp_path)
+    runner = app.state.ctx.runner
+    runner.config.engines["review"] = StageEngineConfig(
+        engine="agy",
+        model="Gemini 4 Neon (High)",
+        max_budget_usd=1.0,
+        max_tool_calls=50,
+        readonly=True,
+    )
+    stages = ("clarify", "analyze", "implement", "selftest", "review", "draft_mr")
+
+    # 模拟前端弹窗全量提交 6 个阶段，但仅修改 review 为 claude，其余全部保持各自默认值
+    det0 = client.get(f"/api/tasks/{tid}").json()["budget"]
+    payload = {
+        "max_task_cost_usd": det0["default_limit_usd"],
+        "stage_budgets": {st: det0["stage_budgets"][st]["default_usd"] for st in stages},
+        "stage_tool_calls": {st: det0["stage_budgets"][st]["default_tool_calls"] for st in stages},
+        "stage_engines": {
+            st: {
+                "engine": "claude" if st == "review" else det0["stage_budgets"][st]["default_engine"],
+                "model": "" if st == "review" else det0["stage_budgets"][st]["default_model"],
+                "effort": det0["stage_budgets"][st]["default_effort"],
+            }
+            for st in stages
+        },
+    }
+    r1 = client.post(f"/api/tasks/{tid}/budget", json=payload)
+    assert r1.status_code == 200, r1.text
+
+    det1 = client.get(f"/api/tasks/{tid}").json()
+    sbs1 = det1["budget"]["stage_budgets"]
+    assert sbs1["review"]["overridden"] is True
+    for st in stages:
+        if st != "review":
+            assert sbs1[st]["overridden"] is False, f"{st} 未改动却被标为已定制"
+    task1 = app.state.ctx.db.get_task(tid)
+    assert list(task1["engine_overrides"].keys()) == ["review"]
+    assert "max_task_cost_usd_override" not in (task1.get("extra_context") or {})
+    assert det1["events"][0]["event_type"] == "ENGINE_CHANGED"
+
+    # 同引擎下主动清空默认非空模型（review 仍为 agy，但 model=""）应保留定制状态
+    payload["stage_engines"]["review"] = {"engine": "agy", "model": "", "effort": ""}
+    assert client.post(f"/api/tasks/{tid}/budget", json=payload).status_code == 200
+    sbs_blank = client.get(f"/api/tasks/{tid}").json()["budget"]["stage_budgets"]
+    assert sbs_blank["review"]["engine"] == "agy"
+    assert sbs_blank["review"]["model"] == ""
+    assert sbs_blank["review"]["overridden"] is True
+
+    # 恢复默认引擎与默认模型后保存，所有阶段的 overridden 均应消除，engine_overrides 归空
+    payload["stage_engines"]["review"] = {
+        "engine": "agy",
+        "model": "Gemini 4 Neon (High)",
+        "effort": "",
+    }
+    assert client.post(f"/api/tasks/{tid}/budget", json=payload).status_code == 200
+    sbs2 = client.get(f"/api/tasks/{tid}").json()["budget"]["stage_budgets"]
+    assert all(sbs2[st]["overridden"] is False for st in stages)
+    assert app.state.ctx.db.get_task(tid)["engine_overrides"] == {}

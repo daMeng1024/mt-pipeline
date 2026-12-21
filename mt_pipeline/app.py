@@ -16,7 +16,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
@@ -36,7 +36,7 @@ from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
 from mt_pipeline.db import Database
 from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_models import EngineModelCatalog
-from mt_pipeline.gates import evaluate_proof_of_work
+from mt_pipeline.gates import detect_cross_task_file_conflicts, evaluate_proof_of_work
 from mt_pipeline.models import (
     AbsorbProductReplyRequest,
     ApproveMrRequest,
@@ -71,9 +71,18 @@ from mt_pipeline.master_release import (
     MasterReleaseError,
     MasterReleasePoller,
     MasterReleaseReport,
+    derive_task_release_status,
     format_master_release_markdown,
 )
 from mt_pipeline.mr_deliver import zentao_note_delivered
+from mt_pipeline.multi_repo import (
+    collect_task_changed_files,
+    get_task_bound_repos,
+    get_task_target_projects,
+    infer_projects_from_text,
+    known_project_names,
+    normalize_project_list,
+)
 from mt_pipeline.mr_watch import (
     MrReviewPoller,
     MrWatchError,
@@ -121,7 +130,7 @@ class PipelineContext:
         )
         self.product_poller.start()
         self.mr_poller = MrReviewPoller(
-            config, self.db, self.runner, self.notifier
+            config, self.db, self.runner, self.notifier, repo_pool=self.repo_pool
         )
         self.runner.mr_poller = self.mr_poller
         self.mr_poller.start()
@@ -132,6 +141,7 @@ class PipelineContext:
             self.repo_pool,
             self.notifier,
             runner=self.runner,
+            event_bus=self.event_bus,
         )
         self.master_release_poller = MasterReleasePoller(
             config,
@@ -399,21 +409,37 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 item.item_type.value,
                 base_url=ctx.config.paths.zentao_base_url,
             )
+            known_projs = known_project_names(ctx.config)
+            inferred_list = infer_projects_from_text(
+                item.title or "",
+                "",
+                projects=ctx.config.projects,
+                default_project=known_projs[0] if known_projs else "trade_cloud",
+            )
+            explicit_proj = (item.project or "").strip()
+            init_proj = explicit_proj or (inferred_list[0] if inferred_list else "trade_cloud")
+            inbox_extra: Dict[str, Any] = {
+                "source": "zentao_inbox",
+                "auto_detect_project": not bool(explicit_proj),
+            }
+            if item.repo_slot:
+                inbox_extra["preferred_slots"] = {init_proj: item.repo_slot}
+
             task = ctx.db.create_task(
                 zentao_id=zentao_id,
                 item_type=item_type,
                 zentao_url=zentao_url,
                 title=item.title or f"禅道 {item_type}-{zentao_id}",
-                project=item.project,
+                project=init_proj,
                 selftest_mode=item.selftest_mode.value,
                 user_notes=item.user_notes,
-                repo_slot=item.repo_slot or None,
-                extra_context={"source": "zentao_inbox"},
+                repo_slot=None,
+                extra_context=inbox_extra,
             )
             ctx.db.add_event(
                 task["id"],
                 "TASK_CREATED",
-                f"从禅道待办池选入：{item_type}-{zentao_id}（项目：{item.project}，自测模式：{item.selftest_mode.value}）",
+                f"从禅道待办池选入：{item_type}-{zentao_id}（初判项目：{init_proj}，分析后自动确认仓库，自测模式：{item.selftest_mode.value}）",
             )
             if req.auto_start:
                 ctx.runner.start_to_plan_gate(task["id"])
@@ -442,17 +468,31 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             )
         ctx.db.release_repo_slot(slot_name)
         if lock_tid:
+            ctx.repo_pool.unbind_finished_task_on_manual_release(
+                slot_name, int(lock_tid)
+            )
             ctx.db.add_event(
                 int(lock_tid), "REPO_RELEASED", f"人工释放仓库槽位 {slot_name}"
             )
         return {"ok": True, "slot": slot_name}
 
     # ---------- 任务管理 ----------
+    def _enrich_task_release_fields(
+        t: Dict[str, Any], promoted_ids: Sequence[str]
+    ) -> None:
+        rel_phase, rel_label = derive_task_release_status(t, promoted_ids)
+        t["release_phase"] = rel_phase
+        t["release_label"] = rel_label
+
     @app.get("/api/tasks")
     def list_tasks() -> Dict[str, Any]:
         tasks = ctx.db.list_tasks(limit=100)
+        promoted_ids = (
+            ctx.master_release.get_overview_state().get("promoted_zentao_ids") or []
+        )
         for t in tasks:
             t["is_running"] = ctx.runner.is_running(t["id"])
+            _enrich_task_release_fields(t, promoted_ids)
         return {"tasks": tasks}
 
     @app.post("/api/tasks")
@@ -466,23 +506,32 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         except ZentaoError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        known_projs = known_project_names(ctx.config)
+        preset_targets = normalize_project_list(
+            req.target_projects, known_projs, fallback_project=req.project
+        )
+        primary_proj = preset_targets[0] if preset_targets else req.project
         extra_ctx: Dict[str, Any] = {
             "skip_zentao_fetch": req.skip_zentao_fetch,
             "manual_title": req.manual_title,
             "manual_desc": req.manual_desc,
             "existing_branch": req.existing_branch,
+            "auto_detect_project": bool(req.auto_detect_project),
+            "target_projects": preset_targets,
         }
+        if req.repo_slot:
+            extra_ctx["preferred_slots"] = {primary_proj: req.repo_slot}
 
         task = ctx.db.create_task(
             zentao_id=zentao_id,
             item_type=item_type,
             zentao_url=zentao_url,
             title=req.manual_title or f"禅道 {item_type}-{zentao_id}",
-            project=req.project,
+            project=primary_proj,
             selftest_mode=req.selftest_mode.value,
             test_command=req.test_command.strip(),
             user_notes=req.user_notes,
-            repo_slot=req.repo_slot or None,
+            repo_slot=None,
             branch_name=req.existing_branch or None,
             engine_overrides=req.engine_overrides,
             extra_context=extra_ctx,
@@ -490,7 +539,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         ctx.db.add_event(
             task["id"],
             "TASK_CREATED",
-            f"手工录单：{item_type}-{zentao_id}（项目：{req.project}，自测模式：{req.selftest_mode.value}）",
+            f"手工录单：{item_type}-{zentao_id}（目标项目：{', '.join(preset_targets)}，自测模式：{req.selftest_mode.value}）",
         )
 
         if req.auto_start:
@@ -532,11 +581,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 )
             proof_of_work = evaluate_proof_of_work(task, ws)
 
-        changed_files = []
-        if task.get("repo_path") and Path(task["repo_path"]).exists():
-            changed_files = list_changed_relative_paths(
-                task["repo_path"], ctx.config.git.ignored_untracked
-            )
+        changed_files = collect_task_changed_files(
+            task, ctx.config.git.ignored_untracked
+        )
 
         running_task_statuses = {
             TaskStatus.INTAKE.value,
@@ -628,8 +675,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 "default_usd": float(base_cfg.max_budget_usd or 0.0),
                 "max_tool_calls": int(eff_cfg.max_tool_calls or 0),
                 "default_tool_calls": int(base_cfg.max_tool_calls or 0),
-                "overridden": any(
-                    k in st_ov for k in ("engine", "model", "effort", "max_budget_usd", "max_tool_calls")
+                "overridden": (
+                    eff_cfg.engine != base_cfg.engine
+                    or (eff_cfg.model or "") != (base_cfg.model or "")
+                    or (eff_cfg.effort or "") != (base_cfg.effort or "")
+                    or abs(float(eff_cfg.max_budget_usd or 0.0) - float(base_cfg.max_budget_usd or 0.0)) > 1e-6
+                    or int(eff_cfg.max_tool_calls or 0) != int(base_cfg.max_tool_calls or 0)
                 ),
             }
 
@@ -671,12 +722,44 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             except Exception:
                 mr_product_inquiry = None
 
+        promoted_ids = (
+            ctx.master_release.get_overview_state().get("promoted_zentao_ids") or []
+        )
+        _enrich_task_release_fields(task, promoted_ids)
+        master_release_ctx = extra_ctx.get("master_release") or None
+
+        known_projs_detail = known_project_names(ctx.config)
+        task_targets_detail = get_task_target_projects(task, known_projs_detail)
+        if task.get("status") == TaskStatus.CANCELLED.value or task.get("release_phase") == "merged":
+            live_file_conflicts: List[Dict[str, Any]] = []
+        else:
+            cand_for_conflict = (
+                [f["path"] for f in changed_files]
+                or list(extra_ctx.get("touched_files") or [])
+                or list(extra_ctx.get("planned_files") or [])
+            )
+            live_file_conflicts = (
+                detect_cross_task_file_conflicts(
+                    ctx.db,
+                    current_task_id=task_id,
+                    project=task["project"],
+                    target_projects=task_targets_detail,
+                    candidate_files=cand_for_conflict,
+                    promoted_zentao_ids=list(promoted_ids),
+                )
+                if cand_for_conflict
+                else []
+            )
         return {
             "task": task,
+            "target_projects": task_targets_detail,
+            "bound_repos": get_task_bound_repos(task),
+            "available_projects": known_projs_detail,
             "artifacts": artifacts,
             "proof_of_work": proof_of_work,
-            "file_conflicts": extra_ctx.get("file_conflicts") or [],
+            "file_conflicts": live_file_conflicts,
             "mr_watch": mr_watch_data,
+            "master_release": master_release_ctx,
             "zentao_note_delivered": zentao_note_delivered(step_runs),
             "mr_product_inquiry": mr_product_inquiry,
             "budget": {
@@ -1284,6 +1367,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "implement": (ws.implement_report_path, "编码实现报告 (implement-report.md)"),
             "mr_draft": (ws.mr_draft_md_path, "MR 交付草稿 (mr-draft.md)"),
             "mr_triage": (ws.mr_triage_path, "MR 评审核实报告 (mr-triage.md)"),
+            "master_release": (ws.master_release_md_path, "10.上线与 ODC 工单报告 (master-release.md)"),
             "zentao": (ws.zentao_md_path, "禅道原文 (zentao.md)"),
         }
         entry = doc_map.get(kind)
@@ -1301,7 +1385,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             if hydrated_doc != content:
                 content = hydrated_doc
                 if doc_path.exists():
-                    ws.write_text(doc_path, hydrated_doc + "\n")
+                    ws.write_text(doc_path, hydrated_doc + "\n", stamp_updated_at=False)
         if kind == "mr_draft" and not content and ws.mr_draft_json_path.exists():
             content = ws.render_mr_draft_markdown().strip()
         if raw:
@@ -1546,10 +1630,21 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     }
                 },
             )
-            updates["engine_overrides"] = eng_ov
+            updates["engine_overrides"] = _prune_default_stage_overrides(eng_ov)
             updates["session_map"] = smap_new
             if eng_changes:
                 ctx.db.add_event(task_id, "ENGINE_CHANGED", f"批准方案时切换引擎：{'，'.join(eng_changes)}")
+        known_projs = known_project_names(ctx.config)
+        chosen_targets: Optional[List[str]] = None
+        if req.target_projects is not None:
+            chosen_targets = normalize_project_list(req.target_projects, known_projs)
+            if not chosen_targets:
+                raise HTTPException(
+                    status_code=400,
+                    detail="请至少选择 1 个需要修改的目标仓库项目",
+                )
+            updates["project"] = chosen_targets[0]
+
         if updates:
             ctx.db.update_task(task_id, **updates)
 
@@ -1558,6 +1653,15 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             extra["external_api_whitelist"] = (
                 ext_whitelist if req.allow_external_api else ""
             )
+            if chosen_targets is not None:
+                extra["target_projects"] = chosen_targets
+            if req.preferred_slots is not None:
+                clean_prefs = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in req.preferred_slots.items()
+                    if str(k).strip() and str(v).strip()
+                }
+                extra["preferred_slots"] = clean_prefs
 
         ctx.db.mutate_extra_context(task_id, _sync_ext_api_policy)
 
@@ -1861,6 +1965,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     "zentao_url": t.get("zentao_url") or "",
                 }
             if t.get("status") == TaskStatus.DELIVERED.value:
+                rel_phase, rel_label = derive_task_release_status(
+                    t, list(promoted_set)
+                )
                 delivered_candidates.append(
                     {
                         "id": t["id"],
@@ -1871,7 +1978,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                         "branch_name": t.get("branch_name") or "",
                         "zentao_url": t.get("zentao_url") or "",
                         "updated_at": t.get("updated_at") or "",
-                        "promoted": zid in promoted_set,
+                        "promoted": zid in promoted_set or rel_phase in ("promoted", "merged"),
+                        "release_phase": rel_phase,
+                        "release_label": rel_label,
                     }
                 )
         oc = ctx.config.odc
@@ -2310,6 +2419,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                         detail=f"不支持的 AI 引擎: {new_eng}（可选: claude / agy / codex / mock）",
                     )
                 cur_ov["engine"] = eng_norm
+                if eng_norm != prev_eff.engine:
+                    # 跨引擎切换且未显式附带新模型/思考强度时，主动清空旧引擎的模型与思考强度
+                    if new_mod is None:
+                        cur_ov["model"] = ""
+                    if new_effort is None:
+                        cur_ov["effort"] = ""
             if new_mod is not None:
                 cur_ov["model"] = str(new_mod).strip()
             if new_effort is not None:
@@ -2335,22 +2450,69 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 changes.append(f"{st}→{eff_eng_now}{mod_tag}{effort_tag}")
         return eng_overrides, smap, changes
 
+    def _prune_default_stage_overrides(eng_overrides: Dict[str, Any]) -> Dict[str, Any]:
+        """剔除与全局默认完全一致的阶段覆盖项，使恢复默认后不再残留「已定制」或固化配置。"""
+        cleaned: Dict[str, Any] = {}
+        for st, raw_ov in (eng_overrides or {}).items():
+            if not isinstance(raw_ov, dict) or st not in _VALID_AI_STAGES:
+                if raw_ov:
+                    cleaned[st] = raw_ov
+                continue
+            cur_ov = dict(raw_ov)
+            base_cfg = ctx.runner.resolve_stage_engine({"engine_overrides": {}}, st)
+            now_cfg = ctx.runner.resolve_stage_engine({"engine_overrides": {st: cur_ov}}, st)
+            if now_cfg.engine == base_cfg.engine:
+                cur_ov.pop("engine", None)
+                if (now_cfg.model or "") == (base_cfg.model or ""):
+                    cur_ov.pop("model", None)
+                if (now_cfg.effort or "") == (base_cfg.effort or ""):
+                    cur_ov.pop("effort", None)
+            else:
+                if not (now_cfg.model or ""):
+                    cur_ov.pop("model", None)
+                if not (now_cfg.effort or ""):
+                    cur_ov.pop("effort", None)
+            if abs(float(now_cfg.max_budget_usd or 0.0) - float(base_cfg.max_budget_usd or 0.0)) <= 1e-6:
+                cur_ov.pop("max_budget_usd", None)
+            if int(now_cfg.max_tool_calls or 0) == int(base_cfg.max_tool_calls or 0):
+                cur_ov.pop("max_tool_calls", None)
+            if cur_ov:
+                cleaned[st] = cur_ov
+        return cleaned
+
     @app.post("/api/tasks/{task_id}/budget")
     def raise_task_budget(task_id: int, req: RaiseBudgetRequest) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        if (
+            req.max_task_cost_usd is None
+            and not req.stage_budgets
+            and not req.stage_tool_calls
+            and not req.stage_engines
+        ):
+            raise HTTPException(status_code=400, detail="未提供任何预算或引擎调整项")
+
         valid_stages = _VALID_AI_STAGES
         extra = dict(task.get("extra_context") or {})
+        default_total = float(ctx.config.pipeline.max_task_cost_usd or 0.0)
+        prev_override_total = extra.get("max_task_cost_usd_override")
+        prev_total = float(prev_override_total if prev_override_total is not None else default_total)
+        prev_stage_eff = {st: ctx.runner.resolve_stage_engine(task, st) for st in valid_stages}
+
         eng_overrides = dict(task.get("engine_overrides") or {})
         smap = dict(task.get("session_map") or {})
-        changes: List[str] = []
+        budget_changes: List[str] = []
         engine_changes: List[str] = []
 
         if req.max_task_cost_usd is not None:
             val = float(req.max_task_cost_usd)
-            extra["max_task_cost_usd_override"] = val
-            changes.append(f"总预算={'不限' if val == 0 else f'${val:.2f}'}")
+            if abs(val - default_total) <= 1e-6:
+                extra.pop("max_task_cost_usd_override", None)
+            else:
+                extra["max_task_cost_usd_override"] = val
+            if abs(val - prev_total) > 1e-6:
+                budget_changes.append(f"总预算={'不限' if val == 0 else f'${val:.2f}'}")
 
         if req.stage_budgets:
             for st, val in req.stage_budgets.items():
@@ -2360,7 +2522,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 cur_ov = dict(eng_overrides.get(st) or {})
                 cur_ov["max_budget_usd"] = fval
                 eng_overrides[st] = cur_ov
-                changes.append(f"{st}={'不限' if fval == 0 else f'${fval:.2f}'}")
+                if abs(fval - float(prev_stage_eff[st].max_budget_usd or 0.0)) > 1e-6:
+                    budget_changes.append(f"{st}={'不限' if fval == 0 else f'${fval:.2f}'}")
 
         if req.stage_tool_calls:
             for st, val in req.stage_tool_calls.items():
@@ -2370,16 +2533,16 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 cur_ov = dict(eng_overrides.get(st) or {})
                 cur_ov["max_tool_calls"] = ival
                 eng_overrides[st] = cur_ov
-                changes.append(f"{st}工具上限={'不限' if ival == 0 else f'{ival}次'}")
+                if ival != int(prev_stage_eff[st].max_tool_calls or 0):
+                    budget_changes.append(f"{st}工具上限={'不限' if ival == 0 else f'{ival}次'}")
 
         if req.stage_engines:
             eng_overrides, smap, engine_changes = _apply_stage_engine_overrides(
                 task, req.stage_engines, base_overrides=eng_overrides
             )
-            changes.extend(engine_changes)
 
-        if not changes and not req.stage_engines:
-            raise HTTPException(status_code=400, detail="未提供任何预算或引擎调整项")
+        eng_overrides = _prune_default_stage_overrides(eng_overrides)
+        changes = budget_changes + engine_changes
 
         ctx.db.update_task(
             task_id,
@@ -2390,7 +2553,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         desc = "，".join(changes) if changes else "保持原有引擎/预算配置"
         ctx.db.add_event(
             task_id,
-            "ENGINE_CHANGED" if engine_changes and len(engine_changes) == len(changes) else "BUDGET_RAISED",
+            "ENGINE_CHANGED" if engine_changes and not budget_changes else "BUDGET_RAISED",
             f"人工调整本任务引擎/预算：{desc}",
         )
         override_total = extra.get("max_task_cost_usd_override")
@@ -2427,7 +2590,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     }
                 },
             )
-            ctx.db.update_task(task_id, engine_overrides=eng_ov, session_map=smap_new)
+            ctx.db.update_task(task_id, engine_overrides=_prune_default_stage_overrides(eng_ov), session_map=smap_new)
             if eng_changes:
                 eng_tag = f"（切换引擎：{'，'.join(eng_changes)}）"
                 ctx.db.add_event(task_id, "ENGINE_CHANGED", f"重跑前切换引擎：{'，'.join(eng_changes)}")
@@ -2506,10 +2669,16 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(
                 status_code=409, detail="任务正在运行，请先点中止再取消"
             )
-        if task.get("repo_slot"):
+        released_slots = ctx.db.release_all_task_repo_slots(task_id)
+        if not released_slots and task.get("repo_slot"):
             ctx.db.release_repo_slot(task["repo_slot"], task_id=task_id)
-        ctx.db.update_task(task_id, status=TaskStatus.CANCELLED.value)
-        ctx.db.add_event(task_id, "TASK_CANCELLED", "任务已取消并释放仓库锁")
+            released_slots = [task["repo_slot"]]
+        ctx.db.update_task(task_id, status=TaskStatus.CANCELLED.value, repo_slot=None)
+        ctx.db.add_event(
+            task_id,
+            "TASK_CANCELLED",
+            f"任务已取消并释放仓库锁（{', '.join(released_slots) or '无占用槽位'}）",
+        )
         ctx.runner._publish_state(task_id)
         return {"ok": True}
 

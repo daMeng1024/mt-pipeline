@@ -404,6 +404,8 @@ class SelftestDataPrepManager:
             absorbed_delta = (
                 extract_test_data_delta(impl_report) if include_impl_report else ""
             )
+            if after_mtime > before_mtime:
+                ws.touch_report_updated_at(ws.selftest_data_path)
 
             def _record_fp(extra: Dict[str, Any]) -> None:
                 extra["prep_data_plan_fp"] = plan_fp
@@ -612,6 +614,9 @@ class SelftestDataPrepManager:
                         f"增量更新测试数据未完成（保留原 selftest-data.md 交由自测兜底）：{err_reason[:200]}",
                     )
                     return
+
+                if after_mtime > before_mtime:
+                    ws.touch_report_updated_at(ws.selftest_data_path)
 
                 def _save_delta(ex: Dict[str, Any]) -> None:
                     ex["prep_data_last_delta"] = delta

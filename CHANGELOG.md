@@ -5,8 +5,15 @@
 ## [Unreleased]
 
 ### Added
-- **测试完成后自动提 ODC SQL 工单与 GitLab Master MR 转正指派闭环（`master_release` + `odc_client` + `sql_risk`）**：
-  - **0 AI 额度监听提交通知群与「🚀 Master 上线」独立顶部页签**：新增 `MasterReleasePoller`（30s 增量轮询「订单组代码提交通知群」，首次启动锚定当前时间不回放历史），精准捕捉测试 `@本人` 的「提/合/上 master」通知（兼容正文或引用消息提取禅道号、否定语气拦截、引用未回填延迟 1 轮）；在顶部导航栏「📋 任务工作台」紧右侧新增「🚀 Master 上线」页签（`web/static/release.js`），提供通知群轮询与 ODC 一键连通自检、任意禅道号（含未在流水台录单的外部手工 `/mr` 任务）预检与时间策略覆盖（自动/强制立即/强制 22:00）、已交付候选池与历史执行台账，并支持与任务工作台双向跳转及禅道 / GitLab MR / ODC 工单直达跳转。
+- **只读阶段免独占锁、自动识别目标项目与一单绑定多仓库协同交付（`mt_pipeline/multi_repo.py`）**：
+  - **只读阶段免锁防阻塞**：`1.接单（INTAKE） → 2.需求解读（CLARIFY） → 3.方案（ANALYZE）` 全程不抢占 `repo_slots` 独占锁，改为按项目自动挑选最佳本地只读参考仓并将全项目只读参考目录清单注入提示词；即使目标项目全部槽位被编码任务锁满或存在未提交改动，新单依然 0 阻塞完成接单与方案输出。
+  - **分析自动选项目 & 闸门 A 多仓库勾选**：禅道待办池移除强制手选单项目的下拉框（改为「🤖 分析自动识别」）；`1.接单` 先按禅道标题+正文初判，`3.方案` 由 AI 核实各仓代码后输出 `TARGET_PROJECTS` 自动回填 `target_projects`，闸门 A 面板提供全部配置项目的多选复选框供一键增删确认。
+  - **过闸门 A 原子锁多仓 & 合并 1 条禅道备注交付**：进入 `4.编码（IMPLEMENT）` 时通过 `acquire_slots_atomic` 一次性锁定 1~N 个不同项目的干净槽位并切同名分支（任一仓失败自动回滚新锁防半锁）；`5.构建单测` 逐仓执行各自项目门禁并聚合报告，`6.自测` 离开时按全部绑定仓停受管服务，`7.审查` 汇总多仓 diff，`8~9.交付` 按仓分组勾选文件、逐仓调用 `mr-create.sh` 建 MR 后通过 `zentao-note.py` **合并只写 1 条汇总禅道备注**（汇总全部仓库 commit 号与 dev/master MR 链接）。
+- **全项目详细时间点统一（`YYYY-MM-DD HH:MM:SS`）与阶段报告更新时间确定性注入**：
+  - 方案对话回灌与本轮用户回复显式附带精确到秒时间戳，硬约束 `plan.md`「已拍板决策」表时间列精确到 `YYYY-MM-DD HH:MM:SS`；`events.jsonl` 轨迹、引擎日志与定时任务 AI 日志补齐日期，钉钉状态最近事件、顶部套餐额度刷新与 PDA 看屏/证据图时间取消日期截断；`docs/` 下全部 11 份阶段报告落盘时幂等注入/刷新顶部 `> 更新时间：YYYY-MM-DD HH:MM:SS`（严格隔离 `mr-desc.md` / `mr-commit.txt` / `zentao-note.txt`）。
+- **测试完成后自动提 ODC SQL 工单与 GitLab Master MR 转正指派闭环（第 10 阶段 `10.上线 / release` + `master_release` + `odc_client` + `sql_risk`）**：
+  - **独立第 10 阶段 `10.上线`（`stage="release"`）与 `DELIVERED` 状态细分徽章**：将原 9 阶段步骤条升级为 10 阶段，把生产上线操作从 `9.交付` 的 MR 评审卡片拆出为独立节点 `10.上线`（同步落盘 `docs/master-release.md`、写入 `step_runs(stage="release")` 轨迹并提供 `/api/tasks/{id}/docs/master_release` 阅读页，全景流转图升级为 10 阶段）；在保持底层 `DELIVERED` 状态兼容的前提下，任务列表、详情头与钉钉状态按上线进度自动细分显示为 `已交付·待测` → `已提Master` → `已上线`（及 `已交付·待修N条评论` / `上线待介入`）。
+  - **0 AI 额度监听提交通知群与「🚀 Master 上线」独立顶部页签**：新增 `MasterReleasePoller`（30s 增量轮询「订单组代码提交通知群」，首次启动锚定当前时间不回放历史），精准捕捉测试 `@本人` 的「提/合/上 master」通知（兼容正文或引用消息提取禅道号、否定语气拦截、引用未回填延迟 1 轮）；在顶部导航栏「📋 任务工作台」紧右侧新增「🚀 Master 上线」页签（`web/static/release.js`），提供通知群轮询与 ODC 一键连通自检、任意禅道号（含未在流水台录单的外部手工 `/mr` 任务）预检与时间策略覆盖（自动/强制立即/强制 22:00）、已交付候选池与历史执行台账，并支持一键定位到任务工作台 `10.上线` 节点及禅道 / GitLab MR / ODC 工单直达跳转。
   - **Master MR 冲突三级自愈**：检测到 Master MR 与最新 `master` 冲突时，借用空闲干净仓库槽位（校验落后提交数 < 190 避开 GitLab 200 commit hook）先尝试 `git merge -X ignore-space-at-eol origin/master`；若存在 `<= 5` 个文件的轻量位置冲突，调用受限预算 AI 引擎消解并强制通过「无残留冲突标记 + 零越界改非冲突文件 + 全局构建锁编译单测门禁」校验后推送；处理不了则立即无损回滚本地仓库并在控制群告警介入。
   - **生产 SQL 防污染提取、生产已执行真实回读核验、表行数风险分级与 ODC 4.4.x 自动提单**：优先提取禅道最新交付备注 `【相关SQL】` 并交叉核对 `sql/pending/`（硬剔除 `test/`、`testdata*`、`query*`、只读查询与 `-- 回退` 注释，区分亿品 `ep` / 梦旋 `mx`）；提单前先通过 `ep-mysql-search` 只读回读亿品/梦旋生产库真实表结构与记录（`CREATE/DROP TABLE`、`ALTER` 列/索引、`INSERT ... NOT EXISTS / VALUES`、`UPDATE/DELETE` 差异行）并结合 ODC 线上历史/在途工单做双重核验——已在生产执行生效的 SQL 自动标为 `ALREADY_EXECUTED` 跳过提单（若单边已执行则只对未执行环境补提，若多列 DDL 半截生效则阻断盲提告警）；仅对尚未执行的 SQL 按语法 + `information_schema.TABLES.TABLE_ROWS` 自动分流：`CREATE TABLE`、白名单配置/字典/角色表 `INSERT`、以及生产表行数 `< 10 万` 的安全加列选 **立即执行 (`AUTO`)**，大表 `ALTER`/索引变更/存量业务表 `UPDATE`·`DELETE` 选 **晚上 22:00 定时 (`TIMER`)**；先确保 SQL 工单就绪再将 Master MR 去 Draft 指派组长 `wupy` 并回读校验，结果及非 SQL 人工待办仅汇总推送到个人研发控制群。
 - **并行测试数据准备（`PREP_TEST_DATA`）与正常流程/外部 API 双红线门禁**：
@@ -22,7 +29,9 @@
 - 新增 `AGENTS.md`（`CLAUDE.md` 引用）。
 
 ### Changed
-- **交付与审查闭环四大体验优化**：
+- **跨单改同文件冲突预警排除已上线任务并改为详情实时计算**：`detect_cross_task_file_conflicts` 复用 `derive_task_release_status` 剔除 Master MR 已 `merged`（已上线）的任务（即使本地槽位尚未释放也不再误报），对仍在途的已交付任务（如 `已交付·待测`、`已提Master`）保留合并顺序提醒并展示细分状态标签；`GET /api/tasks/{id}` 改为实时查库计算冲突，避免其他单上线/取消后残留旧缓存快照。
+- **交付与审查闭环五大体验优化**：
+  - **MR 全部完结自动切回基线并释放仓库槽位**：`MrReviewPoller` 检测到追踪的 `dev` / `master` MR 全部合并或关闭时，自动校验本地工作区干净度（`inspect_repo` 无未提交改动）后将仓库切回 `base_branch`（`master`）、释放 `repo_slots` 锁并解绑已完成任务的 `repo_slot`（若检测到未提交文件则拒绝自动释放并提醒保护现场）；同时在轮询启动与周期巡检时自动回收存量已完结任务的干净槽位。
   - **离开自测自动释放全局 `RUN` 租约 & 构建锁自动排队**：无论自测完成、超时还是人工中止，离开 `6. SELFTEST` 时一律自动停止归属当前仓库槽位的受管本地服务（严格校验 `TRADE_ROOT == repo_path`，不触碰其他槽位服务）；`5. BUILD_TEST` 遇到其他任务占用 `RUN` 租约（`EXIT=3`）时不再直接判失败，改为 0 AI 额度自动轮询排队（`pipeline.build_lock_wait_timeout_min` 默认 45 分钟、每 20s 探测，可随时点停止中止），锁释放后自动开编且不消耗自动修复轮次。
   - **审查回炉与 MR 评审修复支持当轮切换自测模式**：「按审查意见修复」与「合并修复选中评论」操作区新增本轮自测模式下拉框（小改注释/单测可一键切 `unit_only` 跳过重跑全量 UI 自测）。
   - **MR 评审 `escalate_after_min` 超时熔断仅限全自动模式**：默认半自动模式（`mr_watch.auto_fix=false`）不再按墙钟 60 分钟误报熔断（保留最大轮次与总预算双重熔断），仅全自动无人值守返工模式启用超时升级。
@@ -45,6 +54,8 @@
 - 定时任务列表按状态排序：生效在前、已暂停沉底（同状态保持 crontab 原顺序）。
 
 ### Fixed
+- **方案续聊发送带截图消息时出现重复双气泡及暴露内部 `Read` 路径指令修复**：前端乐观占位消息原先用 `m.content === pendingUserMessage.content` 精确全等判定落库，因后端 `_merge_text_and_images` 会追加 `### 附带图片...` 与本地绝对路径导致比对失配，AI 运行期间同时渲染已落库气泡与「你 · 刚刚发送」占位气泡；现改为记录发送前消息 `id`/数量水位并兼容图片名与清洗后文本比对，落库即刻消除乐观占位；同时用户聊天气泡展示时隐藏面向 AI 的 `Read 工具` 提示行与超长本地文件路径（底层喂给 AI 的 `messages.content` 保持不变），并移除遗留的重复 `.md-body img` 新开标签页监听器（统一走页内 Lightbox 大图预览）。
+- **引擎与预算弹窗、闸门 A 及重跑弹窗的「引擎-模型-思考强度」联动与「已定制」误标修复**：跨引擎切换时自动清空旧引擎模型与思考强度（不再将 AGY 模型残留或继承给 Claude/Codex），并在弹框内按 `(阶段, 引擎)` 暂存草稿支持来回切换不丢配置；模型输入框升级为带独立「▼」全量候选浮层的可手填组合框（消除原生 `datalist` 在输入框非空时点下拉箭头被当前文本过滤只剩 0～1 项的问题）；选择 AGY 自带强度后缀模型时自动将思考强度置回「默认」防参数冲突，选择 Codex 模型时按该模型实际支持的 `efforts` 过滤并展示 `default_effort`；修复将思考强度切回「默认」后被异步拉取覆盖弹回旧值的问题；修复保存一次后全部 6 个阶段永久显示 `已定制` 及固化默认配置的问题（后端对比 `base_cfg` 判定 `overridden` 并自动消解与全局默认一致的覆盖项，钉钉 `切引擎` 同步清理旧 `effort`）。
 - **MR 评审监听忽略未开启审查的普通评论（`individual_note` / `resolvable=false`）并自动清理已合并 MR 残留评论**：`fetch_mr_review_comments()` 现严格只采集开启审查的可解决讨论/行内评审意见（`individual_note=False` 且 `resolvable=True` 且 `resolved=False`），不再把审核人或 AI 审查机器人发出的“建议合并 / 未发现缺陷”等普通非审查评论误判为待修复项；同时在轮询与详情读取时自动剔除历史已缓存的 `resolvable=False` 普通评论及已合并/关闭 MR 上的完结评论。
 - **独立审查（`7. REVIEW`）已确认口径 `[偏离]` 误阻断死循环与 `.jsp` 越界误报**：`parse_review_verdict()` 豁免注明“已确认/可接受/不阻断/口径变更”的受控 `[偏离]`，并在首行明确为 `PASS` / `PASS_WITH_NOTES` 且无硬性 `[缺失]`、`P0`、越界阻断时尊重审查结论直接放行；`build_review_prompt()` 自动注入 MR 评审返工评论与 `product_answers` 产品最新确认口径；`extract_mentioned_files()` 补齐 `jsp/html/css/sh` 等后缀并支持展开 `foo.jsp/js` 斜杠简写。
 - **进闸门 B 前未暂存行尾空白漏检与 `9. DELIVER` 失败不可重跑死胡同**：`8. DRAFT_MR` 与 `9. DELIVER` 前新增 `check_worktree_whitespace()` 自动清理本次新增行上的行尾空格与文件尾多余空行（不动历史行，若有残余冲突/空白错误直接在闸门 B 交付证明标红）；交付在产生新 commit 前被预检拦截或触发 `retry_stage("deliver")` 时，自动安全退回闸门 B（`WAIT_MR_APPROVAL`）而非卡死在 `FAILED(deliver)`。

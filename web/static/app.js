@@ -20,6 +20,24 @@ const STATUS_LABEL = {
   CANCELLED: '已取消',
 };
 
+function taskStatusLabel(t) {
+  if (!t) return '';
+  if (t.status === 'DELIVERED' && t.release_label) return t.release_label;
+  return STATUS_LABEL[t.status] || t.status;
+}
+
+function taskStatusBadgeClass(t) {
+  if (!t) return '';
+  if (t.status === 'DELIVERED') {
+    const p = t.release_phase || '';
+    if (p === 'review_fixes' || p === 'blocked') return 'st-DELIVERED-warn';
+    if (p === 'promoted') return 'st-DELIVERED-promoted';
+    if (p === 'pending_test') return 'st-DELIVERED-pending';
+    return 'st-DELIVERED';
+  }
+  return `st-${esc(t.status)}`;
+}
+
 const WAIT_STATUSES = [
   'WAIT_PLAN_APPROVAL',
   'WAIT_MANUAL_SELFTEST',
@@ -110,6 +128,14 @@ const STEPS = [
     short: '执行 mr-create.sh 提交建 MR 写禅道 + MR 评审闭环',
     mode: '外部写操作 · 仅闸门 B 确认触发',
     desc: '仅在你于闸门 B 勾选要提交的文件并二次确认后，调用 mr-create.sh 完成 git add、commit、push、建 dev/master MR 与回写禅道备注，并进入 GitLab MR 评审意见闭环。',
+    canRetry: false,
+  },
+  {
+    key: 'release',
+    label: '10.上线',
+    short: '测试通过后 · 生产 SQL 核验提 ODC 工单 + Master MR 去 Draft 指派组长',
+    mode: '通知群 0 额度监听自动触发 · 支持只读预检与一键执行',
+    desc: '常驻监听订单组代码提交通知群测试 @你 提 master 消息（也可手动触发）：自动检查/合入最新 master 消解冲突、只读核验生产库 SQL 是否已执行并按表行数风险提 ODC 工单（立即 vs 22:00 定时）、将 Master MR 去 Draft 指派组长。',
     canRetry: false,
   },
 ];
@@ -660,7 +686,7 @@ function renderQuotaOverview() {
   const ttlText = ttl === 0 ? '仅手动' : `${Math.round(ttl / 60)} 分钟缓存`;
   const sourceText = data.from_cache ? '命中缓存' : '实时刷新';
   meta.textContent = data.fetched_at
-    ? `上次刷新 ${data.fetched_at.slice(11)} · ${sourceText} · ${ttlText}`
+    ? `上次刷新 ${data.fetched_at} · ${sourceText} · ${ttlText}`
     : `0 AI 额度 · ${ttlText}`;
 
   const providers = data.providers || [];
@@ -897,20 +923,30 @@ function renderTaskList() {
     container.innerHTML = `<div class="empty-state" style="padding:36px 12px;">暂无符合条件的任务</div>`;
     return;
   }
-  container.innerHTML = list.map(t => `
+  container.innerHTML = list.map(t => {
+    const tTargets = (Array.isArray(t.extra_context?.target_projects) && t.extra_context.target_projects.length)
+      ? t.extra_context.target_projects
+      : [t.project];
+    const tBound = Array.isArray(t.extra_context?.bound_repos) ? t.extra_context.bound_repos : [];
+    const projBadge = tTargets.map(p => esc(p)).join(' + ');
+    const slotBadge = tBound.length > 1
+      ? tBound.map(b => esc(b.repo_slot)).join(', ')
+      : (t.repo_slot ? esc(t.repo_slot) : '');
+    return `
     <div class="task-item ${t.id === state.selectedTaskId ? 'active' : ''}" onclick="selectTask(${t.id})">
       <div class="task-item-top">
         <span style="font-family:var(--mono);font-size:12px;color:var(--muted);">#${esc(t.zentao_id)} · ${esc(t.item_type)}</span>
-        <span class="status-badge st-${esc(t.status)}">${t.is_running ? '● ' : ''}${esc(STATUS_LABEL[t.status] || t.status)}</span>
+        <span class="status-badge ${taskStatusBadgeClass(t)}">${t.is_running ? '● ' : ''}${esc(taskStatusLabel(t))}</span>
       </div>
       <div class="task-title">${esc(t.title)}</div>
       <div class="task-meta">
-        <span>${esc(t.project)}</span>
-        ${t.repo_slot ? `<span>${esc(t.repo_slot)}</span>` : ''}
+        <span>${projBadge}</span>
+        ${slotBadge ? `<span>${slotBadge}</span>` : ''}
         ${t.total_cost_usd > 0 ? `<span>$${Number(t.total_cost_usd).toFixed(3)}</span>` : ''}
       </div>
     </div>
-  `).join('');
+  `;
+  }).join('');
 }
 
 function normalizeStageTab(tab) {
@@ -936,7 +972,13 @@ function defaultStageForTask(task) {
   if (st === 'SELFTESTING' || st === 'WAIT_MANUAL_SELFTEST') return 'selftest';
   if (st === 'REVIEWING' || st === 'WAIT_REVIEW_DECISION') return 'review';
   if (st === 'DRAFTING_MR' || st === 'WAIT_MR_APPROVAL') return 'draft_mr';
-  if (st === 'DELIVERING' || st === 'DELIVERED') return 'deliver';
+  if (st === 'DELIVERING') return 'deliver';
+  if (st === 'DELIVERED') {
+    const rp = task.release_phase || '';
+    if (rp === 'review_fixes') return 'deliver';
+    if (['promoted', 'merged', 'blocked'].includes(rp) || task.current_stage === 'release') return 'release';
+    return 'deliver';
+  }
   if (task.current_stage && STEP_MAP[task.current_stage]) return task.current_stage;
   return 'analyze';
 }
@@ -954,9 +996,7 @@ async function reloadSelectedDetail(preserveTab = true) {
   }
   // 服务端 messages 已落库后清除本地乐观占位
   if (state.pendingUserMessage) {
-    const hasSaved = (detail.messages || []).some(
-      m => m.role === 'user' && m.content === state.pendingUserMessage.content
-    );
+    const hasSaved = isPendingPlanMessageSaved(detail.messages, state.pendingUserMessage);
     if (hasSaved || !detail.task?.is_running) {
       state.pendingUserMessage = null;
     }
@@ -1032,7 +1072,14 @@ function stepClass(task, stepKey) {
   const order = STEPS.map(s => s.key);
   const curIdx = order.indexOf(task.current_stage);
   const idx = order.indexOf(stepKey);
-  if (task.status === 'DELIVERED') return 'done';
+  if (task.status === 'DELIVERED') {
+    if (stepKey !== 'release') return 'done';
+    const rp = task.release_phase || '';
+    if (rp === 'merged' || rp === 'promoted') return 'done';
+    if (rp === 'blocked') return 'fail';
+    if (rp === 'pending_test') return 'curr';
+    return '';
+  }
   if (task.status === 'FAILED' && idx === curIdx) return 'fail';
   if (task.status === 'WAIT_PLAN_APPROVAL' && stepKey === 'analyze') return 'wait';
   if (task.status === 'WAIT_MANUAL_SELFTEST' && stepKey === 'selftest') return 'wait';
@@ -1064,7 +1111,7 @@ function renderDetail() {
     : '';
   document.getElementById('detailHeaderTitle').innerHTML =
     `<span>#${esc(t.zentao_id)} ${esc(t.title)}</span>` +
-    `<span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABEL[t.status] || t.status)}</span>`;
+    `<span class="status-badge ${taskStatusBadgeClass(t)}">${esc(taskStatusLabel(t))}</span>`;
 
   const canRetryStage = !t.is_running && t.status !== 'DELIVERED';
   const canReleaseSlot = !t.is_running && Boolean(t.repo_slot);
@@ -1102,7 +1149,7 @@ function renderDetail() {
            </div>
          </div>`;
       }).join('')}</div>
-      <button type="button" class="step-logs-btn ${activeStage === 'flow' ? 'selected' : ''}" onclick="switchTab('flow')" title="查看本任务在 9 阶段双闸门全链路中的实时流转位置与回炉闭环图">
+      <button type="button" class="step-logs-btn ${activeStage === 'flow' ? 'selected' : ''}" onclick="switchTab('flow')" title="查看本任务在 10 阶段双闸门全链路中的实时流转位置与回炉闭环图">
         🗺️ 流转图
       </button>
       <button type="button" class="step-logs-btn ${activeStage === 'logs' ? 'selected' : ''}" onclick="switchTab('logs')" title="查看全流程阶段执行记录与审计事件流">
@@ -1121,10 +1168,32 @@ function renderDetail() {
     : `$${Number(budget.spent_usd || 0).toFixed(3)}`;
   const costTip = `费用 $${Number(budget.spent_usd || 0).toFixed(3)} / ${budget.limit_usd > 0 ? '$' + Number(budget.limit_usd).toFixed(2) : '总预算不限'}${curStageEngText}${curStageCapText}`;
 
+  const boundRepos = Array.isArray(d.bound_repos) ? d.bound_repos : [];
+  const targetProjects = (Array.isArray(d.target_projects) && d.target_projects.length)
+    ? d.target_projects
+    : [t.project];
+  const availableProjects = (Array.isArray(d.available_projects) && d.available_projects.length)
+    ? d.available_projects
+    : (state.health?.projects?.length ? state.health.projects : targetProjects);
+  const releasedSlots = Array.isArray(t.extra_context?.released_repo_slots) && t.extra_context.released_repo_slots.length
+    ? t.extra_context.released_repo_slots.join(', ')
+    : (t.extra_context?.released_repo_slot || '');
+  let repoMetaHtml = '';
+  if (boundRepos.length > 1 && t.repo_slot) {
+    repoMetaHtml = boundRepos.map(b => `${esc(b.project)}/<code>${esc(b.repo_slot)}</code>`).join(' + ');
+  } else if (t.repo_slot) {
+    repoMetaHtml = `${esc(t.project)} / <code>${esc(t.repo_slot)}</code>`;
+  } else if (t.status === 'DELIVERED' || t.status === 'CANCELLED') {
+    repoMetaHtml = `${targetProjects.map(p => esc(p)).join(' + ')} / <span class="muted-sm">${releasedSlots ? esc(releasedSlots) + ' (已释放)' : '已释放'}</span>`;
+  } else {
+    const refSlot = t.extra_context?.readonly_ref_slot ? `参考:${esc(t.extra_context.readonly_ref_slot)} · ` : '';
+    repoMetaHtml = `${targetProjects.map(p => esc(p)).join(' + ')} / <span class="muted-sm">${refSlot}免锁只读 · 待编码锁仓</span>`;
+  }
+
   const metaHtml = `
     <div class="meta-line">
       <span>禅道 <a href="${esc(t.zentao_url)}" target="_blank">${esc(t.item_type)}-${esc(t.zentao_id)}</a></span>
-      <span>${esc(t.project)}${t.repo_slot ? ` / <code>${esc(t.repo_slot)}</code>` : ' / 未分配'}</span>
+      <span>${repoMetaHtml}</span>
       ${t.branch_name
         ? `<span>分支 <code class="meta-code" data-copy="${esc(t.branch_name)}" onclick="copyText(this.dataset.copy, '已复制分支名')" title="${esc('点击复制分支名：' + t.branch_name)}">${esc(t.branch_name)}</code></span>`
         : '<span>分支 <code>-</code></span>'}
@@ -1202,7 +1271,7 @@ function renderDetail() {
       <strong style="color:#92400e;">⚠️ 跨单改同文件冲突预警（仅提醒不阻断，建议留意合并顺序）</strong>
       <div style="margin-top:6px;font-size:13px;">
         ${conflicts.map(c =>
-          `<div>• 与任务 <strong>#${esc(c.zentao_id)}</strong>（${esc(STATUS_LABEL[c.status] || c.status)}，${esc(c.title)}）重叠文件：<code>${(c.overlap_files || []).map(esc).join(', ')}</code></div>`
+          `<div>• 与任务 <strong>#${esc(c.zentao_id)}</strong>（${esc(c.status_label || STATUS_LABEL[c.status] || c.status)}，${esc(c.title)}）重叠文件：<code>${(c.overlap_files || []).map(esc).join(', ')}</code></div>`
         ).join('')}
       </div>
     </div>
@@ -1414,7 +1483,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         ${renderModuleRunBar('intake', '接单与锁仓', true)}
         <div class="meta-grid" style="margin:8px 0 0;">
           <div><strong>禅道单据：</strong><a href="${esc(t.zentao_url)}" target="_blank">${esc(t.item_type)}-${esc(t.zentao_id)}</a>（${esc(t.title)}）</div>
-          <div><strong>分配独立仓库：</strong><code>${esc(t.repo_slot || '未分配')}</code>${t.repo_path ? ` · <code>${esc(t.repo_path)}</code>` : ''}</div>
+          <div><strong>分配独立仓库：</strong><code>${esc(t.repo_slot || (t.extra_context?.released_repo_slot ? t.extra_context.released_repo_slot + ' (已释放)' : '未分配'))}</code>${t.repo_path ? ` · <code>${esc(t.repo_path)}</code>` : ''}</div>
           <div><strong>目标开发分支：</strong><code>${esc(t.branch_name || '-')}</code></div>
           <div><strong>产物归档目录：</strong><code>${esc(t.workspace_dir || '-')}</code></div>
           ${t.user_notes ? `<div style="grid-column:1 / -1;"><strong>录单补充口径：</strong>${esc(t.user_notes)}</div>` : ''}
@@ -1489,7 +1558,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const isAnalyzing = t.status === 'ANALYZING' || (t.is_running && t.current_stage === 'analyze');
     const currentPlan = state.planDraftText !== null ? state.planDraftText : (art.plan_md || '');
     const planMsgs = messages.filter(m => m.stage === 'analyze').slice();
-    if (state.pendingUserMessage && !planMsgs.some(m => m.role === 'user' && m.content === state.pendingUserMessage.content)) {
+    if (state.pendingUserMessage && !isPendingPlanMessageSaved(planMsgs, state.pendingUserMessage)) {
       planMsgs.push(state.pendingUserMessage);
     }
     const productQaHtml = renderProductQASection(t, d.product_inquiry, currentPlan, pastGateA);
@@ -1539,10 +1608,11 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         roundCounterBySid[effSid] = (roundCounterBySid[effSid] || 0) + 1;
         roundTag = ` · 第 ${sIdx} 次会话 第 ${roundCounterBySid[effSid]} 轮`;
       }
+      const displayContent = m.role === 'user' ? cleanChatUserDisplayMarkdown(m.content) : m.content;
       return `${dividerHtml}
         <div class="chat-msg ${m.role === 'user' ? 'user' : 'assistant'}">
           <div class="chat-meta">${m.role === 'user' ? '你' : 'AI 方案代理'}${roundTag} · ${esc(m.created_at || '刚刚')}</div>
-          <div class="md-body md-compact">${renderMarkdown(m.content)}</div>
+          <div class="md-body md-compact">${renderMarkdown(displayContent)}</div>
         </div>
       `;
     }).join('') : '<div class="hint">尚无讨论记录。方案生成后可直接在这里回复待确认项、贴图或提出修改意见。</div>';
@@ -1617,10 +1687,29 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
       ${showGateA ? `
       <div class="gate-banner">
         <h3>🛑 闸门 A：确认方案无误后放行编码</h3>
+        <div style="margin-bottom:8px;padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:#fff;">
+          <div style="font-size:12px;font-weight:600;margin-bottom:5px;">
+            📦 本次编码目标仓库 <span class="muted-sm" style="font-weight:400;">（已按 AI 方案自动勾选；可多选跨多个仓库协同修改、统一构建与合并提 MR）</span>
+          </div>
+          <div class="row" style="gap:12px;flex-wrap:wrap;">
+            ${availableProjects.map(p => {
+              const checked = targetProjects.includes(p);
+              const poolStats = state.repos.filter(r => r.project === p);
+              const cleanFree = poolStats.filter(r => r.exists && !r.lock_task_id && r.is_clean).length;
+              return `
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;padding:2px 6px;border-radius:4px;background:${checked ? 'rgba(37,99,235,0.08)' : 'transparent'};">
+                  <input type="checkbox" class="gate-a-proj-cb" value="${esc(p)}" ${checked ? 'checked' : ''} />
+                  <code>${esc(p)}</code>
+                  <span class="muted-sm">(${cleanFree}/${poolStats.length} 空闲)</span>
+                </label>
+              `;
+            }).join('')}
+          </div>
+        </div>
         <div class="row" style="margin-bottom:8px;flex-wrap:wrap;">
           <div style="min-width:150px;">
             <label style="font-size:12px;font-weight:600;display:block;margin-bottom:3px;">编码阶段 AI 引擎</label>
-            <select id="gateAImplEngine">
+            <select id="gateAImplEngine" onchange="onGateAEngineChange()">
               ${['claude', 'agy', 'codex', 'mock'].map(eng => {
                 const curEng = (budget.stage_budgets?.implement?.engine) || 'claude';
                 return `<option value="${eng}" ${curEng === eng ? 'selected' : ''}>${eng}</option>`;
@@ -1629,7 +1718,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           </div>
           <div style="min-width:160px;">
             <label style="font-size:12px;font-weight:600;display:block;margin-bottom:3px;">编码模型（留空默认）</label>
-            <input type="text" id="gateAImplModel" value="${esc(budget.stage_budgets?.implement?.model || '')}" placeholder="留空按引擎默认" />
+            <input type="text" id="gateAImplModel" value="${esc(isIncompatibleModelForEngine(budget.stage_budgets?.implement?.engine || 'claude', budget.stage_budgets?.implement?.model || '') ? '' : (budget.stage_budgets?.implement?.model || ''))}" placeholder="留空按引擎默认" />
           </div>
           <div class="flex-1" style="min-width:200px;">
             <label style="font-size:12px;font-weight:600;display:block;margin-bottom:3px;">本次自测模式</label>
@@ -1788,13 +1877,40 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
   } else if (activeStage === 'draft_mr') {
     const showGateB = t.status === 'WAIT_MR_APPROVAL' || (t.status === 'FAILED' && t.current_stage === 'deliver');
     const suggested = new Set(draft.suggested_files || []);
-    const fileChecks = files.length ? files.map(f => `
-      <label class="file-row">
-        <input type="checkbox" class="mr-file-cb" value="${esc(f.path)}" ${suggested.size === 0 || suggested.has(f.path) ? 'checked' : ''} />
-        <span style="color:var(--primary);min-width:24px;">${esc(f.status)}</span>
-        <span>${esc(f.path)}</span>
-      </label>
-    `).join('') : '<div class="hint">当前仓库没有未提交变更文件</div>';
+    const isMultiRepoFiles = boundRepos.length > 1 || files.some(f => String(f.path || '').includes('::'));
+    let fileChecks = '<div class="hint">当前仓库没有未提交变更文件</div>';
+    if (files.length) {
+      if (!isMultiRepoFiles) {
+        fileChecks = files.map(f => `
+          <label class="file-row">
+            <input type="checkbox" class="mr-file-cb" value="${esc(f.path)}" ${suggested.size === 0 || suggested.has(f.path) ? 'checked' : ''} />
+            <span style="color:var(--primary);min-width:24px;">${esc(f.status)}</span>
+            <span>${esc(f.rel_path || f.path)}</span>
+          </label>
+        `).join('');
+      } else {
+        const bySlot = new Map();
+        for (const f of files) {
+          const grpKey = f.repo_slot ? `${f.project || ''} (${f.repo_slot})` : '默认仓库';
+          if (!bySlot.has(grpKey)) bySlot.set(grpKey, []);
+          bySlot.get(grpKey).push(f);
+        }
+        fileChecks = Array.from(bySlot.entries()).map(([grpTitle, grpFiles]) => `
+          <div style="margin-bottom:8px;">
+            <div style="font-size:12px;font-weight:600;color:var(--primary);padding:3px 4px;border-bottom:1px dashed var(--border);margin-bottom:4px;">
+              📦 ${esc(grpTitle)}（${grpFiles.length} 个文件）
+            </div>
+            ${grpFiles.map(f => `
+              <label class="file-row">
+                <input type="checkbox" class="mr-file-cb" value="${esc(f.path)}" ${suggested.size === 0 || suggested.has(f.path) ? 'checked' : ''} />
+                <span style="color:var(--primary);min-width:24px;">${esc(f.status)}</span>
+                <span>${esc(f.rel_path || f.path)}</span>
+              </label>
+            `).join('')}
+          </div>
+        `).join('');
+      }
+    }
 
     const deliveredBadge = isDelivered ? '<span class="status-badge st-DELIVERED">✓ 已交付</span>' : '';
     // 只有「带禅道备注的交付真正执行成功过」才默认不勾；交付失败时 deliver_result 也会落盘，不能据此判断
@@ -1943,6 +2059,10 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         }
       </div>
     `;
+  } else if (activeStage === 'release') {
+    tabBody = typeof renderTaskReleaseStageHtml === 'function'
+      ? renderTaskReleaseStageHtml(t, d)
+      : '<div class="section-card"><div class="hint">上线模块加载中...</div></div>';
   } else if (activeStage === 'flow') {
     tabBody = renderPipelineFlowPanelHtml(d, { isFullPage: false });
   } else if (activeStage === 'logs') {
@@ -2025,6 +2145,11 @@ function parseLocalTs(s) {
   if (!s) return null;
   const ms = new Date(String(s).replace(' ', 'T')).getTime();
   return Number.isFinite(ms) ? ms : null;
+}
+
+function formatLocalDateTime(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function renderSelftestProgress(task, prog, isLive) {
@@ -2279,7 +2404,7 @@ function fetchNextAdbFrame(taskId, onceOnly = false) {
     if (state.selectedTaskId !== taskId) return;
     state.adbFrameUrl = frameUrl;
     state.adbError = '';
-    state.adbLastUpdated = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    state.adbLastUpdated = formatLocalDateTime(new Date());
     updateLiveVisualDom(taskId);
     if (!onceOnly && state.adbStreaming && !document.hidden) {
       state.adbTimer = setTimeout(() => fetchNextAdbFrame(taskId, false), 1500);
@@ -2302,7 +2427,7 @@ function fmtRelativeSec(mtimeSec) {
   if (diff < 60) return `${diff}秒前`;
   if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
   const d = new Date(Number(mtimeSec) * 1000);
-  return d.toLocaleTimeString('zh-CN', { hour12: false });
+  return formatLocalDateTime(d);
 }
 
 function updateLiveVisualDom(taskId) {
@@ -3307,7 +3432,7 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
   const allNodes = [
     'G_entry', 'S_intake', 'S_clarify', 'S_analyze', 'G_gateA', 'B_chat', 'B_pqa',
     'S_implement', 'S_build_test', 'S_selftest', 'G_manual_self', 'S_review', 'G_rev_dec',
-    'S_draft_mr', 'G_gateB', 'S_deliver', 'B_mr_watch', 'B_mr_triage', 'B_mr_pqa', 'B_mr_reply',
+    'S_draft_mr', 'G_gateB', 'S_deliver', 'S_release', 'B_mr_watch', 'B_mr_triage', 'B_mr_pqa', 'B_mr_reply',
   ];
   allNodes.forEach(n => setCls(n, 'stIdle'));
 
@@ -3403,6 +3528,7 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
     '  B_mr_triage -- "需问产品项" --> B_mr_pqa["钉钉问产品确认口径"]',
     '  B_mr_pqa --> B_mr_triage',
     '  B_mr_triage -- "合并修复待改项 (Fresh Context, 停闸门B)" --> S_implement',
+    `  S_deliver -- "测试通过 (@提master / 手动触发)" --> S_release["10.上线 (release)\\n生产SQL核验提ODC · Master去Draft指组长${stageStats('release')}"]`,
     '',
     classLines,
   ].join('\n');
@@ -3418,7 +3544,7 @@ function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
       <option value="__blueprint__" ${state.flowBlueprintOnly || !t ? 'selected' : ''}>纯净标准全景图（不叠加具体任务）</option>
       ${(state.tasks || []).map(item => `
         <option value="${item.id}" ${(!state.flowBlueprintOnly && t && item.id === t.id) ? 'selected' : ''}>
-          叠加实时进度：#${esc(item.zentao_id)} [${esc(STATUS_LABEL[item.status] || item.status)}] ${esc((item.title || '').slice(0, 26))}
+          叠加实时进度：#${esc(item.zentao_id)} [${esc(taskStatusLabel(item))}] ${esc((item.title || '').slice(0, 26))}
         </option>
       `).join('')}
     </select>
@@ -3443,8 +3569,8 @@ function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
     <div class="${isFullPage ? 'flowmap-shell' : 'section-card'}">
       <div class="flowmap-toolbar">
         <div class="row" style="gap:8px;">
-          <strong style="font-size:14.5px;">🗺️ mt-pipeline 研发任务全生命周期流转图（9 阶段 · 双人工闸门 · 4 大自动闭环）</strong>
-          ${t ? `<span class="status-badge st-${esc(t.status)}">当前叠加：#${esc(t.zentao_id)} · ${esc(STATUS_LABEL[t.status] || t.status)}</span>` : '<span class="muted-sm">标准流程蓝图</span>'}
+          <strong style="font-size:14.5px;">🗺️ mt-pipeline 研发任务全生命周期流转图（10 阶段 · 双人工闸门 · 5 大自动闭环）</strong>
+          ${t ? `<span class="status-badge ${taskStatusBadgeClass(t)}">当前叠加：#${esc(t.zentao_id)} · ${esc(taskStatusLabel(t))}</span>` : '<span class="muted-sm">标准流程蓝图</span>'}
         </div>
         <div class="row" style="gap:6px;">
           ${taskSelectorHtml}
@@ -3465,7 +3591,7 @@ function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
         <span><i class="flow-dot wait"></i>人工闸门 / 待你决策</span>
         <span><i class="flow-dot fail"></i>中断阻塞</span>
         <span><i class="flow-dot idle"></i>尚未到达</span>
-        ${t ? '<span style="margin-left:auto;color:var(--primary);font-weight:500;">💡 点击图中任意「1.接单 ～ 9.交付」框可直接跳到该节点详情</span>' : ''}
+        ${t ? '<span style="margin-left:auto;color:var(--primary);font-weight:500;">💡 点击图中任意「1.接单 ～ 10.上线」框可直接跳到该节点详情</span>' : ''}
       </div>
 
       <div class="flowmap-canvas">
@@ -3523,7 +3649,7 @@ function mountPipelineFlowCanvas(rootEl, detail) {
   const bindStageClicks = (container) => {
     container.querySelectorAll('g.node').forEach(g => {
       const idAttr = g.id || '';
-      const m = idAttr.match(/S_(intake|clarify|analyze|implement|build_test|selftest|review|draft_mr|deliver)\b/);
+      const m = idAttr.match(/S_(intake|clarify|analyze|implement|build_test|selftest|review|draft_mr|deliver|release)\b/);
       if (m && m[1]) {
         const stKey = m[1];
         g.classList.add('clickable-stage');
@@ -3758,7 +3884,7 @@ function renderInboxTable() {
           <th style="width:34px;"><input type="checkbox" id="inboxSelectAll" onchange="toggleInboxSelectAll(this.checked)" /></th>
           <th style="width:110px;">类型 / 编号</th>
           <th>标题与信息</th>
-          <th style="width:145px;">目标项目</th>
+          <th style="width:155px;">目标仓库</th>
           <th style="width:130px;">自测模式</th>
           <th style="width:170px;">操作</th>
         </tr>
@@ -3766,9 +3892,6 @@ function renderInboxTable() {
       <tbody>
         ${items.map(it => {
           const rowKey = `${it.item_type}_${it.zentao_id}`;
-          const projOpts = projects.map(p =>
-            `<option value="${esc(p)}" ${p === it.suggested_project ? 'selected' : ''}>${esc(p)}</option>`
-          ).join('');
           const actionCell = it.in_pipeline
             ? `<button class="mini-btn" onclick="jumpToPipelineTask(${it.pipeline_task_id})">查看流水台 #${it.pipeline_task_id} (${esc(STATUS_LABEL[it.pipeline_status] || it.pipeline_status)})</button>`
             : `<div class="row" style="gap:5px;">
@@ -3795,8 +3918,9 @@ function renderInboxTable() {
                   状态: ${esc(it.status || '-')} · 发起: ${esc(it.opened_by || '-')}${it.deadline ? ' · 截止: ' + esc(it.deadline) : ''}
                 </div>
               </td>
-              <td>
-                <select id="inbox_proj_${esc(rowKey)}" ${it.in_pipeline ? 'disabled' : ''}>${projOpts}</select>
+              <td title="接单阶段免锁只读，AI 在 3.方案 核实代码后自动确定需修改的 1~N 个仓库（闸门 A 可随时勾选调整）">
+                <div style="font-size:12px;font-weight:600;color:var(--primary);">🤖 分析自动识别</div>
+                <div class="muted-sm" style="margin-top:2px;">初判: <code>${esc(it.suggested_project || 'trade_cloud')}</code></div>
               </td>
               <td>
                 <select id="inbox_mode_${esc(rowKey)}" ${it.in_pipeline ? 'disabled' : ''}>
@@ -3856,13 +3980,12 @@ function prefillCreateFromInbox(itemType, zentaoId) {
 async function enqueueSingleInbox(itemType, zentaoId) {
   const it = findInboxItem(itemType, zentaoId);
   const rowKey = `${itemType}_${zentaoId}`;
-  const project = document.getElementById(`inbox_proj_${rowKey}`)?.value || it?.suggested_project || 'trade_cloud';
   const selftest_mode = document.getElementById(`inbox_mode_${rowKey}`)?.value || 'auto_local';
   try {
     const res = await api('/api/zentao/inbox/enqueue', {
       method: 'POST',
       body: JSON.stringify({
-        items: [{ zentao_id: zentaoId, item_type: itemType, title: it?.title || null, project, selftest_mode }],
+        items: [{ zentao_id: zentaoId, item_type: itemType, title: it?.title || null, project: null, selftest_mode }],
         auto_start: true,
       }),
     });
@@ -3897,7 +4020,7 @@ async function batchEnqueueInbox() {
       zentao_id: zentaoId,
       item_type: itemType,
       title: it?.title || null,
-      project: document.getElementById(`inbox_proj_${rowKey}`)?.value || it?.suggested_project || 'trade_cloud',
+      project: null,
       selftest_mode: document.getElementById(`inbox_mode_${rowKey}`)?.value || 'auto_local',
     };
   });
@@ -4211,12 +4334,36 @@ function removeSlotImage(slotKey, idx) {
   refreshSlotImageUi(slotKey);
 }
 
-document.addEventListener('click', (e) => {
-  if (e.target && e.target.tagName === 'IMG' && e.target.closest('.md-body')) {
-    const src = e.target.getAttribute('src');
-    if (src) window.open(src, '_blank');
+function cleanChatUserDisplayMarkdown(content) {
+  return String(content || '')
+    .replace(/^### 附带图片（共 \d+ 张，请使用 Read 工具查看本地图片路径中的截图内容）\r?\n+/gm, '')
+    .replace(/^\s*-\s*本地图片路径：`[^`\r\n]+`\r?\n?/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function isPendingPlanMessageSaved(messages, pending) {
+  if (!pending) return false;
+  const analyzeMsgs = (messages || []).filter(m => !m.stage || m.stage === 'analyze');
+  if (
+    Number.isFinite(pending.baselineMaxId)
+    && analyzeMsgs.some(m => m.role === 'user' && Number(m.id || 0) > pending.baselineMaxId)
+  ) {
+    return true;
   }
-});
+  if (Number.isFinite(pending.baselineCount) && analyzeMsgs.length > pending.baselineCount) {
+    return true;
+  }
+  return analyzeMsgs.some(m => {
+    if (m.role !== 'user') return false;
+    const c = String(m.content || '');
+    if (c === pending.content || cleanChatUserDisplayMarkdown(c) === pending.content) return true;
+    if (pending.imageNames?.length && pending.imageNames.every(fn => c.includes(fn))) {
+      return !pending.rawText || c.includes(pending.rawText);
+    }
+    return false;
+  });
+}
 
 async function chatPlan(taskId, freshSession) {
   const msg = (document.getElementById('planChatInput')?.value || getComposerDraft('planChat')).trim();
@@ -4227,8 +4374,19 @@ async function chatPlan(taskId, freshSession) {
   if (images.length) {
     optimisticParts.push(images.map(im => `![${im.filename}](${im.url})`).join('\n\n'));
   }
-  // 乐观保留用户刚发出的消息与图片，绝不让输入“瞬间蒸发”
-  state.pendingUserMessage = { role: 'user', content: optimisticParts.join('\n\n'), created_at: '刚刚发送' };
+  const prevAnalyzeMsgs = (state.selectedDetail?.messages || []).filter(m => m.stage === 'analyze');
+  const baselineMaxId = prevAnalyzeMsgs.reduce((mx, m) => Math.max(mx, Number(m.id || 0)), 0);
+  // 乐观保留用户刚发出的消息与图片，绝不让输入“瞬间蒸发”；记录发送前消息水位以便带图落库后精准消除占位
+  state.pendingUserMessage = {
+    role: 'user',
+    stage: 'analyze',
+    content: optimisticParts.join('\n\n'),
+    rawText: msg,
+    imageNames: images.map(im => im.filename),
+    baselineMaxId,
+    baselineCount: prevAnalyzeMsgs.length,
+    created_at: '刚刚发送',
+  };
   state.composerDrafts.planChat = '';
   state.composerImages.planChat = [];
   state.pqaDraft = null;
@@ -4277,6 +4435,14 @@ async function approvePlan(taskId) {
   const test_command = document.getElementById('gateATestCmd')?.value ?? null;
   const implement_engine = document.getElementById('gateAImplEngine')?.value || null;
   const implement_model = document.getElementById('gateAImplModel')?.value ?? null;
+  const projBoxes = Array.from(document.querySelectorAll('.gate-a-proj-cb'));
+  const target_projects = projBoxes.length
+    ? projBoxes.filter(cb => cb.checked).map(cb => cb.value)
+    : null;
+  if (projBoxes.length && (!target_projects || !target_projects.length)) {
+    alert('请至少勾选 1 个本次编码需修改的目标仓库');
+    return;
+  }
   const allow_external_api = Boolean(document.getElementById('gateAAllowExtApi')?.checked);
   const external_api_whitelist = (document.getElementById('gateAExtApiWhitelist')?.value || '').trim();
   if (allow_external_api && !external_api_whitelist) {
@@ -4294,6 +4460,7 @@ async function approvePlan(taskId) {
         test_command,
         implement_engine,
         implement_model,
+        target_projects,
         allow_external_api,
         external_api_whitelist: allow_external_api ? external_api_whitelist : '',
       }),
@@ -4353,32 +4520,42 @@ async function pollMrWatch(taskId) {
 }
 
 async function triggerMasterRelease(taskId, dryRun) {
-  if (!dryRun && !confirm('确认自动检查/合入 master 冲突、提交生产 ODC SQL 工单（若无 SQL 则跳过），并将 Master MR 去 Draft 指派组长？')) {
-    return;
+  const selEl = document.getElementById(`relTaskStrategySelect-${taskId}`);
+  const strategyOverride = selEl ? selEl.value : '';
+  if (!dryRun) {
+    const stratTip = strategyOverride === 'AUTO'
+      ? '【强制立即执行 SQL】'
+      : strategyOverride === 'TIMER'
+        ? '【强制晚上 22:00 定时执行 SQL】'
+        : '【自动按生产库核验与表行数判定立即 / 22:00 定时】';
+    if (!confirm(`确认执行 10.上线 自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• 生产 SQL & ODC 工单：${stratTip}\n• GitLab Master MR：去掉 Draft 并指派组长 wupy`)) {
+      return;
+    }
   }
   const box = document.getElementById(`masterReleaseResultBox-${taskId}`);
   if (box) {
     box.style.display = 'block';
-    box.innerHTML = `<div class="hint">${dryRun ? '正在只读预检 Master MR 与生产 SQL 风险...' : '正在执行冲突检查、ODC 提单与 Master MR 转正...'}</div>`;
+    box.style.borderColor = '#cbd5e1';
+    box.innerHTML = `<div class="hint">${dryRun ? '正在只读核验 Master MR、亿品/梦旋生产库 SQL 执行状态与 ODC 工单...' : '正在执行冲突检查、ODC 提单与 Master MR 转正...'}</div>`;
   }
   try {
     const res = await api(`/api/tasks/${taskId}/master-release`, {
       method: 'POST',
-      body: JSON.stringify({ dry_run: Boolean(dryRun), notify_control_group: !dryRun }),
+      body: JSON.stringify({
+        dry_run: Boolean(dryRun),
+        strategy_override: strategyOverride,
+        notify_control_group: !dryRun,
+      }),
     });
-    toast(res.ok ? (dryRun ? 'Master 上线预检完成' : 'Master 上线自动化执行完成') : '需人工介入，请看详情卡片');
-    if (box) {
-      box.style.display = 'block';
-      box.style.borderColor = res.ok ? '#16a34a' : '#d97706';
-      box.innerHTML = `<div class="md-body">${renderMarkdown(res.markdown || '')}</div>`;
-    }
+    toast(res.ok ? (dryRun ? '10.上线 只读预检完成' : '10.上线 自动化执行完成') : '需人工介入，请查看上线报告');
+    await Promise.all([reloadSelectedDetail(true), loadTasks()]);
   } catch (e) {
     if (box) {
       box.style.display = 'block';
       box.style.borderColor = '#dc2626';
       box.innerHTML = `<div class="hint" style="color:var(--danger);">执行异常：${esc(e.message)}</div>`;
     }
-    alert('Master 上线操作失败：' + e.message);
+    alert('10.上线 操作失败：' + e.message);
   }
 }
 
@@ -5078,14 +5255,11 @@ function renderMrWatchSection(t, mw, mrInq, art) {
         <span>🔁 GitLab MR 评审意见闭环（核实分流 · 问产品 · 回复解决 · 合并修复）</span>
         <div class="row" style="gap:6px;flex-wrap:wrap;">
           ${triageNeedsSync ? `<button class="mini-btn" onclick="syncMrWatchTriage(${t.id})">同步解析核实结论</button>` : ''}
-          <button class="mini-btn" onclick="openMasterReleaseForTask('${esc(t.zentao_id)}', true)" title="跳转到顶部『🚀 Master 上线』页签并带入当前单号预检">🚀 去 Master 上线台 ↗</button>
-          <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, true)">🔎 预检 Master</button>
-          <button class="mini-btn" style="background:#0f766e;color:#fff;border-color:#0f766e;" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">🚀 提 Master & SQL</button>
           <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="pollMrWatch(${t.id})">立即拉取评审评论</button>
           <button class="mini-btn" onclick="toggleMrWatch(${t.id}, ${mw?.enabled ? 'false' : 'true'})">${mw?.enabled ? '暂停监听' : '开启监听'}</button>
+          <button class="mini-btn" onclick="switchTab('release')" title="前往 10.上线 阶段核验生产 SQL、提 ODC 工单并转正 Master MR">前往 10.上线 →</button>
         </div>
       </h4>
-      <div id="masterReleaseResultBox-${t.id}" style="display:none;margin-bottom:10px;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;"></div>
       <div class="hint" style="margin-bottom:8px;">
         监听状态：<strong>${mw?.enabled ? '运行中' : '已暂停/未登记'}</strong>
         · 已修复轮次：<code>${mw?.fix_rounds || 0} / ${mwMaxRetries}</code>
@@ -5178,12 +5352,182 @@ function renderMrWatchSection(t, mw, mrInq, art) {
 
 const BUDGET_STAGE_ORDER = ['clarify', 'analyze', 'implement', 'selftest', 'review', 'draft_mr'];
 
+function isIncompatibleModelForEngine(eng, modelStr) {
+  const s = (modelStr || '').trim();
+  if (!s || eng === 'agy') return false;
+  return /^Gemini\b/i.test(s) || /\s+\((?:None|Low|Medium|High|XHigh|Max|Carbon|Neon)\)\s*$/i.test(s);
+}
+
+function agyModelHasEmbeddedEffort(modelVal) {
+  const s = (modelVal || '').trim();
+  if (!s) return false;
+  return /(?:-(?:none|low|medium|high|xhigh|max)|\(\s*(?:none|low|medium|high|xhigh|max)\s*\))$/i.test(s);
+}
+
+function findCatalogModel(eng, modelVal) {
+  const s = (modelVal || '').trim();
+  if (!s) return null;
+  const list = state.engineModels?.[eng]?.models || [];
+  return list.find(m => m.id === s || m.name === s) || null;
+}
+
+function initBudgetModalDrafts(sMap) {
+  const drafts = {};
+  BUDGET_STAGE_ORDER.forEach(st => {
+    const info = sMap[st] || {};
+    const defEng = info.default_engine || 'claude';
+    const curEng = info.engine || defEng;
+    drafts[st] = {
+      [defEng]: {
+        model: info.default_model || '',
+        effort: info.default_effort || '',
+      },
+    };
+    if (!isIncompatibleModelForEngine(curEng, info.model || '')) {
+      drafts[st][curEng] = {
+        model: info.model || '',
+        effort: info.effort || '',
+      };
+    }
+  });
+  state.budgetModalDrafts = drafts;
+}
+
+function rememberBudgetStageEngineChoice(st) {
+  const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
+  const mod = (document.getElementById(`bg_stage_mod_${st}`)?.value || '').trim();
+  const effEl = document.getElementById(`bg_stage_eff_${st}`);
+  const eff = effEl ? (effEl.dataset.inited === '1' ? (effEl.dataset.cur ?? '') : (effEl.value || '')) : '';
+  if (!state.budgetModalDrafts) state.budgetModalDrafts = {};
+  if (!state.budgetModalDrafts[st]) state.budgetModalDrafts[st] = {};
+  if (!isIncompatibleModelForEngine(eng, mod)) {
+    state.budgetModalDrafts[st][eng] = { model: mod, effort: eff };
+  }
+}
+
+function refreshBudgetRowOverriddenTag(st) {
+  const tag = document.getElementById(`bg_stage_ov_tag_${st}`);
+  if (!tag) return;
+  const info = state.selectedDetail?.budget?.stage_budgets?.[st] || {};
+  const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
+  const mod = (document.getElementById(`bg_stage_mod_${st}`)?.value || '').trim();
+  const effEl = document.getElementById(`bg_stage_eff_${st}`);
+  const eff = effEl ? (effEl.dataset.inited === '1' ? (effEl.dataset.cur ?? '') : (effEl.dataset.cur || '')) : '';
+  const usd = Number(document.getElementById(`bg_stage_usd_${st}`)?.value ?? 0);
+  const tc = Number(document.getElementById(`bg_stage_tools_${st}`)?.value ?? 0);
+  const isOv = (
+    eng !== (info.default_engine || 'claude')
+    || mod !== (info.default_model || '')
+    || eff !== (info.default_effort || '')
+    || (Number.isFinite(usd) && Math.abs(usd - Number(info.default_usd || 0)) > 1e-6)
+    || (Number.isFinite(tc) && Math.floor(tc) !== Number(info.default_tool_calls || 0))
+  );
+  tag.style.display = isOv ? 'inline-block' : 'none';
+}
+
+function closeAllBudgetModelMenus(exceptStage) {
+  document.querySelectorAll('.model-combo-menu.open').forEach(el => {
+    if (exceptStage && el.id === `bg_stage_menu_${exceptStage}`) return;
+    el.classList.remove('open', 'drop-up');
+  });
+}
+
+function renderBudgetModelMenu(st) {
+  const menu = document.getElementById(`bg_stage_menu_${st}`);
+  if (!menu) return;
+  const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
+  const curMod = (document.getElementById(`bg_stage_mod_${st}`)?.value || '').trim();
+  const info = state.selectedDetail?.budget?.stage_budgets?.[st] || {};
+  const defEng = info.default_engine || 'claude';
+  const defModLabel = (eng === defEng && info.default_model)
+    ? `默认：${info.default_model}`
+    : '留空：按引擎默认模型';
+  const models = state.engineModels?.[eng]?.models || [];
+  let html = `
+    <div class="model-combo-item ${curMod === '' ? 'active' : ''}" data-stage="${esc(st)}" data-model-id="">
+      <span class="mci-id">（${esc(defModLabel)}）</span>
+    </div>
+  `;
+  if (!models.length) {
+    html += `<div class="muted-sm" style="padding:5px 8px;">当前引擎暂无候选列表，可直接手填模型名</div>`;
+  } else {
+    html += models.map(m => {
+      const active = (curMod === m.id || (m.name && curMod === m.name));
+      const showSub = m.name && m.name !== m.id;
+      return `
+        <div class="model-combo-item ${active ? 'active' : ''}" data-stage="${esc(st)}" data-model-id="${esc(m.id)}">
+          <span class="mci-id">${esc(m.id)}</span>
+          ${showSub ? `<span class="mci-sub">${esc(m.name)}</span>` : ''}
+        </div>
+      `;
+    }).join('');
+  }
+  menu.innerHTML = html;
+}
+
+function toggleBudgetModelMenu(ev, st) {
+  if (ev) ev.stopPropagation();
+  const menu = document.getElementById(`bg_stage_menu_${st}`);
+  if (!menu) return;
+  const willOpen = !menu.classList.contains('open');
+  closeAllBudgetModelMenus(st);
+  if (!willOpen) {
+    menu.classList.remove('open', 'drop-up');
+    return;
+  }
+  renderBudgetModelMenu(st);
+  const combo = document.getElementById(`bg_stage_combo_${st}`);
+  const modal = document.querySelector('#budgetModal .modal');
+  if (combo && modal) {
+    const cRect = combo.getBoundingClientRect();
+    const mRect = modal.getBoundingClientRect();
+    if (mRect.bottom - cRect.bottom < 210 && cRect.top - mRect.top > 180) {
+      menu.classList.add('drop-up');
+    } else {
+      menu.classList.remove('drop-up');
+    }
+  }
+  menu.classList.add('open');
+}
+
+function pickBudgetModelOption(st, modelId) {
+  const modInput = document.getElementById(`bg_stage_mod_${st}`);
+  if (modInput) modInput.value = modelId || '';
+  closeAllBudgetModelMenus();
+  onBudgetStageModelChange(st);
+}
+
+function onBudgetStageModelInput(st) {
+  const menu = document.getElementById(`bg_stage_menu_${st}`);
+  if (menu && menu.classList.contains('open')) {
+    renderBudgetModelMenu(st);
+  }
+  refreshBudgetRowModelOptions(st, false, true);
+  rememberBudgetStageEngineChoice(st);
+}
+
+function onBudgetStageModelChange(st) {
+  refreshBudgetRowModelOptions(st, false, true);
+  rememberBudgetStageEngineChoice(st);
+}
+
+function onBudgetStageEffortChange(st) {
+  const sel = document.getElementById(`bg_stage_eff_${st}`);
+  if (sel) {
+    sel.dataset.cur = sel.value || '';
+    sel.dataset.inited = '1';
+  }
+  rememberBudgetStageEngineChoice(st);
+  refreshBudgetRowOverriddenTag(st);
+}
+
 function openBudgetModal(taskId) {
   state.budgetTaskId = taskId;
   const d = state.selectedDetail;
   const t = d?.task;
   const budget = d?.budget || { spent_usd: 0, limit_usd: 0, default_limit_usd: 8, stage_budgets: {} };
   const sMap = budget.stage_budgets || {};
+  initBudgetModalDrafts(sMap);
   const titleEl = document.getElementById('budgetModalTitle');
   if (titleEl) {
     titleEl.textContent = t ? `调整 AI 引擎与预算 · #${t.zentao_id}` : `调整 AI 引擎与预算 · 任务 #${taskId}`;
@@ -5201,34 +5545,40 @@ function openBudgetModal(taskId) {
       default_tool_calls: 0,
       overridden: false,
     };
+    const curEng = info.engine || 'claude';
+    const initMod = isIncompatibleModelForEngine(curEng, info.model || '') ? '' : (info.model || '');
     const engOpts = ['claude', 'agy', 'codex', 'mock']
-      .map(e => `<option value="${e}" ${(info.engine || 'claude') === e ? 'selected' : ''}>${e}</option>`)
+      .map(e => `<option value="${e}" ${curEng === e ? 'selected' : ''}>${e}</option>`)
       .join('');
     return `
       <tr title="${esc(meta.desc)}">
         <td>
           <strong>${esc(meta.label)}</strong> <code>${esc(st)}</code>
-          ${info.overridden ? '<span class="pqa-src-tag" style="margin-left:4px;">已定制</span>' : ''}
+          <span id="bg_stage_ov_tag_${esc(st)}" class="pqa-src-tag" style="margin-left:4px;display:${info.overridden ? 'inline-block' : 'none'};">已定制</span>
         </td>
         <td>
           <select id="bg_stage_eng_${esc(st)}" style="width:98px;" onchange="refreshBudgetRowModelOptions('${esc(st)}', true)">${engOpts}</select>
           <div class="muted-sm">默认 ${esc(info.default_engine || 'claude')}</div>
         </td>
         <td>
-          <input type="text" id="bg_stage_mod_${esc(st)}" list="bg_stage_mod_list_${esc(st)}" value="${esc(info.model || '')}" placeholder="留空按默认（可下拉/手填）" style="width:175px;" />
-          <datalist id="bg_stage_mod_list_${esc(st)}"></datalist>
-          <div class="muted-sm">${info.default_model ? '默认 ' + esc(info.default_model) : '默认模型'}</div>
+          <div class="model-combo" id="bg_stage_combo_${esc(st)}">
+            <input type="text" id="bg_stage_mod_${esc(st)}" value="${esc(initMod)}" placeholder="留空按默认（可下拉/手填）" autocomplete="off"
+              oninput="onBudgetStageModelInput('${esc(st)}')" onchange="onBudgetStageModelChange('${esc(st)}')" />
+            <button type="button" class="model-combo-btn" tabindex="-1" title="展开当前引擎全部可选模型" onclick="toggleBudgetModelMenu(event, '${esc(st)}')">▼</button>
+            <div class="model-combo-menu" id="bg_stage_menu_${esc(st)}"></div>
+          </div>
+          <div class="muted-sm" id="bg_stage_mod_hint_${esc(st)}">${info.default_model ? '默认 ' + esc(info.default_model) : '默认模型'}</div>
         </td>
         <td>
-          <select id="bg_stage_eff_${esc(st)}" data-cur="${esc(info.effort || '')}" style="width:92px;"></select>
-          <div class="muted-sm">${info.default_effort ? '默认 ' + esc(info.default_effort) : 'CLI 默认'}</div>
+          <select id="bg_stage_eff_${esc(st)}" data-cur="${esc(info.effort || '')}" data-inited="0" style="width:92px;" onchange="onBudgetStageEffortChange('${esc(st)}')"></select>
+          <div class="muted-sm" id="bg_stage_eff_hint_${esc(st)}">${info.default_effort ? '默认 ' + esc(info.default_effort) : 'CLI 默认'}</div>
         </td>
         <td>
-          <input type="number" step="0.5" min="0" id="bg_stage_usd_${esc(st)}" value="${Number(info.limit_usd || 0)}" style="width:82px;" />
+          <input type="number" step="0.5" min="0" id="bg_stage_usd_${esc(st)}" value="${Number(info.limit_usd || 0)}" style="width:82px;" oninput="refreshBudgetRowOverriddenTag('${esc(st)}')" />
           <div class="muted-sm">默认 ${info.default_usd > 0 ? '$' + Number(info.default_usd).toFixed(2) : '不限'}</div>
         </td>
         <td>
-          <input type="number" step="10" min="0" id="bg_stage_tools_${esc(st)}" value="${Number(info.max_tool_calls || 0)}" style="width:78px;" />
+          <input type="number" step="10" min="0" id="bg_stage_tools_${esc(st)}" value="${Number(info.max_tool_calls || 0)}" style="width:78px;" oninput="refreshBudgetRowOverriddenTag('${esc(st)}')" />
           <div class="muted-sm">默认 ${info.default_tool_calls > 0 ? info.default_tool_calls + '次' : '不限'}</div>
         </td>
       </tr>
@@ -5293,49 +5643,128 @@ async function loadEngineModelsForBudgetModal(refresh) {
   }
 }
 
-function refreshBudgetRowModelOptions(st, engineChanged) {
-  const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
-  const cat = state.engineModels?.[eng] || { models: [], efforts: [] };
-  const dl = document.getElementById(`bg_stage_mod_list_${st}`);
-  if (dl) {
-    dl.innerHTML = (cat.models || [])
-      .map(m => `<option value="${esc(m.id)}">${esc(m.name || m.id)}</option>`)
-      .join('');
+function resolveEngineSwitchModel(st, newEngine) {
+  const info = state.selectedDetail?.budget?.stage_budgets?.[st] || {};
+  if (info.engine === newEngine && info.model && !isIncompatibleModelForEngine(newEngine, info.model)) {
+    return info.model;
   }
+  const defEng = info.default_engine || 'claude';
+  return newEngine === defEng ? (info.default_model || '') : '';
+}
+
+function onGateAEngineChange() {
+  const eng = document.getElementById('gateAImplEngine')?.value || 'claude';
+  const mod = document.getElementById('gateAImplModel');
+  if (mod) mod.value = resolveEngineSwitchModel('implement', eng);
+}
+
+function refreshBudgetRowModelOptions(st, engineChanged, modelChanged) {
+  const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
+  const info = state.selectedDetail?.budget?.stage_budgets?.[st] || {};
+  const defEng = info.default_engine || 'claude';
+  const isDefaultEng = eng === defEng;
+  const savedDraft = state.budgetModalDrafts?.[st]?.[eng];
+  const modInput = document.getElementById(`bg_stage_mod_${st}`);
+  if (engineChanged) {
+    closeAllBudgetModelMenus();
+    if (modInput) {
+      modInput.value = savedDraft ? (savedDraft.model || '') : (isDefaultEng ? (info.default_model || '') : '');
+    }
+  }
+  const curMod = (modInput?.value || '').trim();
+  const matchedModel = findCatalogModel(eng, curMod);
+
+  const modHint = document.getElementById(`bg_stage_mod_hint_${st}`);
+  if (modHint) {
+    modHint.textContent = (isDefaultEng && info.default_model) ? ('默认 ' + info.default_model) : '默认模型';
+  }
+
+  const cat = state.engineModels?.[eng] || { models: [], efforts: [] };
+  const menu = document.getElementById(`bg_stage_menu_${st}`);
+  if (menu && menu.classList.contains('open')) {
+    renderBudgetModelMenu(st);
+  }
+
+  const supportedLevels = (matchedModel?.efforts && matchedModel.efforts.length)
+    ? [...matchedModel.efforts]
+    : [...(cat.efforts || [])];
+
   const sel = document.getElementById(`bg_stage_eff_${st}`);
   if (sel) {
-    const cur = engineChanged ? '' : (sel.value || sel.dataset.cur || '');
-    const levels = [...(cat.efforts || [])];
+    let cur = '';
+    if (engineChanged) {
+      cur = savedDraft ? (savedDraft.effort || '') : (isDefaultEng ? (info.default_effort || '') : '');
+      if (eng === 'agy' && agyModelHasEmbeddedEffort(curMod) && !savedDraft?.effort) {
+        cur = '';
+      }
+    } else if (sel.dataset.inited === '1') {
+      cur = sel.dataset.cur ?? '';
+    } else {
+      cur = sel.dataset.cur || '';
+    }
+    if (modelChanged) {
+      if (eng === 'agy' && agyModelHasEmbeddedEffort(curMod)) {
+        cur = '';
+      } else if (cur && supportedLevels.length && !supportedLevels.includes(cur)) {
+        cur = '';
+      }
+    }
+    const levels = [...supportedLevels];
     if (cur && !levels.includes(cur)) levels.push(cur);
     sel.innerHTML = `<option value="">默认</option>` + levels
       .map(lv => `<option value="${esc(lv)}" ${lv === cur ? 'selected' : ''}>${esc(lv)}</option>`)
       .join('');
+    sel.value = cur;
     sel.dataset.cur = cur;
+    sel.dataset.inited = '1';
   }
+
+  const effHint = document.getElementById(`bg_stage_eff_hint_${st}`);
+  if (effHint) {
+    if (eng === 'agy' && agyModelHasEmbeddedEffort(curMod)) {
+      effHint.textContent = '模型自带强度';
+    } else if (isDefaultEng && info.default_effort) {
+      effHint.textContent = '默认 ' + info.default_effort;
+    } else if (matchedModel?.default_effort) {
+      effHint.textContent = '默认 ' + matchedModel.default_effort;
+    } else {
+      effHint.textContent = 'CLI 默认';
+    }
+  }
+
+  if (engineChanged) {
+    rememberBudgetStageEngineChoice(st);
+  }
+  refreshBudgetRowOverriddenTag(st);
 }
 
 function setBudgetModalAllEngine(engineName) {
+  closeAllBudgetModelMenus();
   BUDGET_STAGE_ORDER.forEach(st => {
     const sel = document.getElementById(`bg_stage_eng_${st}`);
-    const mod = document.getElementById(`bg_stage_mod_${st}`);
     if (sel) sel.value = engineName;
-    if (mod) mod.value = '';
     refreshBudgetRowModelOptions(st, true);
   });
 }
 
 function resetBudgetModalDefaultEngines() {
+  closeAllBudgetModelMenus();
   const sMap = state.selectedDetail?.budget?.stage_budgets || {};
+  state.budgetModalDrafts = {};
   BUDGET_STAGE_ORDER.forEach(st => {
     const info = sMap[st] || {};
+    const defEng = info.default_engine || 'claude';
+    const defMod = info.default_model || '';
+    const defEff = info.default_effort || '';
+    state.budgetModalDrafts[st] = { [defEng]: { model: defMod, effort: defEff } };
     const sel = document.getElementById(`bg_stage_eng_${st}`);
     const mod = document.getElementById(`bg_stage_mod_${st}`);
-    if (sel) sel.value = info.default_engine || 'claude';
-    if (mod) mod.value = info.default_model || '';
+    if (sel) sel.value = defEng;
+    if (mod) mod.value = defMod;
     const eff = document.getElementById(`bg_stage_eff_${st}`);
     if (eff) {
-      eff.value = '';
-      eff.dataset.cur = info.default_effort || '';
+      eff.dataset.cur = defEff;
+      eff.dataset.inited = '1';
     }
     refreshBudgetRowModelOptions(st, false);
   });
@@ -5349,6 +5778,7 @@ function setBudgetModalAllUnlimited() {
     const tc = document.getElementById(`bg_stage_tools_${st}`);
     if (u) u.value = '0';
     if (tc) tc.value = '0';
+    refreshBudgetRowOverriddenTag(st);
   });
 }
 
@@ -5529,12 +5959,20 @@ function onRetryStageChange() {
     engRow.style.display = isAi ? 'flex' : 'none';
     if (isAi) {
       const info = state.selectedDetail?.budget?.stage_budgets?.[key] || {};
+      const curEng = info.engine || 'claude';
       const sel = document.getElementById('retryEngineSelect');
       const mod = document.getElementById('retryModelInput');
-      if (sel) sel.value = info.engine || 'claude';
-      if (mod) mod.value = info.model || '';
+      if (sel) sel.value = curEng;
+      if (mod) mod.value = isIncompatibleModelForEngine(curEng, info.model || '') ? '' : (info.model || '');
     }
   }
+}
+
+function onRetryEngineChange() {
+  const stage = document.getElementById('retryStageSelect')?.value || 'analyze';
+  const eng = document.getElementById('retryEngineSelect')?.value || 'claude';
+  const mod = document.getElementById('retryModelInput');
+  if (mod) mod.value = resolveEngineSwitchModel(stage, eng);
 }
 
 async function submitRetryModal() {
@@ -5673,6 +6111,16 @@ async function boot() {
   loadZentaoInbox(false).catch(() => {});
   loadQuotas(false).catch(() => {});
   document.addEventListener('click', (e) => {
+    const comboItem = e.target.closest('.model-combo-item');
+    if (comboItem && comboItem.dataset.stage) {
+      e.preventDefault();
+      e.stopPropagation();
+      pickBudgetModelOption(comboItem.dataset.stage, comboItem.dataset.modelId || '');
+      return;
+    }
+    if (!e.target.closest('.model-combo')) {
+      closeAllBudgetModelMenus();
+    }
     const mdImg = e.target.closest('.md-body img');
     if (mdImg && mdImg.src && !mdImg.closest('a')) {
       e.preventDefault();
@@ -5691,7 +6139,10 @@ async function boot() {
     }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeImageLightbox();
+    if (e.key === 'Escape') {
+      closeAllBudgetModelMenus();
+      closeImageLightbox();
+    }
   });
   window.addEventListener('resize', syncWorkbenchHeight);
   if (typeof ResizeObserver !== 'undefined') {

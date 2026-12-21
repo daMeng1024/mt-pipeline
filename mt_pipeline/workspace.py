@@ -23,6 +23,54 @@ def make_slug(title: str, max_len: int = 24) -> str:
     return cleaned[:max_len].rstrip("-_") or "task"
 
 
+_STAGE_REPORT_FILENAMES = frozenset(
+    {
+        "zentao.md",
+        "requirement.md",
+        "plan.md",
+        "implement-report.md",
+        "build-test-report.md",
+        "selftest-report.md",
+        "selftest-data.md",
+        "code-review.md",
+        "mr-triage.md",
+        "mr-draft.md",
+        "master-release.md",
+    }
+)
+_UPDATED_AT_LINE_RE = re.compile(r"(?m)^>\s*更新时间：[^\n]*$")
+_REVIEW_VERDICT_HEAD_RE = re.compile(r"^(?:PASS|PASS_WITH_NOTES|NEEDS_FIX)\b")
+
+
+def stamp_markdown_updated_at(
+    content: str, updated_at: Optional[str] = None
+) -> str:
+    """在阶段报告顶部幂等注入或刷新 `> 更新时间：YYYY-MM-DD HH:MM:SS`。
+
+    若首行是 Markdown 标题（`# ...`）或审查结论标签（`PASS`/`PASS_WITH_NOTES`/`NEEDS_FIX`），
+    插在首行紧下方，不破坏首行解析与末尾结构化标记。
+    """
+    if not content or not content.strip():
+        return content
+    ts = (updated_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")).strip()
+    stamp_line = f"> 更新时间：{ts}"
+
+    head_chunk = "\n".join(content.splitlines()[:25])
+    if _UPDATED_AT_LINE_RE.search(head_chunk):
+        replaced = _UPDATED_AT_LINE_RE.sub(stamp_line, content, count=1)
+        return replaced.rstrip("\n") + "\n"
+
+    lines = content.lstrip("\n").splitlines()
+    first = lines[0].strip()
+    if first.startswith("#") or _REVIEW_VERDICT_HEAD_RE.match(first):
+        rest = "\n".join(lines[1:]).lstrip("\n")
+        out = f"{lines[0]}\n\n{stamp_line}\n\n{rest}" if rest else f"{lines[0]}\n\n{stamp_line}"
+    else:
+        body = "\n".join(lines)
+        out = f"{stamp_line}\n\n{body}"
+    return out.rstrip("\n") + "\n"
+
+
 class TaskWorkspace:
     """管理单个任务在 ~/agent-workspace/tasks/<id>-<slug>/ 下的标准文件。"""
 
@@ -193,6 +241,10 @@ class TaskWorkspace:
     def deliver_result_path(self) -> Path:
         return self.docs_dir / "deliver-result.txt"
 
+    @property
+    def master_release_md_path(self) -> Path:
+        return self.docs_dir / "master-release.md"
+
     def write_readme(
         self,
         *,
@@ -231,14 +283,53 @@ class TaskWorkspace:
         )
         self.readme_path.write_text(text, encoding="utf-8")
 
+    def _is_stage_report_path(self, path: Path) -> bool:
+        try:
+            return (
+                path.name in _STAGE_REPORT_FILENAMES
+                and path.resolve().parent == self.docs_dir.resolve()
+            )
+        except OSError:
+            return path.name in _STAGE_REPORT_FILENAMES and path.parent == self.docs_dir
+
     def read_text(self, path: Path) -> str:
         if not path.exists():
             return ""
         return path.read_text(encoding="utf-8", errors="replace")
 
-    def write_text(self, path: Path, content: str) -> None:
+    def write_text(
+        self,
+        path: Path,
+        content: str,
+        *,
+        stamp_updated_at: Optional[bool] = None,
+        updated_at: Optional[str] = None,
+    ) -> None:
+        should_stamp = (
+            self._is_stage_report_path(path)
+            if stamp_updated_at is None
+            else bool(stamp_updated_at)
+        )
+        final_content = (
+            stamp_markdown_updated_at(content, updated_at=updated_at)
+            if should_stamp
+            else content
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.write_text(final_content, encoding="utf-8")
+
+    def touch_report_updated_at(
+        self, path: Path, updated_at: Optional[str] = None
+    ) -> None:
+        """当 AI 子进程直接通过工具写盘阶段报告时，在阶段收尾确定性补齐/刷新更新时间。"""
+        if not path.is_file():
+            return
+        raw = self.read_text(path)
+        if not raw.strip():
+            return
+        self.write_text(
+            path, raw, stamp_updated_at=True, updated_at=updated_at
+        )
 
     def read_mr_draft(self) -> Dict[str, Any]:
         draft: Dict[str, Any] = {
@@ -311,7 +402,7 @@ class TaskWorkspace:
                     "```",
                 ]
             )
-        return "\n".join(lines).strip() + "\n"
+        return stamp_markdown_updated_at("\n".join(lines).strip() + "\n")
 
     def write_mr_draft(self, draft: Dict[str, Any]) -> Dict[str, Any]:
         merged = self.read_mr_draft()
@@ -363,6 +454,7 @@ class TaskWorkspace:
             "mr_triage_md": self.read_text(self.mr_triage_path),
             "mr_draft": self.read_mr_draft(),
             "deliver_result": self.read_text(self.deliver_result_path),
+            "master_release_md": self.read_text(self.master_release_md_path),
             "evidence_files": [
                 p.resolve().relative_to((self.dir / "evidence").resolve()).as_posix()
                 for p in self.list_real_evidence_files()

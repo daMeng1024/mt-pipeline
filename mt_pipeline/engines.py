@@ -105,7 +105,7 @@ def is_missing_session_error(text: str) -> bool:
 
 
 def _ts() -> str:
-    return datetime.now().strftime("%H:%M:%S")
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def format_takeover_command(engine: str, repo_path: str | Path, session_id: str) -> str:
@@ -706,9 +706,17 @@ def _run_mock_stage(
         out = f"[mock] 已生成大白话需求解读与流程图 {workspace.requirement_path}"
 
     elif stage == "analyze":
+        from mt_pipeline.multi_repo import get_task_target_projects
+
         extra_note = ""
         if resume_session_id:
             extra_note = "\n\n> 已基于原会话续聊吸收用户最新回复并更新方案。\n"
+        m_targets = re.search(r"MOCK_TARGET_PROJECTS:\s*(.+)", prompt or "")
+        if m_targets:
+            target_line = m_targets.group(1).strip()
+        else:
+            t_projs = get_task_target_projects(task)
+            target_line = ", ".join(t_projs) if t_projs else str(task.get("project") or "trade_cloud")
         plan = (
             f"# 实施方案：{title}（#{zentao_id}）\n\n"
             "> **大白话摘要**\n"
@@ -727,16 +735,30 @@ def _run_mock_stage(
             "## 4. 待确认项\n"
             "1. 无额外高风险取舍，批准后直接进入编码。\n"
             + extra_note
+            + f"\nTARGET_PROJECTS: {target_line}\n"
         )
         workspace.write_text(workspace.plan_path, plan)
         out = f"[mock] 已生成方案 {workspace.plan_path}"
 
     elif stage == "implement":
-        marker = repo_path / f".mt-mock-{zentao_id}.txt"
+        from mt_pipeline.multi_repo import get_task_bound_repos
+
+        bound_repos = get_task_bound_repos(task)
+        target_dirs = (
+            [Path(b["repo_path"]) for b in bound_repos if b.get("repo_path")]
+            if bound_repos
+            else [repo_path]
+        )
+        written_markers: List[str] = []
         content = f"mock change for zentao #{zentao_id}: {title}\n"
         if resume_session_id:
             content += "resumed fix applied\n"
-        marker.write_text(content, encoding="utf-8")
+        for d in target_dirs:
+            if d.exists():
+                mk = d / f".mt-mock-{zentao_id}.txt"
+                mk.write_text(content, encoding="utf-8")
+                written_markers.append(mk.name)
+        marker_label = written_markers[0] if written_markers else f".mt-mock-{zentao_id}.txt"
         delta_line = "NONE"
         m_delta = re.search(r"MOCK_FORCE_DATA_DELTA:\s*(.+)", prompt or "")
         if m_delta:
@@ -744,12 +766,12 @@ def _run_mock_stage(
         report = (
             f"# 编码实现报告（#{zentao_id}）\n\n"
             f"- 分支：`{branch}`\n"
-            f"- 修改文件：`{marker.name}`\n"
+            f"- 修改文件：`{marker_label}`（共 {len(written_markers)} 仓）\n"
             f"- 会话：`{mock_sid}`\n"
             f"TEST_DATA_DELTA: {delta_line}\n"
         )
         workspace.write_text(workspace.implement_report_path, report)
-        out = f"[mock] 已完成编码并写入 {marker.name}"
+        out = f"[mock] 已完成编码并写入 {marker_label}"
 
     elif stage == "prep_test_data":
         extra_ctx = task.get("extra_context") or {}

@@ -94,7 +94,10 @@ def test_full_pipeline_lifecycle_with_gates(tmp_path: Path) -> None:
 
     detail = client.get(f"/api/tasks/{task_id}").json()
     assert detail["task"]["status"] == "WAIT_PLAN_APPROVAL"
-    assert detail["task"]["repo_slot"] == "trade_cloud_mock"
+    # 只读阶段（1.接单 -> 2.解读 -> 3.方案）免独占锁，不提前霸占仓库槽位
+    assert detail["task"]["repo_slot"] is None
+    repos_at_plan = client.get("/api/repos").json()["repos"]
+    assert repos_at_plan[0]["lock_task_id"] is None
     assert "实施方案" in detail["artifacts"]["plan_md"]
 
     # 2. 闸门 A 多轮续聊（复用原 session_id）
@@ -121,6 +124,7 @@ def test_full_pipeline_lifecycle_with_gates(tmp_path: Path) -> None:
 
     detail = client.get(f"/api/tasks/{task_id}").json()
     assert detail["task"]["status"] == "WAIT_MR_APPROVAL"
+    assert detail["task"]["repo_slot"] == "trade_cloud_mock"
     assert "自测报告" in detail["artifacts"]["selftest_report_md"]
     assert "PASS" in detail["artifacts"]["review_report_md"]
     assert "首次提 MR: 是" in detail["artifacts"]["mr_draft"]["dry_run_output"]
@@ -501,7 +505,8 @@ def test_clarify_requirement_stage_auto_flow_and_non_destructive_refresh(
     from mt_pipeline.workspace import TaskWorkspace
 
     assert STAGE_ORDER[:3] == ["intake", "clarify", "analyze"]
-    assert len(STAGE_ORDER) == 9
+    assert STAGE_ORDER[-2:] == ["deliver", "release"]
+    assert len(STAGE_ORDER) == 10
 
     repo = tmp_path / "trade_cloud_mock"
     _init_temp_git_repo(repo)

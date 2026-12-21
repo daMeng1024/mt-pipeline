@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from mt_pipeline.config import AppConfig
 from mt_pipeline.db import Database
 from mt_pipeline.mr_deliver import _build_deliver_env
+from mt_pipeline.repo_pool import RepoPoolManager
 
 
 class MrWatchError(RuntimeError):
@@ -776,14 +777,53 @@ def init_mr_watch_state(
 class MrReviewPoller:
     """后台 0 AI 额度轮询 DELIVERED 任务的 GitLab MR 评审意见，支持批量打包、静默防抖与熔断升级。"""
 
-    def __init__(self, config: AppConfig, db: Database, runner: Any, notifier: Any) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        db: Database,
+        runner: Any,
+        notifier: Any,
+        repo_pool: Optional[RepoPoolManager] = None,
+    ) -> None:
         self.config = config
         self.db = db
         self.runner = runner
         self.notifier = notifier
+        self.repo_pool = (
+            repo_pool
+            or getattr(runner, "repo_pool", None)
+            or RepoPoolManager(config, db)
+        )
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._self_username_cache: Dict[str, str] = {}
+
+    def reconcile_completed_slots(self) -> List[str]:
+        """巡检所有 MR 已完结（无 opened MR）的 DELIVERED 任务，自动回收其占用的干净仓库槽位。"""
+        released_slots: List[str] = []
+        try:
+            tasks = self.db.list_tasks(limit=100)
+            for t in tasks:
+                if t.get("status") != "DELIVERED" or not t.get("repo_slot"):
+                    continue
+                watch = (t.get("extra_context") or {}).get("mr_watch") or {}
+                mrs = [m for m in (watch.get("mrs") or []) if isinstance(m, dict)]
+                if not mrs:
+                    continue
+                if any(m.get("state") == "opened" for m in mrs):
+                    continue
+                tid = int(t["id"])
+                is_busy = bool(self.runner and self.runner.is_running(tid))
+                ok, slot_name, _ = self.repo_pool.auto_release_completed_task_slot(
+                    tid,
+                    is_task_running=is_busy,
+                    reason="巡检发现关联 MR 已全部完结，自动回收仓库槽位",
+                )
+                if ok and slot_name:
+                    released_slots.append(slot_name)
+        except Exception:
+            pass
+        return released_slots
 
     def start(self) -> None:
         if not self.config.mr_watch.enabled:
@@ -873,21 +913,71 @@ class MrReviewPoller:
             watch["waiting_quiet_sec"] = 0
             watch["pending_comments"] = []
             extra["mr_watch"] = watch
-            self.db.update_task(task_id, extra_context=extra)
+            master_mrs = [m for m in updated_mrs if m.get("target") == "master"]
+            update_kw: Dict[str, Any] = {"extra_context": extra}
+            if master_mrs and all(m.get("state") == "merged" for m in master_mrs):
+                if isinstance(extra.get("master_release"), dict):
+                    mr_rel = dict(extra["master_release"])
+                    mr_rel["phase"] = "merged"
+                    extra["master_release"] = mr_rel
+                if task.get("status") == "DELIVERED":
+                    update_kw["current_stage"] = "release"
+            self.db.update_task(task_id, **update_kw)
+
+            states = ", ".join(f"!{m['iid']}({m['state']})" for m in updated_mrs)
+            orig_slot = str(task.get("repo_slot") or "").strip()
+            auto_rel = False
+            rel_msg = ""
+            if orig_slot:
+                auto_rel, _, rel_msg = self.repo_pool.auto_release_completed_task_slot(
+                    task_id,
+                    is_task_running=bool(self.runner and self.runner.is_running(task_id)),
+                    reason=f"追踪的 MR 已全部结束（{states}），自动释放仓库槽位",
+                )
+
             if was_enabled:
-                states = ", ".join(f"!{m['iid']}({m['state']})" for m in updated_mrs)
-                self.db.add_event(
-                    task_id,
-                    "MR_CLOSED_OR_MERGED",
-                    f"追踪的 MR 已全部结束（{states}），自动停止监听，可在仓库池释放槽位 {task.get('repo_slot') or ''}",
-                )
-                self._notify(
-                    task_id,
-                    f"【MR 已完结可释放仓库】#{task['zentao_id']} {task['title']}\n"
-                    f"MR 状态：{states}\n"
-                    f"监听已自动停止，可前往控制台释放仓库槽位 {task.get('repo_slot') or ''}：{self._task_url(task_id)}",
-                )
-            return {"new_count": 0, "mr_watch": watch, "auto_triggered": False}
+                if auto_rel:
+                    self.db.add_event(
+                        task_id,
+                        "MR_CLOSED_OR_MERGED",
+                        f"追踪的 MR 已全部结束（{states}），已自动停止监听并释放仓库槽位 {orig_slot}",
+                    )
+                    self._notify(
+                        task_id,
+                        f"【MR 已完结 · 仓库已自动释放】#{task['zentao_id']} {task['title']}\n"
+                        f"MR 状态：{states}\n"
+                        f"监听已自动停止，仓库槽位 {orig_slot} 已自动切回基线释放归池。",
+                    )
+                elif orig_slot:
+                    self.db.add_event(
+                        task_id,
+                        "MR_CLOSED_OR_MERGED",
+                        f"追踪的 MR 已全部结束（{states}），停止监听；槽位 {orig_slot} 未自动释放（{rel_msg}）",
+                    )
+                    self._notify(
+                        task_id,
+                        f"【MR 已完结 · 仓库未自动释放】#{task['zentao_id']} {task['title']}\n"
+                        f"MR 状态：{states}\n"
+                        f"原因：{rel_msg}，请核对后前往控制台释放 {orig_slot}：{self._task_url(task_id)}",
+                    )
+                else:
+                    self.db.add_event(
+                        task_id,
+                        "MR_CLOSED_OR_MERGED",
+                        f"追踪的 MR 已全部结束（{states}），自动停止监听",
+                    )
+                    self._notify(
+                        task_id,
+                        f"【MR 已完结】#{task['zentao_id']} {task['title']}\n"
+                        f"MR 状态：{states}\n"
+                        f"监听已自动停止。",
+                    )
+            return {
+                "new_count": 0,
+                "mr_watch": watch,
+                "auto_triggered": False,
+                "slot_auto_released": auto_rel,
+            }
 
         seen = list(watch.get("seen_note_ids") or [])
         pending = filter_resolvable_review_comments(
@@ -1366,9 +1456,11 @@ class MrReviewPoller:
         }
 
     def _loop(self) -> None:
+        self.reconcile_completed_slots()
         while not self._stop_ev.wait(max(30, int(self.config.mr_watch.poll_interval_sec))):
             if not self.config.mr_watch.enabled:
                 continue
+            self.reconcile_completed_slots()
             try:
                 tasks = self.db.list_tasks(limit=100)
                 for t in tasks:

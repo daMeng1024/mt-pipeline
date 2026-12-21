@@ -6,9 +6,15 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from mt_pipeline.config import AppConfig
+from mt_pipeline.multi_repo import (
+    build_merged_zentao_vars,
+    get_task_bound_repos,
+    group_selected_files_by_repo,
+    parse_mr_urls_from_deliver_output,
+)
 from mt_pipeline.workspace import TaskWorkspace
 
 
@@ -365,3 +371,203 @@ def execute_mr_deliver(
     out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     workspace.write_text(workspace.deliver_result_path, out + "\n")
     return proc.returncode, cmd_display, out
+
+
+def execute_multi_repo_mr_deliver(
+    config: AppConfig,
+    *,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    selected_files: List[str],
+    write_zentao_note: bool,
+    dry_run_only: bool = False,
+) -> Tuple[int, str, str]:
+    """支持 1~N 个已绑定仓库的受控交付：
+    - 单仓交付（仅 1 个绑定仓或仅勾选了 1 个仓的文件）：直接走原 `execute_mr_deliver`，零差异兼容；
+    - 多仓交付：逐仓 `git add` + `mr-create.sh`（不带 `--zentao`）推送并创建各仓 MR，
+      全部成功后通过同目录 `zentao-note.py` 一次性写入 **1 条** 汇总全部仓库 commit 号与 MR 链接的禅道备注。
+    """
+    bound_repos = get_task_bound_repos(task)
+    if not bound_repos:
+        rpath = str(task.get("repo_path") or "").strip()
+        if not rpath:
+            raise DeliverError("当前任务尚未绑定任何编码仓库")
+        return execute_mr_deliver(
+            config,
+            task=task,
+            workspace=workspace,
+            repo_path=rpath,
+            selected_files=selected_files,
+            write_zentao_note=write_zentao_note,
+            dry_run_only=dry_run_only,
+        )
+
+    grouped = group_selected_files_by_repo(bound_repos, selected_files)
+    if dry_run_only:
+        active_repos = [
+            b
+            for b in bound_repos
+            if grouped.get(b["repo_slot"]) or not selected_files
+        ]
+    else:
+        active_repos = [b for b in bound_repos if grouped.get(b["repo_slot"])]
+
+    if not active_repos:
+        raise DeliverError("未匹配到任何目标仓库的待提交文件，请先勾选要提交的文件")
+
+    if len(active_repos) == 1 and len(bound_repos) == 1:
+        only = active_repos[0]
+        return execute_mr_deliver(
+            config,
+            task=task,
+            workspace=workspace,
+            repo_path=only["repo_path"],
+            selected_files=grouped.get(only["repo_slot"], []),
+            write_zentao_note=write_zentao_note,
+            dry_run_only=dry_run_only,
+        )
+
+    script = Path(config.paths.mr_create_script)
+    if not script.exists():
+        raise DeliverError(f"未找到 mr-create.sh: {script}")
+
+    draft = workspace.read_mr_draft()
+    mr_title = str(draft.get("mr_title") or "").strip()
+    if not mr_title:
+        raise DeliverError("MR 标题为空，请先补全 MR 草稿")
+    if not workspace.mr_desc_path.exists() or not workspace.read_text(workspace.mr_desc_path).strip():
+        raise DeliverError("MR 描述文件为空，请先补全 MR 草稿")
+    if not workspace.mr_commit_path.exists() or not workspace.read_text(workspace.mr_commit_path).strip():
+        raise DeliverError("Commit 信息为空，请先补全 MR 草稿")
+
+    env = _build_deliver_env(config)
+    zt_arg = f"{task['item_type']}-{task['zentao_id']}"
+    zentao_note_text = workspace.read_text(workspace.zentao_note_path).strip()
+    want_zt = bool(write_zentao_note and zentao_note_text)
+    zentao_note_py = script.resolve().parent / "zentao-note.py"
+
+    # 第一阶段：正式交付前先对所有待交付仓库做行尾空白清理与 git add，任一仓失败在 push 前提前阻断
+    if not dry_run_only:
+        for b in active_repos:
+            r_files = grouped.get(b["repo_slot"], [])
+            check_worktree_whitespace(b["repo_path"], r_files, auto_fix=True)
+            rc_add, out_add = stage_selected_files(b["repo_path"], r_files)
+            if rc_add != 0:
+                raise DeliverError(f"[{b['project']}/{b['repo_slot']}] git add 失败: {out_add}")
+
+    cmd_displays: List[str] = []
+    out_sections: List[str] = []
+    repo_deliveries: List[Dict[str, str]] = []
+
+    # 第二阶段：逐仓调用 mr-create.sh（多仓模式下不在单仓内直接发禅道，留到全部 MR 就绪后合并发 1 条）
+    use_inline_last_repo_zt = bool(want_zt and not zentao_note_py.is_file() and len(active_repos) == 1)
+    for idx, b in enumerate(active_repos):
+        cmd = [
+            "bash",
+            str(script),
+            "--repo",
+            str(b["repo_path"]),
+            "--title",
+            mr_title,
+            "--desc-file",
+            str(workspace.mr_desc_path),
+            "--commit-msg-file",
+            str(workspace.mr_commit_path),
+        ]
+        if use_inline_last_repo_zt and idx == len(active_repos) - 1:
+            cmd.extend(["--zentao", zt_arg, "--zentao-note-file", str(workspace.zentao_note_path)])
+        if dry_run_only:
+            cmd.append("--dry-run")
+
+        cmd_str = " ".join(cmd)
+        cmd_displays.append(cmd_str)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        out_sections.append(f"=== [{b['project']} / {b['repo_slot']}] ===\n{out}")
+        if proc.returncode != 0:
+            combined_fail = "\n\n".join(out_sections).strip()
+            workspace.write_text(workspace.deliver_result_path, combined_fail + "\n")
+            return proc.returncode, " && ".join(cmd_displays), combined_fail
+
+        commit_sha = ""
+        branch_now = str(b.get("branch_name") or task.get("branch_name") or "")
+        try:
+            p_sha = subprocess.run(
+                ["git", "-C", str(b["repo_path"]), "log", "-1", "--format=%h"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if p_sha.returncode == 0:
+                commit_sha = (p_sha.stdout or "").strip()
+            p_br = subprocess.run(
+                ["git", "-C", str(b["repo_path"]), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if p_br.returncode == 0 and (p_br.stdout or "").strip():
+                branch_now = (p_br.stdout or "").strip()
+        except Exception:
+            pass
+        dev_url, master_url = parse_mr_urls_from_deliver_output(out)
+        repo_deliveries.append(
+            {
+                "project": b["project"],
+                "repo_slot": b["repo_slot"],
+                "branch": branch_now,
+                "commit_sha": commit_sha,
+                "dev_mr_url": dev_url,
+                "master_mr_url": master_url,
+            }
+        )
+
+    # 第三阶段：多仓合并写入唯一 1 条禅道备注（或 dry-run 预检禅道备注）
+    if want_zt and not use_inline_last_repo_zt:
+        merged_vars = build_merged_zentao_vars(repo_deliveries)
+        if zentao_note_py.is_file():
+            zt_cmd = [
+                "python3",
+                "-I",
+                str(zentao_note_py),
+                "--target",
+                zt_arg,
+                "--file",
+                str(workspace.zentao_note_path),
+            ]
+            for vk, vv in merged_vars.items():
+                zt_cmd.extend(["--var", f"{vk}={vv}"])
+            if not dry_run_only:
+                zt_cmd.append("--send")
+            # 附带 ` --zentao <zt_arg> ` 摘要标识，确保 zentao_note_delivered(step_runs) 准确识别
+            zt_cmd_disp = " ".join(zt_cmd) + (f" # --zentao {zt_arg}" if not dry_run_only else " # --dry-run")
+            cmd_displays.append(zt_cmd_disp)
+            proc_zt = subprocess.run(
+                zt_cmd,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=90,
+            )
+            out_zt = ((proc_zt.stdout or "") + "\n" + (proc_zt.stderr or "")).strip()
+            out_sections.append(f"=== [合并禅道备注 {zt_arg}] ===\n{out_zt}")
+            if proc_zt.returncode != 0:
+                combined_zt_fail = "\n\n".join(out_sections).strip()
+                workspace.write_text(workspace.deliver_result_path, combined_zt_fail + "\n")
+                return proc_zt.returncode, " && ".join(cmd_displays), combined_zt_fail
+        else:
+            # 离线测试桩兼容（无 zentao-note.py 时记录合并摘要并标记 --zentao）
+            var_preview = ", ".join(f"{k}={v}" for k, v in merged_vars.items())
+            tag_flag = "--dry-run" if dry_run_only else f"--zentao {zt_arg}"
+            cmd_displays.append(f"merged-zentao-note {tag_flag}")
+            out_sections.append(f"=== [合并禅道备注 {zt_arg}] ===\nVARS: {var_preview}")
+
+    combined_out = "\n\n".join(out_sections).strip()
+    workspace.write_text(workspace.deliver_result_path, combined_out + "\n")
+    return 0, " && ".join(cmd_displays), combined_out

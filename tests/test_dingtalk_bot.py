@@ -388,20 +388,29 @@ def test_dingtalk_webhook_md_file_budget_and_product_qa_commands(
     assert "implement" not in (t_sw.get("session_map") or {})
     assert "编码=codex" in bot.handle_command(text="#18999 状态")
 
-    # Web API 切引擎 + 详情接口返回有效引擎信息
+    # Web API 切引擎（带 effort）+ 钉钉跨引擎切换自动清旧 effort + 一键恢复默认引擎
     r_eng = client.post(
         f"/api/tasks/{tid}/budget",
-        json={"stage_engines": {"implement": {"engine": "agy", "model": "Gemini 4 Neon (High)"}}},
+        json={"stage_engines": {"implement": {"engine": "agy", "model": "Gemini 4 Carbon", "effort": "high"}}},
     )
     assert r_eng.status_code == 200
     det = client.get(f"/api/tasks/{tid}").json()
     assert det["budget"]["stage_budgets"]["implement"]["engine"] == "agy"
-    assert det["budget"]["stage_budgets"]["implement"]["model"] == "Gemini 4 Neon (High)"
+    assert det["budget"]["stage_budgets"]["implement"]["model"] == "Gemini 4 Carbon"
+    assert det["budget"]["stage_budgets"]["implement"]["effort"] == "high"
 
-    # 钉钉一键恢复默认引擎
+    bot.handle_command(text="#18999 切引擎 编码 codex")
+    assert "effort" not in (ctx.db.get_task(tid)["engine_overrides"].get("implement") or {})
+
+    client.post(
+        f"/api/tasks/{tid}/budget",
+        json={"stage_engines": {"implement": {"engine": "codex", "effort": "medium"}}},
+    )
+    # 钉钉一键恢复默认引擎（同步清除 engine / model / effort）
     rep_reset = bot.handle_command(text="#18999 切引擎 默认")
     assert "恢复全部阶段为默认" in rep_reset
-    assert "engine" not in (ctx.db.get_task(tid)["engine_overrides"].get("implement") or {})
+    ov_after_reset = ctx.db.get_task(tid)["engine_overrides"].get("implement") or {}
+    assert "engine" not in ov_after_reset and "effort" not in ov_after_reset
 
     # 9. 验证钉钉 [图片消息](mediaId=@lQ...) 正则提取（修复 @lQ 与 \b 漏匹配问题）
     from mt_pipeline.dingtalk_bot import _extract_media_ids
@@ -672,7 +681,7 @@ def test_dingtalk_next_action_hints_review_reply_and_space_tolerance(
         extra_context={"mr_watch": {"enabled": True, "pending_comments": []}},
     )
     rep_st_with_mr = bot.handle_command(text="状态")
-    assert "#18813" in rep_st_with_mr and "已交付·待MR评审" in rep_st_with_mr and "1=拉评审" in rep_st_with_mr
+    assert "#18813" in rep_st_with_mr and "已交付·待测" in rep_st_with_mr and "1=拉评审" in rep_st_with_mr
     rep_list_with_mr = bot.handle_command(text="列表")
     assert "#18813" in rep_list_with_mr and "1=拉评审" in rep_list_with_mr
 

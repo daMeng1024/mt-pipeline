@@ -68,9 +68,9 @@ flowchart TB
 
 ---
 
-## 2. 九阶段状态机与双人工闸门
+## 2. 十阶段状态机与双人工闸门
 
-系统围绕 **9 个阶段** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道）严格受闸门 B 人工二次确认把关。
+系统围绕 **10 个阶段** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道、提生产 ODC 工单与转正 Master MR）严格受门禁或测试通过信号把关。
 
 ```mermaid
 flowchart LR
@@ -101,10 +101,11 @@ flowchart LR
   S6 -->|"审查通过 (PASS)"| S7["8. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
   S7 --> GB{{"🛑 闸门 B\nWAIT_MR_APPROVAL\n交付证明 PoW + 逐文件勾选"}}
 
-  GB -->|"批准交付"| S8["9. DELIVER\n执行 mr-create.sh\npush + 建 MR + 写禅道"]
-  S8 --> DONE(["DELIVERED 已交付"])
+  GB -->|"批准交付"| S8["9. DELIVER\n执行 mr-create.sh\npush + 建 dev/master MR + 写禅道"]
+  S8 -->|"测试通过 (@提master / 手动触发)"| S9["10. RELEASE\n生产库只读核验提 ODC 工单\nMaster MR 去 Draft 指派组长"]
+  S9 --> DONE(["DELIVERED 已上线"])
 
-  DONE -.->|"MR Watch 0 额度轮询\n只读核实分流 / 问产品 / 一键回复 Resolve / 合并修复"| S3
+  S8 -.->|"MR Watch 0 额度轮询\n只读核实分流 / 问产品 / 一键回复 Resolve / 合并修复"| S3
 ```
 
 ---
@@ -166,15 +167,16 @@ sequenceDiagram
 | 模块 | 职责 |
 |---|---|
 | `mt_pipeline/app.py` | FastAPI 应用入口、生命周期管理、全部 REST/SSE API、图片附件上传/读取、极简全文阅读页 `GET /api/tasks/{id}/docs/{kind}`、会话轮次统计 |
-| `mt_pipeline/runner.py` | 9 阶段流水线核心状态机编排器、需求解读自动衔接、跨阶段 Fresh Context 切换、构建锁排队等待与失败带错回炉、离开自测自动停本槽位服务、交付预检拦截安全回退闸门 B、预算熔断校验、节点摘要通知 |
+| `mt_pipeline/runner.py` | 10 阶段流水线核心状态机编排器（1.接单 ～ 9.交付主干 + 10.上线协同）、需求解读自动衔接、跨阶段 Fresh Context 切换、构建锁排队等待与失败带错回炉、离开自测自动停本槽位服务、交付预检拦截安全回退闸门 B、预算熔断校验、节点摘要通知 |
 | `mt_pipeline/engines.py` | 多引擎（`claude` / `agy` / `codex` / `mock`）无头命令行构造、流式输出解析、偶发网络重试、`--resume` 增量费用水位去重、熔断与取消控制 |
 | `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁与状态探测（含 `EXIT=3` 资源锁冲突零额度识别）、按槽位隔离停止受管本地服务、Maven/Gradle 命令推断、Surefire/JUnit 解析、交付证明（PoW）、范围漂移预检（含 `.jsp` 与 `jsp/js` 简写展开）、跨单改同文件冲突预警 |
 | `mt_pipeline/db.py` | SQLite 持久化层与在线列迁移（`tasks`, `repo_slots`, `step_runs`, `task_events`, `task_messages`, `product_inquiries`） |
 | `mt_pipeline/models.py` | 状态枚举 `TaskStatus` 与全部 API Pydantic 请求契约 |
 | `mt_pipeline/config.py` | YAML 配置模型（`projects` 契约、`engines`、`pipeline`、`dingtalk_control`、`product_qa`、`mr_watch`、`quotas`、`repo_pool`） |
 | `mt_pipeline/prompts.py` | 各阶段提示词模板（防失忆历史注入、项目契约注入、审查需求覆盖对照、跨阶段 Fresh Context 修复包） |
-| `mt_pipeline/repo_pool.py` | 独立克隆仓库池管理、空闲干净槽位分配、忽略工具文件列表、分支创建与脏仓保护 |
-| `mt_pipeline/workspace.py` | 任务产物目录（`docs/`、`sql/pending/`、`evidence/`、`handoff/`）初始化与快照读取 |
+| `mt_pipeline/repo_pool.py` | 独立克隆仓库池管理、空闲干净槽位分配、多项目原子锁仓与回滚、忽略工具文件列表、分支创建与脏仓保护 |
+| `mt_pipeline/multi_repo.py` | 只读阶段免独占锁参考仓解析、禅道题面与 `plan.md`（`TARGET_PROJECTS`）自动项目识别、跨多仓库绑定（`target_projects` / `bound_repos`）、多仓文件勾选键编码与合并 1 条禅道备注组装 |
+| `mt_pipeline/workspace.py` | 任务产物目录（`docs/`、`sql/pending/`、`evidence/`、`handoff/`）初始化、11 份阶段报告顶部确定性注入 `> 更新时间` 与快照读取 |
 | `mt_pipeline/dingtalk_bot.py` | 钉钉专属控制群 0 额度轮询引擎、指令解析、`@机器人` 前缀剥离、按章节分段发送全文、全维度调预算/切引擎/选产品/吸收回复 |
 | `mt_pipeline/notifier.py` | 通知投递适配器：自定义群机器人 Webhook（含 HMAC-SHA256 加签）、`dws-wrapper` 群消息/文件、兼容通知脚本 |
 | `mt_pipeline/product_qa.py` | 方案技术/业务问题自动拆分、钉钉项目表查产品/测试、建专项群/私聊发送与 5 分钟轮询防串单回读 |
@@ -193,8 +195,8 @@ sequenceDiagram
 | `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |
 | `mt_pipeline/cron_ai.py` | 定时任务单条 AI 助手：分析给建议（只读引擎 `cron_admin.ai`）→ 用户编辑计划与可改文件清单 → 后台执行（`cron_admin.ai_exec`，claude 工具白名单：只编辑已有文件 + 语法检查类命令）→ 校验 crontab 工作副本并经 `CronAdmin.apply` 安装 → 脚本/crontab diff、计划外变动提示、一键回滚；同一时间只允许一个执行任务；`/api/cron/ai*` 路由 |
 | `mt_pipeline/memory_web.py` | 本地记忆库看板页签（`memory_web.enabled` 控制显隐与路由挂载）：按需拉起本机 `mem web` 子进程并同源反代（`/api/memory/*`，自动改写 API 前缀与亮色嵌入样式，0 AI 额度），只读检测 Claude / AGY / Codex 记忆开关与 Hook 状态 |
-| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🚀 Master 上线 / 🗺️ 任务流程流转图 / ⏰ 定时任务 / 🧠 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；9 节点点击直达视图、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
-| `web/static/release.js` | 「🚀 Master 上线」页签前端：通知群监听与 ODC 连通状态巡检、任意禅道单号预检/提交（支持切换自动/强制立即/强制 22:00 定时）、流水台已交付待上线候选池、历史执行台账，以及与「📋 任务工作台」、禅道、GitLab MR、ODC 工单的双向/外链跳转 |
+| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🚀 Master 上线 / 🗺️ 任务流程流转图 / ⏰ 定时任务 / 🧠 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；10 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
+| `web/static/release.js` | 任务工作台「10.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验/提单与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听与 ODC 连通状态巡检、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转 |
 | `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |
 | `web/static/memory.js` | 「🧠 记忆库」页签前端：展示 Claude / AGY / Codex 记忆开关与本地 Hook 状态徽标，并同源内嵌完整 `mem web` 看板 |
 
@@ -231,7 +233,8 @@ mt/
     │   ├── code-review.md           # 独立代码审查与需求覆盖对照
     │   ├── mr-triage.md             # MR 评审意见只读核实与结构化分流报告
     │   ├── mr-draft.md              # MR 交付草稿汇总预览
-    │   └── mr-draft.json            # Commit/MR/禅道备注草稿与建议文件清单
+    │   ├── mr-draft.json            # Commit/MR/禅道备注草稿与建议文件清单
+    │   └── master-release.md        # 10.上线核验与 ODC 工单/Master MR 转正报告
     ├── sql/pending/                 # 待人工审核/执行的 DDL/DML 脚本
     └── evidence/                    # 真实自测截图（含绿框角标高亮，支持 dt40/dt50 子目录）
         └── .chat/                   # 聊天与钉钉讨论贴图（与自测证据图物理隔离）

@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261217-1" />
+  <link rel="stylesheet" href="/static/style.css?v=20261218-2" />
 </head>
 <body>
   <header>
     <div class="row" style="gap:16px;">
       <h1>
         mt-pipeline 研发自动化流水台
-        <span class="badge-ver">v0.4 · 9阶段流水线 · 流程图 · 硬门禁</span>
+        <span class="badge-ver">v0.4 · 10阶段流水线 · 流程图 · 硬门禁</span>
       </h1>
       <nav class="top-page-tabs" id="topPageTabs">
         <button type="button" class="top-tab-btn active" data-page="workbench" onclick="switchMainPage('workbench')">📋 任务工作台</button>
@@ -280,7 +280,7 @@
         <div class="row" id="retryEngineRow" style="margin-bottom:10px;display:none;">
           <div class="form-field flex-1" style="margin-bottom:0;">
             <label for="retryEngineSelect">本次重跑使用 AI 引擎</label>
-            <select id="retryEngineSelect">
+            <select id="retryEngineSelect" onchange="onRetryEngineChange()">
               <option value="claude">claude</option>
               <option value="agy">agy</option>
               <option value="codex">codex</option>
@@ -370,8 +370,8 @@
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/app.js?v=20261217-2"></script>
-  <script src="/static/release.js?v=20261217-3"></script>
+  <script src="/static/app.js?v=20261218-2"></script>
+  <script src="/static/release.js?v=20261217-4"></script>
   <script src="/static/cron.js?v=20261216-5"></script>
   <script src="/static/memory.js?v=20261216-5"></script>
 </body>

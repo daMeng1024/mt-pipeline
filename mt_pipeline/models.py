@@ -49,6 +49,7 @@ STAGE_ORDER: List[str] = [
     "review",
     "draft_mr",
     "deliver",
+    "release",
 ]
 
 
@@ -59,6 +60,14 @@ class CreateTaskRequest(BaseModel):
     )
     item_type: Optional[ItemType] = Field(default=None)
     project: str = Field(default="trade_cloud")
+    target_projects: Optional[List[str]] = Field(
+        default=None,
+        description="可选：预设需修改的 1~N 个目标项目；留空则由接单与方案分析自动识别",
+    )
+    auto_detect_project: bool = Field(
+        default=False,
+        description="设为 true 时允许在接单与方案阶段按禅道内容与代码核实自动纠偏目标项目",
+    )
     selftest_mode: SelftestMode = Field(default=SelftestMode.AUTO_LOCAL)
     test_command: str = Field(
         default="",
@@ -122,6 +131,14 @@ class ApprovePlanRequest(BaseModel):
     )
     implement_model: Optional[str] = Field(
         default=None, description="可选：批准时顺便指定编码阶段模型名"
+    )
+    target_projects: Optional[List[str]] = Field(
+        default=None,
+        description="可选：闸门 A 确认本次编码需绑定修改的 1~N 个目标项目（如 ['trade_cloud', 'trade-web']）",
+    )
+    preferred_slots: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="可选：按项目指定希望锁定的具体仓库槽位（project -> slot_name）",
     )
     allow_external_api: bool = Field(
         default=False,
@@ -228,7 +245,7 @@ class EnqueueInboxItem(BaseModel):
     zentao_id: str = Field(..., min_length=1)
     item_type: ItemType = Field(default=ItemType.TASK)
     title: Optional[str] = Field(default=None)
-    project: str = Field(default="trade_cloud")
+    project: Optional[str] = Field(default=None)
     selftest_mode: SelftestMode = Field(default=SelftestMode.AUTO_LOCAL)
     repo_slot: Optional[str] = Field(default=None)
     user_notes: str = Field(default="")

@@ -45,6 +45,9 @@ async function jumpToWorkbenchTask(taskId) {
   switchMainPage('workbench');
   if (typeof selectTask === 'function') {
     await selectTask(tid);
+    if (typeof switchTab === 'function' && state.selectedDetail?.task?.status === 'DELIVERED') {
+      switchTab('release');
+    }
   }
 }
 
@@ -193,16 +196,19 @@ function renderReleasePage() {
     ? `<span class="cron-badge on">ODC 已配凭据 (${esc(odc.ticket_mode)})</span>`
     : '<span class="cron-badge off">ODC 未配账号</span>';
 
-  const candRows = candidates.map(t => `
+  const candRows = candidates.map(t => {
+    const badgeCls = typeof taskStatusBadgeClass === 'function'
+      ? taskStatusBadgeClass({ status: 'DELIVERED', release_phase: t.release_phase })
+      : (t.promoted ? 'st-DELIVERED-promoted' : 'st-DELIVERED-pending');
+    const badgeText = t.release_label || (t.promoted ? '已提Master' : '已交付·待测');
+    return `
     <tr>
       <td>
-        ${t.promoted
-          ? '<span class="cron-badge on">已转正 Master</span>'
-          : '<span class="cron-badge" style="background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;">待提 Master</span>'}
+        <span class="status-badge ${badgeCls}">${esc(badgeText)}</span>
       </td>
       <td>
         <div>
-          <a href="javascript:void(0)" onclick="jumpToWorkbenchTask(${Number(t.id)})" title="点击跳转回任务工作台详情"><b>#${esc(t.zentao_id)}</b></a>
+          <a href="javascript:void(0)" onclick="jumpToWorkbenchTask(${Number(t.id)})" title="点击跳转回任务工作台 10.上线 节点"><b>#${esc(t.zentao_id)}</b></a>
           <span style="margin-left:6px;">${esc(t.title)}</span>
         </div>
         <div class="hint">
@@ -213,12 +219,13 @@ function renderReleasePage() {
       </td>
       <td class="hint">${esc(t.updated_at || '-')}</td>
       <td class="cron-ops">
-        <button class="mini-btn" onclick="jumpToWorkbenchTask(${Number(t.id)})">📋 工作台</button>
+        <button class="mini-btn" onclick="jumpToWorkbenchTask(${Number(t.id)})">📋 10.上线</button>
         <button class="mini-btn" ${releaseState.runningAction ? 'disabled' : ''} onclick="runReleaseByInput(true, '${esc(t.zentao_id)}')">🔎 预检</button>
         <button class="mini-btn primary" ${releaseState.runningAction ? 'disabled' : ''} onclick="runReleaseByInput(false, '${esc(t.zentao_id)}')">🚀 提 Master & SQL</button>
       </td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   const histRows = history.map(h => {
     const linked = taskIndex[String(h.zentao_id || '')];
@@ -355,4 +362,193 @@ function renderReleasePage() {
         </div>
       </div>
     </div>`;
+}
+
+function renderTaskReleaseStageHtml(t, d) {
+  const art = d?.artifacts || {};
+  const mrRel = d?.master_release || null;
+  const mw = d?.mr_watch || null;
+  const mwMrs = mw?.mrs || [];
+  const mwPending = (mw?.pending_comments || []).length;
+
+  if (t.status !== 'DELIVERED') {
+    const curStage = typeof defaultStageForTask === 'function' ? defaultStageForTask(t) : 'deliver';
+    return `
+      <div class="section-card">
+        <h4 style="margin-bottom:8px;">🚀 10. 生产上线与 ODC 工单控制台</h4>
+        <div class="empty-state" style="padding:28px 16px;">
+          <div class="empty-title">尚未到达 10.上线 阶段</div>
+          <div style="margin-bottom:12px;">
+            请先在「9.交付」完成代码提交与建 MR 送测。测试测完在「订单组代码提交通知群」@你提 master 时，本阶段会自动核验生产库 SQL、提 ODC 工单并将 Master MR 去 Draft 指派组长；你也可以届时在此手动预检或一键执行。
+          </div>
+          <button class="primary mini-btn" onclick="switchTab('${esc(curStage)}')">返回当前阶段 →</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const phase = t.release_phase || 'pending_test';
+  const badgeCls = typeof taskStatusBadgeClass === 'function' ? taskStatusBadgeClass(t) : 'st-DELIVERED';
+  const badgeLbl = typeof taskStatusLabel === 'function' ? taskStatusLabel(t) : (t.release_label || '已交付');
+
+  // GitLab MR 汇总（同时展示 dev 与 master MR 方便确认测试分支是否已合入）
+  const devMrs = mwMrs.filter(m => m.target === 'dev');
+  const relMrs = (mrRel?.mrs && mrRel.mrs.length)
+    ? mrRel.mrs.map(m => ({
+        iid: m.mr_iid,
+        target: 'master',
+        state: m.already_merged ? 'merged' : 'opened',
+        web_url: m.web_url,
+        assignee: m.assignee_username || '',
+        conflict_resolved: Boolean(m.conflict_resolved),
+      }))
+    : mwMrs.filter(m => m.target === 'master').map(m => ({
+        iid: m.iid,
+        target: 'master',
+        state: m.state || 'opened',
+        web_url: m.web_url,
+        assignee: '',
+        conflict_resolved: false,
+      }));
+
+  const mrSummaryHtml = (devMrs.length || relMrs.length) ? `
+    <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px;">
+      ${devMrs.map(m => `
+        <span>测试分支：<a href="${esc(m.web_url)}" target="_blank" rel="noopener">!${esc(m.iid)} (dev · ${esc(m.state)}) ↗</a></span>
+      `).join('')}
+      ${relMrs.map(m => `
+        <span>生产分支：<a href="${esc(m.web_url)}" target="_blank" rel="noopener"><b>!${esc(m.iid)} (master · ${esc(m.state)}${m.assignee && m.state !== 'merged' ? ' → ' + esc(m.assignee) : ''})</b> ↗</a>
+        ${m.conflict_resolved ? '<span class="cron-badge on" style="margin-left:4px;">已自动解冲突</span>' : ''}</span>
+      `).join('')}
+    </div>
+  ` : '<span class="hint">暂未记录关联 MR，点击「🔎 只读预检」将自动从 GitLab 检索本任务对应的 Master MR。</span>';
+
+  // 生产 SQL 与 ODC 工单汇总
+  let sqlSummaryHtml = '<span class="hint">尚未执行生产 SQL 核验 —— 点击右上角「🔎 只读预检」实时比对亿品/梦旋生产库表结构与 ODC 历史工单。</span>';
+  if (mrRel) {
+    const totalSql = Number(mrRel.sql_count || 0);
+    const pendingSql = Number(mrRel.pending_sql_count ?? totalSql);
+    const execDoneCnt = Math.max(0, totalSql - pendingSql);
+    const stratBadge = totalSql === 0
+      ? '<span class="cron-badge off">无生产 SQL</span>'
+      : (pendingSql === 0
+          ? `<span class="cron-badge on">✓ 全部已在生产执行 (${execDoneCnt}/${totalSql})</span>`
+          : _renderStrategyBadge(mrRel.execution_strategy, mrRel.scheduled_time_str, pendingSql));
+
+    const newTicketLinks = (mrRel.odc_tickets || []).map(tk => {
+      const ids = tk.flow_instance_ids || [];
+      const urls = tk.ticket_urls || [];
+      const links = ids.map((fid, i) =>
+        urls[i]
+          ? `<a href="${esc(urls[i])}" target="_blank" rel="noopener">ODC #${esc(fid)} ↗</a>`
+          : `ODC #${esc(fid)}`
+      ).join(' / ');
+      return `<span>新建工单：${links} <span class="hint">(${esc(tk.database_summary || '')})</span></span>`;
+    }).join(' · ');
+
+    const existFlows = (mrRel.existing_odc_flows || []).map(f => {
+      const fid = f.id || '';
+      const st = f.status || '-';
+      const url = f.web_url || '';
+      const envLbl = f.env_label || '';
+      return url
+        ? `<a href="${esc(url)}" target="_blank" rel="noopener">ODC #${esc(fid)}</a> <span class="hint">${esc(envLbl)} [${esc(st)}]</span>`
+        : `ODC #${esc(fid)} <span class="hint">${esc(envLbl)} [${esc(st)}]</span>`;
+    }).join(' · ');
+
+    sqlSummaryHtml = `
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px;">
+        ${stratBadge}
+        ${totalSql > 0 ? `<span class="hint">提取 ${totalSql} 条生产 SQL（已执行 ${execDoneCnt} 条 / 待提交 ${pendingSql} 条）</span>` : ''}
+        ${newTicketLinks ? `<span>${newTicketLinks}</span>` : ''}
+        ${existFlows ? `<span>关联 ODC 工单：${existFlows}</span>` : ''}
+      </div>
+    `;
+  }
+
+  const reviewWarnHtml = mwPending > 0 ? `
+    <div style="margin-bottom:10px;padding:8px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:7px;color:#92400e;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span>⚠️ 当前还有 <strong>${mwPending}</strong> 条已开启审查的 GitLab 评审评论未处理完，建议先在「9.交付」闭环后再转正 Master MR。</span>
+      <button class="mini-btn" onclick="switchTab('deliver')">去 9.交付 查看评论 →</button>
+    </div>
+  ` : '';
+
+  const blockedHtml = (mrRel && !mrRel.ok && mrRel.blocked_reason) ? `
+    <div style="margin-bottom:10px;padding:8px 12px;background:#fef2f2;border:1px solid #fecaca;border-radius:7px;color:#b91c1c;font-size:13px;">
+      <strong>🛑 上线阻断需介入：</strong>${esc(mrRel.blocked_reason)}
+    </div>
+  ` : '';
+
+  const todos = mrRel?.non_sql_todos || [];
+  const todosHtml = todos.length ? `
+    <div style="margin-top:10px;padding:8px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:7px;color:#92400e;font-size:13px;">
+      <strong>🔔 仍需人工确认的非 SQL 上线事项（Nacos / 配置 / 授权 / 定时任务）：</strong>
+      <ul style="margin:4px 0 0 18px;padding:0;">
+        ${todos.map(item => `<li>${esc(item)}</li>`).join('')}
+      </ul>
+    </div>
+  ` : '';
+
+  const releaseSlotBtn = (phase === 'merged' && t.repo_slot && !t.is_running)
+    ? `<button class="mini-btn" style="border-color:#16a34a;color:#15803d;" onclick="releaseSlot('${esc(t.repo_slot)}')" title="Master MR 已合并上线，可安全释放独立仓库槽位">🔓 释放仓库锁 (${esc(t.repo_slot)})</button>`
+    : '';
+
+  const execBtnHtml = phase === 'merged'
+    ? `<button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)" title="Master MR 已合并，若仍有补充 SQL 需补提工单可再次执行">↻ 重新执行上线核验</button>`
+    : `<button class="primary mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">🚀 提 ODC 工单 &amp; 转正 Master MR</button>`;
+
+  const reportDocUrl = `/api/tasks/${t.id}/docs/master_release`;
+  const reportCardHtml = art.master_release_md ? `
+    <div class="section-card">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+        <h4 style="margin:0;">
+          📄 10.上线核验与执行报告（docs/master-release.md）
+          ${mrRel?.dry_run ? '<span class="cron-badge off" style="margin-left:6px;">最近为只读预检</span>' : '<span class="cron-badge on" style="margin-left:6px;">正式执行记录</span>'}
+        </h4>
+        <div class="row" style="gap:8px;align-items:center;">
+          ${mrRel?.updated_at ? `<span class="hint">更新于 ${esc(mrRel.updated_at)}</span>` : ''}
+          <a class="mini-btn" href="${esc(reportDocUrl)}" target="_blank" rel="noopener" style="text-decoration:none;">全屏阅读页 ↗</a>
+        </div>
+      </div>
+      <div class="md-body">${renderMarkdown(art.master_release_md)}</div>
+    </div>
+  ` : '';
+
+  return `
+    <div class="section-card" style="border-color:${phase === 'blocked' ? '#dc2626' : (phase === 'merged' ? '#16a34a' : (phase === 'promoted' ? '#0f766e' : '#cbd5e1'))};">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+        <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;">
+          <h4 style="margin:0;">🚀 10. 生产上线与 ODC 工单控制台</h4>
+          <span class="status-badge ${badgeCls}">${esc(badgeLbl)}</span>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+          <select id="relTaskStrategySelect-${t.id}" class="mini-select" style="width:auto;min-width:205px;" title="SQL 执行策略：默认按生产表行数(<100,000)自动判定立即执行或晚上 22:00 定时执行">
+            <option value="">🤖 自动判定 SQL 时间（立即 vs 22:00）</option>
+            <option value="AUTO">⚡ 强制立即执行 (AUTO)</option>
+            <option value="TIMER">🕙 强制 22:00 定时 (TIMER)</option>
+          </select>
+          <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, true)">🔎 只读预检</button>
+          ${execBtnHtml}
+          ${releaseSlotBtn}
+          <button class="mini-btn" onclick="openMasterReleaseForTask('${esc(t.zentao_id)}', false)" title="查看通知群监听状态、全局上线台账与外部手工单号">🌐 全局上线台 ↗</button>
+        </div>
+      </div>
+
+      <div class="hint" style="margin-bottom:10px;">
+        自动触发：常驻监听「订单组代码提交通知群」测试 <code>@你</code> 提 master 消息（0 AI 额度）；收到后自动执行冲突自愈 → 生产库 SQL 只读防重核验与 ODC 提单 → Master MR 去 Draft 指派组长。
+      </div>
+
+      ${reviewWarnHtml}
+      ${blockedHtml}
+
+      <div style="display:grid;gap:8px;padding:10px 12px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;">
+        <div><strong>1. GitLab 分支与 Master MR：</strong>${mrSummaryHtml}</div>
+        <div><strong>2. 生产 SQL 核验与 ODC 工单：</strong>${sqlSummaryHtml}</div>
+      </div>
+
+      ${todosHtml}
+      <div id="masterReleaseResultBox-${t.id}" style="display:none;margin-top:10px;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;"></div>
+    </div>
+    ${reportCardHtml}
+  `;
 }

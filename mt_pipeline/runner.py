@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from mt_pipeline.config import AppConfig, StageEngineConfig
-from mt_pipeline.db import Database
+from mt_pipeline.db import Database, utc_now_iso
 from mt_pipeline.dingtalk_bot import format_next_actions_menu
 from mt_pipeline.engines import (
     EngineResult,
@@ -25,6 +25,7 @@ from mt_pipeline.engines import (
     run_engine,
 )
 from mt_pipeline.gates import (
+    BuildTestGateResult,
     check_scope_drift,
     collect_branch_changed_files,
     collect_review_diff_bundle,
@@ -42,7 +43,19 @@ from mt_pipeline.mr_deliver import (
     DeliverError,
     check_worktree_whitespace,
     execute_mr_deliver,
+    execute_multi_repo_mr_deliver,
     run_mr_dry_run,
+)
+from mt_pipeline.multi_repo import (
+    collect_task_changed_files,
+    format_task_repos_display,
+    get_task_bound_repos,
+    get_task_target_projects,
+    infer_projects_from_text,
+    known_project_names,
+    normalize_project_list,
+    parse_target_projects_from_plan,
+    resolve_readonly_reference_repos,
 )
 from mt_pipeline.mr_watch import (
     apply_triage_to_comments,
@@ -274,6 +287,13 @@ class PipelineRunner:
         if not overrides or not isinstance(overrides, dict):
             return base.model_copy(deep=True)
         merged = base.model_dump()
+        ov_engine = overrides.get("engine")
+        if ov_engine and str(ov_engine).strip().lower() != (base.engine or "").strip().lower():
+            # 跨引擎覆盖且未显式指定新模型/强度时，不继承原默认引擎的 model/effort
+            if "model" not in overrides or overrides.get("model") is None:
+                merged["model"] = ""
+            if "effort" not in overrides or overrides.get("effort") is None:
+                merged["effort"] = ""
         for k, v in overrides.items():
             if v is not None and k in merged:
                 merged[k] = v
@@ -312,6 +332,232 @@ class PipelineRunner:
             project=task["project"],
             branch=task.get("branch_name") or "",
             existing_dir=task.get("workspace_dir"),
+        )
+
+    def _collect_task_review_bundle(
+        self, task: Dict[str, Any], *, max_chars: int = 26000
+    ) -> Tuple[str, str, List[str]]:
+        """采集单仓或多绑定仓的变更摘要、diff 文本与分支变更文件列表。"""
+        bound = get_task_bound_repos(task)
+        if len(bound) <= 1:
+            rp = Path(bound[0]["repo_path"]) if bound else Path(task["repo_path"])
+            st_sum, diff_txt = collect_review_diff_bundle(
+                rp, self.config.git.ignored_untracked, max_chars=max_chars
+            )
+            br_changed = collect_branch_changed_files(
+                rp, self.config.git.ignored_untracked
+            )
+            return st_sum, diff_txt, br_changed
+
+        per_budget = max(4000, max_chars // len(bound))
+        st_parts: List[str] = []
+        diff_parts: List[str] = []
+        all_changed: List[str] = []
+        for b in bound:
+            rp = Path(b["repo_path"])
+            if not rp.exists():
+                continue
+            head = f"[{b['project']} / {b['repo_slot']}]"
+            st_one, diff_one = collect_review_diff_bundle(
+                rp, self.config.git.ignored_untracked, max_chars=per_budget
+            )
+            st_parts.append(f"{head}\n{st_one}")
+            diff_parts.append(f"### 仓库 {head}（`{rp}`）\n{diff_one}")
+            for rel in collect_branch_changed_files(rp, self.config.git.ignored_untracked):
+                all_changed.append(f"{b['repo_slot']}::{rel}")
+        return "\n\n".join(st_parts), "\n\n".join(diff_parts)[:max_chars], all_changed
+
+    def _ensure_bound_repos_for_implement(
+        self, task_id: int, *, skip_branch_prepare: bool = False
+    ) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
+        """进入 4.IMPLEMENT 编码阶段时，按确认的 target_projects 原子锁定 1~N 个仓库槽位并准备同名分支。"""
+        task = self.db.get_task(task_id)
+        assert task is not None
+        known_projs = known_project_names(self.config)
+        target_projects = get_task_target_projects(task, known_projs)
+        if not target_projects:
+            target_projects = [str(task.get("project") or "trade_cloud")]
+
+        extra = dict(task.get("extra_context") or {})
+        pref_slots: Dict[str, str] = dict(extra.get("preferred_slots") or {})
+        if task.get("repo_slot") and task.get("project") and task["project"] not in pref_slots:
+            pref_slots[str(task["project"])] = str(task["repo_slot"])
+
+        all_pool_slots = self.db.list_repo_slots()
+        if not all_pool_slots and task.get("repo_slot") and task.get("repo_path"):
+            # 兼容未初始化 repo_slots 表的独立单测夹具
+            fallback_bound = [
+                {
+                    "project": str(task["project"]),
+                    "repo_slot": str(task["repo_slot"]),
+                    "repo_path": str(task["repo_path"]),
+                    "branch_name": str(task.get("branch_name") or ""),
+                }
+            ]
+            return task, fallback_bound
+
+        locked_now = {r["name"]: r for r in self.db.list_task_locked_slots(task_id)}
+        existing_bound = get_task_bound_repos(task)
+        already_matched = (
+            bool(existing_bound)
+            and [b["project"] for b in existing_bound] == target_projects
+            and all(b["repo_slot"] in locked_now for b in existing_bound)
+        )
+
+        if already_matched:
+            acquired_slots = [locked_now[b["repo_slot"]] for b in existing_bound]
+        else:
+            acquired_slots = self.repo_pool.acquire_slots_atomic(
+                task_id=task_id,
+                projects=target_projects,
+                preferred_slots=pref_slots,
+            )
+
+        target_branch = task.get("branch_name") or build_branch_name(
+            author=self.config.git.branch_author,
+            item_type=task["item_type"],
+            zentao_id=task["zentao_id"],
+            title=task.get("title") or f"task-{task['zentao_id']}",
+        )
+        use_existing = bool(extra.get("existing_branch"))
+        fetch_remote = not bool(extra.get("skip_git_fetch"))
+
+        need_prepare = (not skip_branch_prepare) or (not already_matched)
+        bound_repos: List[Dict[str, str]] = []
+        for s in acquired_slots:
+            if need_prepare:
+                base_br = str(s.get("base_branch") or "master").strip() or "master"
+                branch_info = self.repo_pool.prepare_branch(
+                    repo_path=s["path"],
+                    base_branch=base_br,
+                    target_branch=target_branch,
+                    use_existing_branch=use_existing,
+                    fetch_remote=fetch_remote,
+                )
+                self.db.add_event(
+                    task_id,
+                    "BRANCH_READY",
+                    f"[{s['project']}/{s['name']}] 分支就绪：{branch_info['branch']} ({branch_info['action']})",
+                )
+            bound_repos.append(
+                {
+                    "project": str(s["project"]),
+                    "repo_slot": str(s["name"]),
+                    "repo_path": str(s["path"]),
+                    "branch_name": target_branch,
+                }
+            )
+
+        extra["target_projects"] = target_projects
+        extra["bound_repos"] = bound_repos
+        primary = bound_repos[0]
+        updated_task = self.db.update_task(
+            task_id,
+            project=primary["project"],
+            repo_slot=primary["repo_slot"],
+            repo_path=primary["repo_path"],
+            branch_name=target_branch,
+            extra_context=extra,
+        )
+        if not already_matched:
+            bound_desc = ", ".join(f"{b['project']}({b['repo_slot']})" for b in bound_repos)
+            self.db.add_event(
+                task_id,
+                "REPOS_BOUND",
+                f"已锁定编码仓库槽位：{bound_desc}（分支：{target_branch}）",
+                {"bound_repos": bound_repos},
+            )
+        return updated_task, bound_repos
+
+    def _run_multi_or_single_build_gate(
+        self, task: Dict[str, Any], log_file: Path, tw: TraceWriter
+    ) -> BuildTestGateResult:
+        """对单个或多个已绑定仓库依次执行确定性 BUILD_TEST 硬门禁并汇总结果。"""
+        bound = get_task_bound_repos(task)
+        if len(bound) <= 1:
+            rp = Path(bound[0]["repo_path"]) if bound else Path(task["repo_path"])
+            return run_build_and_test_gate(
+                self.config,
+                task=task,
+                repo_path=rp,
+                log_file=log_file,
+                trace_writer=tw,
+            )
+
+        results: List[Tuple[Dict[str, str], BuildTestGateResult]] = []
+        for idx, b in enumerate(bound):
+            rp = Path(b["repo_path"])
+            sub_task = {
+                **task,
+                "project": b["project"],
+                "repo_slot": b["repo_slot"],
+                "repo_path": b["repo_path"],
+                # 自定义单测命令仅作用于主仓，协同仓按各自项目契约自动推断
+                "test_command": (task.get("test_command") or "") if idx == 0 else "",
+            }
+            sub_log = log_file.with_name(f"{log_file.stem}-{b['repo_slot']}.log")
+            tw.emit("system", f"开始构建/单测门禁 [{idx + 1}/{len(bound)}]：{b['project']} ({b['repo_slot']})")
+            res = run_build_and_test_gate(
+                self.config,
+                task=sub_task,
+                repo_path=rp,
+                log_file=sub_log,
+                trace_writer=tw,
+            )
+            results.append((b, res))
+            if res.resource_blocked:
+                return res
+
+        # 合并日志文件与聚合报告
+        log_chunks: List[str] = []
+        md_sections: List[str] = []
+        cmd_list: List[str] = []
+        tail_failed: List[str] = []
+        all_passed = all(r.passed for _, r in results)
+        all_skipped = all(r.skipped for _, r in results)
+        total_run = sum(r.tests_run for _, r in results)
+        total_fail = sum(r.tests_failed for _, r in results)
+        total_err = sum(r.tests_errors for _, r in results)
+        total_dur = sum(r.duration_ms for _, r in results)
+        first_fail_rc = next((r.exit_code for _, r in results if not r.passed and r.exit_code != 0), 0 if all_passed else 1)
+
+        for b, r in results:
+            tag = f"{b['project']} ({b['repo_slot']})"
+            cmd_list.append(f"[{b['project']}] {r.command_display}")
+            sub_log_p = log_file.with_name(f"{log_file.stem}-{b['repo_slot']}.log")
+            if sub_log_p.exists():
+                log_chunks.append(f"=== {tag} ===\n" + sub_log_p.read_text(encoding="utf-8", errors="replace"))
+            md_sections.append(f"## 仓库：{tag}\n\n" + r.report_markdown.lstrip("#").lstrip())
+            if not r.passed:
+                tail_failed.append(f"=== 失败仓库：{tag} ===\n命令：{r.command_display}\n{r.output_tail[-2000:]}")
+
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text("\n\n".join(log_chunks), encoding="utf-8")
+
+        per_sum = "；".join(
+            f"{b['project']}: {'PASS' if r.passed else 'FAILED'}({r.summary})"
+            for b, r in results
+        )
+        overall_label = "PASS 通过" if all_passed else "FAILED 未通过"
+        merged_md = (
+            f"# 编译与单测硬门禁报告（BUILD_TEST · 共 {len(results)} 个仓库）\n\n"
+            f"- 结论：**{overall_label}**\n"
+            f"- 汇总：{per_sum}\n"
+            f"- 总用例：`Tests run={total_run}, Failures={total_fail}, Errors={total_err}` | 总耗时：`{total_dur / 1000:.1f}s`\n\n"
+            + "\n\n".join(md_sections)
+        )
+        return BuildTestGateResult(
+            passed=all_passed,
+            skipped=all_skipped,
+            command_display=" && ".join(cmd_list),
+            exit_code=0 if all_passed else first_fail_rc,
+            tests_run=total_run,
+            tests_failed=total_fail,
+            tests_errors=total_err,
+            duration_ms=total_dur,
+            summary=per_sum[:380],
+            output_tail="\n\n".join(tail_failed) if tail_failed else (results[-1][1].output_tail if results else ""),
+            report_markdown=merged_md,
         )
 
     # ==================== 公开触发入口 ====================
@@ -703,8 +949,8 @@ class PipelineRunner:
                 )
                 if fresh_session:
                     repo_path = Path(task["repo_path"])
-                    _, diff_bundle = collect_review_diff_bundle(
-                        repo_path, self.config.git.ignored_untracked, max_chars=14000
+                    _, diff_bundle, _ = self._collect_task_review_bundle(
+                        task, max_chars=14000
                     )
                     fix_prompt = build_fix_fresh_prompt(
                         config=self.config,
@@ -772,8 +1018,8 @@ class PipelineRunner:
             review_md = ws.read_text(ws.review_report_path)
             if fresh_session:
                 repo_path = Path(task["repo_path"])
-                _, diff_bundle = collect_review_diff_bundle(
-                    repo_path, self.config.git.ignored_untracked, max_chars=14000
+                _, diff_bundle, _ = self._collect_task_review_bundle(
+                    task, max_chars=14000
                 )
                 fix_prompt = build_fix_fresh_prompt(
                     config=self.config,
@@ -819,8 +1065,8 @@ class PipelineRunner:
                 raise RepoPoolError("仓库路径不存在或已释放，无法核实 MR 评审意见")
             ws = self._load_workspace(task)
             repo_path = Path(task["repo_path"])
-            _, diff_bundle = collect_review_diff_bundle(
-                repo_path, self.config.git.ignored_untracked, max_chars=12000
+            _, diff_bundle, _ = self._collect_task_review_bundle(
+                task, max_chars=12000
             )
             base_eng = self.resolve_stage_engine(task, "review")
             eng_cfg = base_eng.model_copy(update={"readonly": True})
@@ -872,6 +1118,9 @@ class PipelineRunner:
                 report_text=triage_md,
                 require_non_empty=True,
             )
+            if after_mtime > before_mtime:
+                ws.touch_report_updated_at(ws.mr_triage_path)
+                triage_md = ws.read_text(ws.mr_triage_path).strip()
             after_dirty = snapshot_dirty_fingerprint(
                 repo_path, self.config.git.ignored_untracked
             )
@@ -1286,6 +1535,9 @@ class PipelineRunner:
             self.db,
             current_task_id=task_id,
             project=task["project"],
+            target_projects=get_task_target_projects(
+                task, known_project_names(self.config)
+            ),
             candidate_files=files,
         )
 
@@ -1296,7 +1548,7 @@ class PipelineRunner:
         self.db.mutate_extra_context(task_id, _upd)
         if conflicts:
             brief = "；".join(
-                f"#{c['zentao_id']}({c['status']}): {', '.join(c['overlap_files'][:3])}"
+                f"#{c['zentao_id']}({c.get('status_label') or c['status']}): {', '.join(c['overlap_files'][:3])}"
                 for c in conflicts[:3]
             )
             self.db.add_event(
@@ -1609,13 +1861,43 @@ class PipelineRunner:
                 user_notes=task.get("user_notes") or "",
             )
 
-            preferred_slot = task.get("repo_slot") or None
-            slot = self.repo_pool.acquire_slot(
-                task_id=task_id,
-                project=task["project"],
-                preferred_slot=preferred_slot,
-                allow_dirty_preferred=True,
+            known_projs = known_project_names(self.config)
+            extra_mut = dict(extra)
+            pref_slots: Dict[str, str] = dict(extra_mut.get("preferred_slots") or {})
+            if task.get("repo_slot") and task.get("project"):
+                pref_slots.setdefault(str(task["project"]), str(task["repo_slot"]))
+
+            # 自动初判目标项目（待办池入台或显式开启自动识别时，结合禅道标题+正文初判）
+            preset_targets = normalize_project_list(
+                extra_mut.get("target_projects"), known_projs
             )
+            if preset_targets:
+                target_projects = preset_targets
+            elif extra_mut.get("auto_detect_project") or extra_mut.get("source") == "zentao_inbox":
+                target_projects = infer_projects_from_text(
+                    title,
+                    zentao_md,
+                    projects=self.config.projects,
+                    default_project=task["project"],
+                )
+                target_projects = normalize_project_list(
+                    target_projects, known_projs, fallback_project=task["project"]
+                )
+            else:
+                target_projects = normalize_project_list(
+                    [task["project"]], known_projs, fallback_project=task["project"]
+                )
+            primary_project = target_projects[0] if target_projects else task["project"]
+
+            # 只读阶段（1.接单 -> 2.需求解读 -> 3.方案）绝不抢占独占写锁！仅挑选本地已存在的只读参考目录
+            slots_live = self.repo_pool.list_slots_with_live_status()
+            primary_ref, all_refs = resolve_readonly_reference_repos(
+                self.config, slots_live, primary_project
+            )
+            if primary_ref is None:
+                raise RepoPoolError(
+                    f"仓库池中没有本地已存在的克隆仓库目录，无法开展只读分析（目标项目：{primary_project}）"
+                )
 
             branch_name = task.get("branch_name") or build_branch_name(
                 author=self.config.git.branch_author,
@@ -1628,7 +1910,7 @@ class PipelineRunner:
                 self.config.paths.agent_workspace_root,
                 zentao_id=task["zentao_id"],
                 title=title,
-                project=task["project"],
+                project=primary_project,
                 branch=branch_name,
                 existing_dir=task.get("workspace_dir"),
             )
@@ -1640,16 +1922,37 @@ class PipelineRunner:
             )
             ws.write_text(ws.zentao_md_path, zentao_md)
 
+            extra_mut["target_projects"] = target_projects
+            extra_mut["readonly_ref_slot"] = primary_ref["name"]
+            extra_mut["project_ref_paths"] = {
+                proj: s["path"] for proj, s in all_refs.items()
+            }
+            if pref_slots:
+                extra_mut["preferred_slots"] = pref_slots
+
+            # 若此前该任务未锁定任何槽位，保持 repo_slot=None（免锁只读态）；若重跑 intake 时本单已持有槽位锁则保留
+            held_slots = self.db.list_task_locked_slots(task_id)
+            keep_slot = held_slots[0]["name"] if held_slots else None
+            keep_path = held_slots[0]["path"] if held_slots else primary_ref["path"]
+
             self.db.update_task(
                 task_id,
                 title=title,
+                project=primary_project,
                 zentao_data=zentao_data,
-                repo_slot=slot["name"],
-                repo_path=slot["path"],
+                repo_slot=keep_slot,
+                repo_path=keep_path,
                 branch_name=branch_name,
                 workspace_dir=str(ws.dir),
+                extra_context=extra_mut,
             )
-            summary = f"已接单《{title}》并锁定仓库 {slot['name']}（计划分支：{branch_name}）"
+            proj_disp = "+".join(target_projects)
+            lock_note = (
+                f"已持有槽位 {keep_slot}"
+                if keep_slot
+                else f"免锁只读参考 {primary_ref['name']}，待批准方案后锁定编码仓"
+            )
+            summary = f"已接单《{title}》（初判项目：{proj_disp}，{lock_note}，计划分支：{branch_name}）"
             self.db.finish_step_run(run_id, status="SUCCESS", exit_code=0, summary=summary)
             self.db.add_event(task_id, "INTAKE_DONE", summary)
         except Exception as exc:
@@ -1766,7 +2069,7 @@ class PipelineRunner:
         )
         if result.exit_code != 0 or quota_in_req:
             if after_mtime > before_mtime and prev_req_backup.strip():
-                ws.write_text(ws.requirement_path, prev_req_backup)
+                ws.write_text(ws.requirement_path, prev_req_backup, stamp_updated_at=False)
             if quota_in_req and result.exit_code == 0:
                 result.exit_code = 1
                 result.error_summary = (
@@ -1801,6 +2104,9 @@ class PipelineRunner:
             report_text=req_final,
             require_non_empty=True,
         )
+        if after_mtime > before_mtime:
+            ws.touch_report_updated_at(ws.requirement_path)
+            req_final = ws.read_text(ws.requirement_path)
 
         after_dirty = (
             snapshot_dirty_fingerprint(repo_path, self.config.git.ignored_untracked)
@@ -1861,29 +2167,34 @@ class PipelineRunner:
 
         # 防失忆补偿：若上次用户刚发完回复但本轮因熔断/异常失败，用户点「重跑 analyze」且未重填指令时，自动续接最后那条未完成的用户回复
         effective_feedback = feedback.strip()
+        feedback_ts = ""
         if effective_feedback:
+            feedback_ts = utc_now_iso()
             self.db.add_message(
                 task_id,
                 stage="analyze",
                 role="user",
                 content=effective_feedback,
                 session_id=prev_sid or "",
+                created_at=feedback_ts,
             )
             history_messages.append(
                 {
                     "stage": "analyze",
                     "role": "user",
                     "content": effective_feedback,
-                    "created_at": "",
+                    "created_at": feedback_ts,
                 }
             )
         elif resume and history_messages and history_messages[-1].get("role") == "user":
             effective_feedback = str(history_messages[-1].get("content") or "").strip()
+            feedback_ts = str(history_messages[-1].get("created_at") or "")
 
         if prev_sid and effective_feedback:
             prompt = build_plan_chat_resume_prompt(
                 workspace=ws,
                 user_message=effective_feedback,
+                message_at=feedback_ts,
                 history_messages=history_messages,
             )
         else:
@@ -1894,6 +2205,7 @@ class PipelineRunner:
                 workspace=ws,
                 repo_path=repo_path,
                 feedback=effective_feedback,
+                feedback_at=feedback_ts,
                 history_messages=history_messages,
             )
 
@@ -1938,6 +2250,7 @@ class PipelineRunner:
                 workspace=ws,
                 repo_path=repo_path,
                 feedback=effective_feedback,
+                feedback_at=feedback_ts,
                 history_messages=history_messages,
             )
             run_id, result = self._execute_ai_step(
@@ -1959,7 +2272,7 @@ class PipelineRunner:
         )
         if result.exit_code != 0 or quota_in_plan:
             if after_mtime > before_mtime and prev_plan_backup.strip():
-                ws.write_text(ws.plan_path, prev_plan_backup)
+                ws.write_text(ws.plan_path, prev_plan_backup, stamp_updated_at=False)
             if quota_in_plan and result.exit_code == 0:
                 result.exit_code = 1
                 result.error_summary = f"AI 引擎触发额度/限流限制（已保留原方案不被覆盖）：{quota_in_plan}"
@@ -1992,6 +2305,8 @@ class PipelineRunner:
             report_text=ws.read_text(ws.plan_path),
             require_non_empty=True,
         )
+        if after_mtime > before_mtime:
+            ws.touch_report_updated_at(ws.plan_path)
 
         after_dirty = snapshot_dirty_fingerprint(
             repo_path, self.config.git.ignored_untracked
@@ -2027,8 +2342,33 @@ class PipelineRunner:
                 f"自动准备产品沟通草稿跳过: {str(exc)[:200]}",
             )
 
-        # 提取方案预计改动文件并做跨单冲突预警（0 AI 额度）
+        # 提取方案预计改动文件与 AI 核实后的目标修改仓库清单（0 AI 额度）
         plan_text_now = ws.read_text(ws.plan_path)
+        known_projs = known_project_names(self.config)
+        cur_targets = get_task_target_projects(task, known_projs)
+        detected_targets = parse_target_projects_from_plan(
+            plan_text_now, known_projs, fallback=cur_targets
+        )
+        if detected_targets:
+            def _sync_targets(ex: Dict[str, Any]) -> None:
+                ex["target_projects"] = detected_targets
+
+            self.db.mutate_extra_context(task_id, _sync_targets)
+            if not self.db.list_task_locked_slots(task_id) and detected_targets[0] != task.get("project"):
+                ref_map = (task.get("extra_context") or {}).get("project_ref_paths") or {}
+                new_ref_path = ref_map.get(detected_targets[0]) or task.get("repo_path")
+                self.db.update_task(
+                    task_id, project=detected_targets[0], repo_path=new_ref_path
+                )
+            if detected_targets != cur_targets:
+                self.db.add_event(
+                    task_id,
+                    "TARGET_PROJECTS_DETECTED",
+                    f"方案分析识别本次需修改仓库：{', '.join(detected_targets)}",
+                    {"target_projects": detected_targets},
+                )
+        task = self.db.get_task(task_id) or task
+
         planned_files = extract_mentioned_files(plan_text_now)
         conflicts = self._record_and_check_file_conflicts(
             task_id, files=planned_files, field_key="planned_files", stage_label="闸门A"
@@ -2108,7 +2448,7 @@ class PipelineRunner:
         self._notify(
             task_id,
             f"{card_title}\n"
-            f"仓库：{task['repo_slot']} | 引擎：{eng_cfg.engine} | {qa_summary}{conflict_line}\n\n"
+            f"仓库：{format_task_repos_display(task)} | 引擎：{eng_cfg.engine} | {qa_summary}{conflict_line}\n\n"
             f"{body_text}\n\n"
             f"{format_next_actions_menu(TaskStatus.WAIT_PLAN_APPROVAL.value, task['zentao_id'])}\n"
             f"{req_doc_line}"
@@ -2329,27 +2669,13 @@ class PipelineRunner:
             current_stage="implement",
             error_message="",
         )
+        # 在正式进入 4.编码 时原子锁定 1~N 个目标项目的干净槽位并切好分支
+        task, bound_repos = self._ensure_bound_repos_for_implement(
+            task_id,
+            skip_branch_prepare=bool(resume_prompt or skip_branch_prepare),
+        )
         ws = self._load_workspace(task)
         repo_path = Path(task["repo_path"])
-        slot = self.db.get_repo_slot(task["repo_slot"])
-        base_branch = slot["base_branch"] if slot else "master"
-        extra = task.get("extra_context") or {}
-        use_existing = bool(extra.get("existing_branch"))
-
-        # 仅首次编码需要准备分支；修复回炉已在目标分支上
-        if not resume_prompt and not skip_branch_prepare:
-            branch_info = self.repo_pool.prepare_branch(
-                repo_path=repo_path,
-                base_branch=base_branch,
-                target_branch=task["branch_name"],
-                use_existing_branch=use_existing,
-                fetch_remote=not bool(extra.get("skip_git_fetch")),
-            )
-            self.db.add_event(
-                task_id,
-                "BRANCH_READY",
-                f"分支就绪：{branch_info['branch']} ({branch_info['action']})",
-            )
 
         # 首次正式编码（非带报错回炉修复）在切好分支后立即并行启动阶段 A 测试数据预造
         if not resume_prompt:
@@ -2450,11 +2776,19 @@ class PipelineRunner:
             report_text=ws.read_text(ws.implement_report_path),
             require_non_empty=True,
         )
+        if after_mtime > before_mtime:
+            ws.touch_report_updated_at(ws.implement_report_path)
         self._clear_pending_implement_retry(task_id)
 
-        touched_files = collect_branch_changed_files(
-            repo_path, self.config.git.ignored_untracked
-        )
+        touched_files: List[str] = []
+        for b in bound_repos:
+            rp_b = Path(b["repo_path"])
+            if not rp_b.exists():
+                continue
+            for rel_f in collect_branch_changed_files(rp_b, self.config.git.ignored_untracked):
+                touched_files.append(
+                    f"{b['repo_slot']}::{rel_f}" if len(bound_repos) > 1 else rel_f
+                )
         self._record_and_check_file_conflicts(
             task_id, files=touched_files, field_key="touched_files", stage_label="编码完成"
         )
@@ -2518,12 +2852,8 @@ class PipelineRunner:
                 )
 
                 try:
-                    gate_res = run_build_and_test_gate(
-                        self.config,
-                        task=task,
-                        repo_path=repo_path,
-                        log_file=log_file,
-                        trace_writer=tw,
+                    gate_res = self._run_multi_or_single_build_gate(
+                        task, log_file, tw
                     )
                 except Exception as exc:
                     self.db.finish_step_run(
@@ -2614,8 +2944,8 @@ class PipelineRunner:
                     f"构建/单测失败，自动带报错修复（第 {round_idx + 1}/{max_fixes} 轮，{mode_tag}）",
                 )
                 if use_fresh:
-                    _, diff_bundle = collect_review_diff_bundle(
-                        repo_path, self.config.git.ignored_untracked, max_chars=12000
+                    _, diff_bundle, _ = self._collect_task_review_bundle(
+                        task, max_chars=12000
                     )
                     issue_text = (
                         f"执行命令：\n```bash\n{gate_res.command_display}\n```\n\n"
@@ -2898,9 +3228,20 @@ class PipelineRunner:
         finally:
             watcher.stop()
             try:
-                stopped_svcs = stop_task_local_services(
-                    self.config, task=task, repo_path=repo_path
+                stopped_svcs: List[str] = []
+                bound_for_stop = get_task_bound_repos(task)
+                stop_targets = (
+                    [(b["project"], Path(b["repo_path"])) for b in bound_for_stop if b.get("repo_path")]
+                    if bound_for_stop
+                    else [(str(task.get("project") or ""), repo_path)]
                 )
+                for proj_k, rp_stop in stop_targets:
+                    sub_t = {**task, "project": proj_k, "repo_path": str(rp_stop)}
+                    for svc in stop_task_local_services(
+                        self.config, task=sub_t, repo_path=rp_stop
+                    ):
+                        if svc not in stopped_svcs:
+                            stopped_svcs.append(svc)
                 if stopped_svcs:
                     self.db.add_event(
                         task_id,
@@ -2929,6 +3270,9 @@ class PipelineRunner:
             report_text=report_text,
             require_non_empty=True,
         )
+        if after_mtime > before_mtime:
+            ws.touch_report_updated_at(ws.selftest_report_path)
+            report_text = ws.read_text(ws.selftest_report_path)
 
         self.db.finish_step_run(
             run_id,
@@ -2958,11 +3302,8 @@ class PipelineRunner:
         eng_cfg = self.resolve_stage_engine(task, "review")
         eng_cfg.readonly = True
 
-        status_summary, diff_bundle = collect_review_diff_bundle(
-            repo_path, self.config.git.ignored_untracked
-        )
-        branch_changed = collect_branch_changed_files(
-            repo_path, self.config.git.ignored_untracked
+        status_summary, diff_bundle, branch_changed = self._collect_task_review_bundle(
+            task
         )
         mr_fixing_files = [
             str(c.get("file_path") or "")
@@ -3024,6 +3365,9 @@ class PipelineRunner:
             report_text=review_md,
             require_non_empty=True,
         )
+        if after_mtime > before_mtime:
+            ws.touch_report_updated_at(ws.review_report_path)
+            review_md = ws.read_text(ws.review_report_path)
 
         after_dirty = snapshot_dirty_fingerprint(
             repo_path, self.config.git.ignored_untracked
@@ -3104,24 +3448,64 @@ class PipelineRunner:
         )
         ws = self._load_workspace(task)
         repo_path = Path(task["repo_path"])
-        changed_files = list_changed_relative_paths(
-            repo_path, self.config.git.ignored_untracked
+        bound_repos = get_task_bound_repos(task)
+        ws_targets = (
+            bound_repos
+            if bound_repos
+            else [
+                {
+                    "project": str(task.get("project") or ""),
+                    "repo_slot": str(task.get("repo_slot") or ""),
+                    "repo_path": str(repo_path),
+                }
+            ]
         )
-        ws_rc, ws_err, ws_fixed = check_worktree_whitespace(
-            repo_path, [f["path"] for f in changed_files], auto_fix=True
-        )
-        if ws_fixed:
+        ws_rc = 0
+        ws_err_parts: List[str] = []
+        ws_fixed_all: List[str] = []
+        dry_run_parts: List[str] = []
+        for b in ws_targets:
+            rp_b = Path(b["repo_path"])
+            if not rp_b.exists():
+                continue
+            rel_files = [
+                f["path"]
+                for f in list_changed_relative_paths(
+                    rp_b, self.config.git.ignored_untracked
+                )
+            ]
+            rc_b, err_b, fixed_b = check_worktree_whitespace(
+                rp_b, rel_files, auto_fix=True
+            )
+            if rc_b != 0 and err_b:
+                ws_rc = rc_b
+                ws_err_parts.append(
+                    f"[{b['project']}] {err_b}" if len(ws_targets) > 1 else err_b
+                )
+            for fx in fixed_b:
+                ws_fixed_all.append(
+                    f"{b['repo_slot']}::{fx}" if len(ws_targets) > 1 else fx
+                )
+            if rel_files or len(ws_targets) == 1:
+                _, dr_b = run_mr_dry_run(self.config, repo_path=rp_b)
+                dry_run_parts.append(
+                    f"=== [{b['project']} / {b['repo_slot']}] ===\n{dr_b}"
+                    if len(ws_targets) > 1
+                    else dr_b
+                )
+
+        if ws_fixed_all:
             self.db.add_event(
                 task_id,
                 "WHITESPACE_AUTOFIXED",
-                f"进闸门 B 前自动清理了 {len(ws_fixed)} 个改动文件的新增行尾空白/末尾多余空行：{', '.join(ws_fixed[:5])}",
-                {"files": ws_fixed},
+                f"进闸门 B 前自动清理了 {len(ws_fixed_all)} 个改动文件的新增行尾空白/末尾多余空行：{', '.join(ws_fixed_all[:5])}",
+                {"files": ws_fixed_all},
             )
-            changed_files = list_changed_relative_paths(
-                repo_path, self.config.git.ignored_untracked
-            )
-
-        _, dry_run_out = run_mr_dry_run(self.config, repo_path=repo_path)
+        changed_files = collect_task_changed_files(
+            task, self.config.git.ignored_untracked
+        )
+        ws_err = "\n".join(ws_err_parts).strip()
+        dry_run_out = "\n\n".join(dry_run_parts).strip()
         if ws_rc != 0 and ws_err:
             dry_run_out = (dry_run_out + f"\n\n[WARNING] git diff --check 未通过:\n{ws_err}").strip()
 
@@ -3224,9 +3608,7 @@ class PipelineRunner:
             "WAIT_MR_APPROVAL",
             "构建单测、自测、独立审查与 MR 草稿全部就绪，进入闸门 B 等待审批交付",
         )
-        touched_for_mr = collect_branch_changed_files(
-            repo_path, self.config.git.ignored_untracked
-        )
+        touched_for_mr = [f["path"] for f in changed_files]
         conflicts_b = self._record_and_check_file_conflicts(
             task_id, files=touched_for_mr, field_key="touched_files", stage_label="闸门B"
         )
@@ -3265,7 +3647,7 @@ class PipelineRunner:
         self._notify(
             task_id,
             f"【待审批交付 · 闸门B（MR 草稿预览）】#{task['zentao_id']} {task['title']}\n"
-            f"仓库：{task['repo_slot']} | 分支：{task['branch_name']} | 变更文件：共 {len(sug_files)} 个{conflict_tail}\n\n"
+            f"仓库：{format_task_repos_display(task)} | 分支：{task['branch_name']} | 变更文件：共 {len(sug_files)} 个{conflict_tail}\n\n"
             f"**1. Commit 信息**\n{commit_preview}\n\n"
             f"**2. MR 标题**\n{draft_now.get('mr_title') or '-'}\n\n"
             f"**3. MR 描述预览**\n{mr_desc_preview}\n\n"
@@ -3306,11 +3688,10 @@ class PipelineRunner:
             engine="mr-create.sh",
         )
         try:
-            rc, cmd_display, output = execute_mr_deliver(
+            rc, cmd_display, output = execute_multi_repo_mr_deliver(
                 self.config,
                 task=task,
                 workspace=ws,
-                repo_path=task["repo_path"],
                 selected_files=files,
                 write_zentao_note=write_zentao_note,
                 dry_run_only=dry_run_only,

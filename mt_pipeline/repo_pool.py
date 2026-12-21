@@ -205,6 +205,78 @@ class RepoPoolManager:
             raise RepoPoolError(f"锁定槽位 {chosen['name']} 失败，请重试")
         return chosen
 
+    def acquire_slots_atomic(
+        self,
+        *,
+        task_id: int,
+        projects: List[str],
+        preferred_slots: Optional[Dict[str, str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """为任务原子锁定 1~N 个不同项目的独立仓库槽位。
+
+        - 已由本任务锁定的同项目槽位直接复用，不重复抢锁；
+        - 已由本任务锁定但不在本次 `projects` 列表中的多余干净槽位自动切回 base_branch 并释放；
+        - 若第 K 个项目锁定失败，立即回滚释放本次新锁的前 K-1 个槽位，不留半锁状态。
+        """
+        clean_projects: List[str] = []
+        for p in projects or []:
+            s = str(p or "").strip()
+            if s and s not in clean_projects:
+                clean_projects.append(s)
+        if not clean_projects:
+            raise RepoPoolError("未指定任何目标项目，无法分配编码仓库")
+
+        pref_map = dict(preferred_slots or {})
+        existing_locked = self.db.list_task_locked_slots(task_id)
+        existing_by_proj: Dict[str, Dict[str, Any]] = {}
+        for s in existing_locked:
+            proj = str(s["project"])
+            if proj not in clean_projects:
+                live = inspect_repo(s["path"], self.config.git.ignored_untracked)
+                if live["exists"] and not live["is_clean"]:
+                    raise RepoPoolError(
+                        f"此前已绑定的仓库槽位 {s['name']}（{proj}）存在 {len(live['dirty_files'])} 项未提交改动，"
+                        f"拒绝在移除项目 {proj} 时自动释放，请先处理本地改动或继续勾选该项目"
+                    )
+                if live["exists"] and live["is_clean"]:
+                    base_br = str(s.get("base_branch") or "master").strip() or "master"
+                    if live["branch"] and live["branch"] != base_br:
+                        _run_git(Path(s["path"]), ["checkout", base_br])
+                self.db.release_repo_slot(s["name"], task_id=task_id)
+            elif proj not in existing_by_proj:
+                live = inspect_repo(s["path"], self.config.git.ignored_untracked)
+                existing_by_proj[proj] = {**s, **live}
+
+        newly_locked_names: List[str] = []
+        acquired: List[Dict[str, Any]] = []
+        try:
+            for proj in clean_projects:
+                pref = str(pref_map.get(proj) or "").strip() or None
+                if proj in existing_by_proj:
+                    cur = existing_by_proj[proj]
+                    if not pref or pref == cur["name"]:
+                        acquired.append(cur)
+                        continue
+                    # 指定了同项目的另一个槽位：先安全释放当前干净旧槽位再锁新槽位
+                    if cur["exists"] and not cur["is_clean"]:
+                        raise RepoPoolError(
+                            f"当前槽位 {cur['name']} 存在未提交改动，无法切换到 {pref}"
+                        )
+                    self.db.release_repo_slot(cur["name"], task_id=task_id)
+                chosen = self.acquire_slot(
+                    task_id=task_id,
+                    project=proj,
+                    preferred_slot=pref,
+                    allow_dirty_preferred=True,
+                )
+                newly_locked_names.append(chosen["name"])
+                acquired.append(chosen)
+        except Exception:
+            for sname in newly_locked_names:
+                self.db.release_repo_slot(sname, task_id=task_id)
+            raise
+        return acquired
+
     def prepare_branch(
         self,
         *,
@@ -273,3 +345,105 @@ class RepoPoolManager:
                 f"基于 {start_point} 创建分支 {target_branch} 失败: {err or out}"
             )
         return {"branch": target_branch, "action": f"created_from_{start_point}"}
+
+    def unbind_finished_task_on_manual_release(
+        self, slot_name: str, task_id: Optional[int]
+    ) -> None:
+        """人工释放槽位时，若原占用任务已处于 DELIVERED/CANCELLED 终态，同步清理其槽位引用。"""
+        if not task_id:
+            return
+        task = self.db.get_task(int(task_id))
+        if not task:
+            return
+        if task.get("status") in ("DELIVERED", "CANCELLED"):
+            extra = dict(task.get("extra_context") or {})
+            remaining = [r for r in self.db.list_task_locked_slots(int(task_id)) if r["name"] != slot_name]
+            released_list = list(extra.get("released_repo_slots") or [])
+            if slot_name not in released_list:
+                released_list.append(slot_name)
+            extra["released_repo_slots"] = released_list
+            if task.get("repo_slot") == slot_name:
+                extra["released_repo_slot"] = slot_name
+                next_primary = remaining[0]["name"] if remaining else None
+                self.db.update_task(int(task_id), repo_slot=next_primary, extra_context=extra)
+            else:
+                self.db.update_task(int(task_id), extra_context=extra)
+
+    def auto_release_completed_task_slot(
+        self,
+        task_id: int,
+        *,
+        is_task_running: bool = False,
+        reason: str = "关联 MR 已全部完结，自动释放仓库槽位",
+        checkout_base: bool = True,
+    ) -> Tuple[bool, str, str]:
+        """当已交付任务的所有追踪 MR 已合并/关闭时，安全自动释放该任务锁定的全部仓库槽位。
+
+        返回 (released, slot_names_csv, detail_msg)：
+        - 仅在任务未运行、且本地工作区无未提交改动(is_clean)时自动切回 base_branch 并释放；
+        - 若某槽位存在未提交改动，拒绝自动释放该槽位以保护本地工作现场。
+        """
+        task = self.db.get_task(int(task_id))
+        if not task:
+            return False, "", "任务不存在"
+        locked_rows = self.db.list_task_locked_slots(int(task_id))
+        primary_slot = str(task.get("repo_slot") or "").strip()
+        if not locked_rows and not primary_slot:
+            return False, "", "当前未占用仓库槽位"
+        if is_task_running:
+            return False, primary_slot, "任务仍在运行中，暂不自动释放"
+
+        if not locked_rows and primary_slot:
+            s_row = self.db.get_repo_slot(primary_slot)
+            if s_row and s_row.get("lock_task_id") == int(task_id):
+                locked_rows = [s_row]
+
+        released_names: List[str] = []
+        dirty_notes: List[str] = []
+        for slot_row in locked_rows:
+            sname = slot_row["name"]
+            live = inspect_repo(slot_row["path"], self.config.git.ignored_untracked)
+            if live["exists"] and not live["is_clean"]:
+                dirty_notes.append(f"{sname}(dirty={len(live['dirty_files'])})")
+                continue
+            if checkout_base and live["exists"] and live["is_clean"]:
+                base_br = str(slot_row.get("base_branch") or "master").strip() or "master"
+                if live["branch"] and live["branch"] != base_br:
+                    _run_git(Path(slot_row["path"]), ["checkout", base_br])
+            self.db.release_repo_slot(sname, task_id=int(task_id))
+            released_names.append(sname)
+
+        if dirty_notes and not released_names:
+            return (
+                False,
+                ", ".join(r["name"] for r in locked_rows),
+                f"检测到未提交改动（{', '.join(dirty_notes)}），为保护现场暂未自动释放",
+            )
+
+        remaining_rows = self.db.list_task_locked_slots(int(task_id))
+        if task.get("status") in ("DELIVERED", "CANCELLED"):
+            extra = dict(task.get("extra_context") or {})
+            rel_all = list(extra.get("released_repo_slots") or [])
+            for rn in released_names or ([primary_slot] if primary_slot and not remaining_rows else []):
+                if rn and rn not in rel_all:
+                    rel_all.append(rn)
+            if rel_all:
+                extra["released_repo_slot"] = rel_all[0]
+                extra["released_repo_slots"] = rel_all
+            next_slot = remaining_rows[0]["name"] if remaining_rows else None
+            self.db.update_task(int(task_id), repo_slot=next_slot, extra_context=extra)
+
+        joined_names = ", ".join(released_names) if released_names else primary_slot
+        self.db.add_event(
+            int(task_id),
+            "REPO_AUTO_RELEASED",
+            f"{reason}：{joined_names}",
+            {"slot": joined_names, "slots": released_names},
+        )
+        if dirty_notes:
+            return (
+                True,
+                joined_names,
+                f"已释放 {joined_names}；保留存在未提交改动的槽位：{', '.join(dirty_notes)}",
+            )
+        return True, joined_names, f"仓库槽位 {joined_names} 已自动释放归池"

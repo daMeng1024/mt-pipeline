@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from mt_pipeline.config import AppConfig
+from mt_pipeline.multi_repo import (
+    get_task_bound_repos,
+    get_task_target_projects,
+    known_project_names,
+)
 from mt_pipeline.selftest_data_prep import resolve_external_api_policy
 from mt_pipeline.workspace import TaskWorkspace
 
@@ -113,6 +119,63 @@ def render_project_harness_block(config: AppConfig, project: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_readonly_all_projects_block(
+    config: AppConfig, task: Dict[str, Any], primary_repo_path: Path
+) -> str:
+    """只读阶段（CLARIFY / ANALYZE）列出本机全部项目的只读参考目录，支持跨仓核实代码与自动判定需改仓库。"""
+    extra = task.get("extra_context") or {}
+    ref_map = extra.get("project_ref_paths")
+    if not isinstance(ref_map, dict) or not ref_map:
+        return ""
+    lines = [
+        "## 本机各项目只读参考仓库目录（跨端/跨仓需求可直接只读查阅对应目录核实）"
+    ]
+    for proj in known_project_names(config):
+        rpath = ref_map.get(proj)
+        if not rpath:
+            continue
+        pcfg = config.projects.get(proj)
+        disp = f"（{pcfg.display_name}）" if pcfg and pcfg.display_name else ""
+        tag = " [当前默认工作目录]" if str(rpath) == str(primary_repo_path) else ""
+        lines.append(f"- `{proj}`{disp}：`{rpath}`{tag}")
+    return ("\n".join(lines) + "\n\n") if len(lines) > 1 else ""
+
+
+def render_bound_repos_and_harness_block(
+    config: AppConfig, task: Dict[str, Any]
+) -> Tuple[str, str]:
+    """返回 (harness_block, multi_repo_list_block)。单仓时 multi_repo_list_block 为空串保持原样。"""
+    bound = get_task_bound_repos(task)
+    projects = (
+        [b["project"] for b in bound if b.get("project")]
+        if bound
+        else get_task_target_projects(task, known_project_names(config))
+    )
+    seen_p: List[str] = []
+    for p in projects:
+        if p and p not in seen_p:
+            seen_p.append(p)
+    if not seen_p and task.get("project"):
+        seen_p = [str(task["project"])]
+
+    harness_parts = [render_project_harness_block(config, p).strip() for p in seen_p]
+    harness_parts = [h for h in harness_parts if h]
+    harness_block = ("\n\n".join(harness_parts) + "\n\n") if harness_parts else ""
+
+    if len(bound) <= 1:
+        return harness_block, ""
+
+    repo_lines = [
+        f"## 本单已绑定可修改的多仓库清单（共 {len(bound)} 个仓库，只允许在这几个目录内做最小修改）"
+    ]
+    for idx, b in enumerate(bound, 1):
+        role = "主仓/当前 cwd" if idx == 1 else f"协同仓 #{idx}"
+        repo_lines.append(
+            f"- [{role}] 项目 `{b['project']}` | 槽位 `{b['repo_slot']}` | 目录 `{b['repo_path']}` | 分支 `{b.get('branch_name') or task.get('branch_name') or ''}`"
+        )
+    return harness_block, "\n".join(repo_lines) + "\n\n"
+
+
 def render_external_api_guard_block(task: Dict[str, Any]) -> str:
     """渲染造数与自测阶段的外部三方 API 硬门禁（默认硬禁一切外部 API，仅按显式授权白名单放行）。"""
     policy = resolve_external_api_policy(task)
@@ -160,6 +223,7 @@ def build_clarify_prompt(
         if proj_cfg and proj_cfg.display_name
         else task.get("project", "")
     )
+    all_refs_block = render_readonly_all_projects_block(config, task, repo_path)
 
     return f"""你是用户的 WSL2 研发业务需求解读助手，当前处于【阶段 2：需求解读与流程图重写（CLARIFY）】。
 你的目标不是设计代码怎么改，而是先把生涩、零散或跳跃的禅道描述，重写成**几句大白话 + 一张清晰的业务流程图**，让人 30 秒内彻底看懂这单到底要干什么。
@@ -172,10 +236,10 @@ def build_clarify_prompt(
 
 ## 任务信息
 - 禅道编号：{task['item_type']}-{task['zentao_id']}（{task['zentao_url']}）
-- 所属项目：{proj_display}
+- 初判项目：{proj_display}
 - 参考仓库：{repo_path}
 
-## 禅道原始信息与用户补充
+{all_refs_block}## 禅道原始信息与用户补充
 {zentao_md[:6000]}
 {prev_block}{feedback_block}
 ## 输出格式要求（精炼直观，全文约 30~65 行）
@@ -206,6 +270,7 @@ def build_analyze_prompt(
     workspace: TaskWorkspace,
     repo_path: Path,
     feedback: str = "",
+    feedback_at: str = "",
     history_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     zentao_md = workspace.read_text(workspace.zentao_md_path)
@@ -223,14 +288,22 @@ def build_analyze_prompt(
         exclude_latest_user_text=feedback,
         include_prev_plan=True,
     )
+    now_ts = feedback_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     feedback_block = ""
     if feedback.strip():
+        ts_suffix = f" · 时间：{now_ts}" if now_ts else ""
         feedback_block = (
-            "\n## 用户本轮补充 / 纠偏意见（最高优先级）\n"
+            f"\n## 用户本轮补充 / 纠偏意见（最高优先级{ts_suffix}）\n"
             f"{feedback.strip()}\n"
         )
 
-    harness_block = render_project_harness_block(config, task.get("project", ""))
+    target_projs = get_task_target_projects(task, known_project_names(config))
+    harness_parts = [render_project_harness_block(config, p).strip() for p in target_projs]
+    harness_parts = [h for h in harness_parts if h]
+    harness_block = ("\n\n".join(harness_parts) + "\n\n") if harness_parts else ""
+    all_refs_block = render_readonly_all_projects_block(config, task, repo_path)
+    known_proj_csv = ", ".join(known_project_names(config)) or task.get("project", "trade_cloud")
+    target_proj_disp = ", ".join(target_projs) if target_projs else task.get("project", "")
 
     return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 3：只读分析与方案设计（ANALYZE）】。
 
@@ -243,11 +316,12 @@ def build_analyze_prompt(
 6. **禁止走交互式 Plan Mode 写盘**：不要把方案写入 `~/.claude/plans/`，不要调用 `ExitPlanMode`，直接在本轮最终回复中输出内容即可。
 7. **禁止遗忘已拍板结论**：若下方存在「历史对话与已拍板决策」或「当前最新版实施方案」，必须全部继承其中已确认的口径，不得推翻或漏掉。
 
-{harness_block}## 任务信息
+{harness_block}{all_refs_block}## 任务信息
 - 禅道编号：{task['item_type']}-{task['zentao_id']}（{task['zentao_url']}）
-- 目标项目：{task['project']}
-- 分配仓库：{repo_path}
+- 初判目标项目：{target_proj_disp}（请结合禅道与各项目代码核实，跨端/跨仓需求需列出所有涉及修改的项目）
+- 默认参考仓库：{repo_path}
 - 产物目录：{workspace.dir}
+- 当前时间：{now_ts}
 
 ## 禅道与用户补充资料
 {zentao_md[:6000]}
@@ -263,13 +337,15 @@ def build_analyze_prompt(
 
 第二段（紧接在 `{CHAT_REPLY_END}` 之后，完整的 Markdown 实施方案）：
 1. 开头大白话摘要（问题是什么 / 改哪里 / 业务影响）
-2. 已拍板决策清单（累计保留用户每一轮确认过的结论；首轮尚无拍板可省略）
+2. 已拍板决策清单（用表格累计保留每一轮已确认的结论，首轮尚无拍板可省略；**表格「时间」列必须精确到秒 `YYYY-MM-DD HH:MM:SS`**，用户拍板取对应轮次确认时间，产品钉钉回复取该条钉钉消息的时间戳，严禁只写日期）
 3. 根因或业务口径核实（附代码文件与行号、数据证据）
 4. 最小改动方案（列出具体文件、方法与复用说明；若有 DDL/配置变更单独列明）
 5. 自测验证清单（具体到单测类、页面入口/接口、预期数据变化；同时给出推荐自测模式：`unit_only` / `auto_local` / `manual_local`；若造数或自测步骤会直接/间接触发外部三方 API，如海外仓/元仓推单、三方物流打单、电商平台回传等，必须用「⚠️ 涉及外部 API：<说明>」醒目标出供用户在闸门 A 决定是否显式授权）
 6. 待确认取舍点（**必须明确拆成两个小节**，已确认项移出，没有则写“无”）：
    - `### 5.1 技术/研发待确认`：只放表字段关联、DDL 策略、并发/缓存、兼容/架构等需开发自己拍板的技术问题；
    - `### 5.2 业务/需求待确认（问产品）`：只放业务口径、规则、原型差异、按钮权限、交互等需产品拍板的问题；**必须写成产品看得懂的大白话**（禁止出现 `.java` 类名、代码行号、数据库表名/字段名），每条给出我方推荐方案，方便产品直接按序号回复确认。
+7. **目标修改仓库标识（必须放在方案最末尾单独一行）**：核实代码后，从已配置项目（`{known_proj_csv}`）中输出本单实际需要修改代码的 1~N 个目标项目（主项目放第一个，跨多仓库联改用英文逗号分隔）：
+   `TARGET_PROJECTS: <项目名1>[, <项目名2>]`
 """
 
 
@@ -277,9 +353,11 @@ def build_plan_chat_resume_prompt(
     *,
     workspace: TaskWorkspace,
     user_message: str,
+    message_at: str = "",
     history_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """在原 ANALYZE 会话上多轮续聊，省 token 不重扫全仓，同时显式回灌历史已拍板决策防上下文压缩失忆。"""
+    now_ts = message_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     memory_block = render_plan_history_memory(
         history_messages,
         prev_plan="",
@@ -288,15 +366,15 @@ def build_plan_chat_resume_prompt(
     )
     return f"""用户针对实施方案回复了以下最新取舍结论或追问（请基于已有上下文继续，严格保持只读不改业务代码）：
 
-## 用户本轮最新回复（最高优先级）
+## 用户本轮最新回复（最高优先级 · 时间：{now_ts}）
 {user_message.strip()}
 {memory_block}
 ## 本轮执行要求
 1. 若有需要补查的细节，先用只读工具核实；**不要写入 `~/.claude/plans/`，不要调用 `ExitPlanMode`**。
-2. **禁止遗忘前面几轮已拍板的结论**：必须在方案中的「## 已拍板决策」小节累计保留历史每一轮确认的口径，只更新/移出本轮新确认的项。
+2. **禁止遗忘前面几轮已拍板的结论**：必须在方案中的「## 已拍板决策」小节累计保留历史每一轮确认的口径，只更新/移出本轮新确认的项；**表格「时间」列必须精确到秒（`YYYY-MM-DD HH:MM:SS`）**，取本轮/历史轮次标注的时间或产品钉钉消息回复时间（历史条目若原为纯日期且下方历史记录有精确时间戳，一并补齐到秒）。
 3. 请严格按两段格式直接输出：
    - 第一段用 `{CHAT_REPLY_START}` 和 `{CHAT_REPLY_END}` 包裹：用 4~10 行大白话**逐条直接回答用户本轮提出的每个问题/决策**，并列出本轮改动了方案哪几处、还剩哪几项待确认（这段会直接显示在控制台对话气泡里）。
-   - 第二段紧接在 `{CHAT_REPLY_END}` 之后：输出**更新后的完整 Markdown 实施方案**（将直接保存覆盖 `{workspace.plan_path}`），已拍板的待确认项移出 `5.1/5.2` 并明确写入正文。
+   - 第二段紧接在 `{CHAT_REPLY_END}` 之后：输出**更新后的完整 Markdown 实施方案**（将直接保存覆盖 `{workspace.plan_path}`），已拍板的待确认项移出 `5.1/5.2` 并明确写入正文，方案最末尾保留或按最新拍板更新单独一行 `TARGET_PROJECTS: <实际需改项目1>[, <项目2>]`。
 """
 
 
@@ -315,17 +393,25 @@ def build_implement_prompt(
         else ""
     )
 
-    harness_block = render_project_harness_block(config, task.get("project", ""))
+    harness_block, multi_repo_block = render_bound_repos_and_harness_block(config, task)
+    bound_repos = get_task_bound_repos(task)
+    scope_desc = (
+        f"已绑定的 {len(bound_repos)} 个仓库（"
+        + "、".join(f"`{b['repo_path']}`" for b in bound_repos)
+        + "）"
+        if len(bound_repos) > 1
+        else f"已分配仓库 `{repo_path}`"
+    )
 
     return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 4：编码实现（IMPLEMENT）】。
 
 ## 强约束（必须遵守）
-1. 只在已分配仓库 `{repo_path}` 的当前分支 `{task.get('branch_name', '')}` 上做**最小改动**；禁止建 git worktree、禁止 `git commit`、禁止 `git push`、禁止修改无关文件或整文件格式化/改行尾。
+1. 只在{scope_desc}的当前分支 `{task.get('branch_name', '')}` 上做**最小改动**；禁止建 git worktree、禁止 `git commit`、禁止 `git push`、禁止修改无关文件或整文件格式化/改行尾。
 2. 严格按已批准的方案实现代码和对应聚焦单元测试；若涉及 DDL/配置 SQL，**不要放进业务仓库 git diff**，写入 `{workspace.sql_pending_dir}`（DDL 不写 `AFTER`、表级选项只写 `COMMENT` 和 `TABLEGROUP='total'`）。
-3. 本阶段结束后，流水台程序会**独立按项目契约执行编译和聚焦单测（BUILD_TEST 硬门禁）**；你只需专注把代码和单测写正确，不要绕过构建锁直接跑重构建。
+3. 本阶段结束后，流水台程序会**独立按各绑定项目契约逐仓执行编译和聚焦单测（BUILD_TEST 硬门禁）**；你只需专注把代码和单测写正确，不要绕过构建锁直接跑重构建。
 4. 严禁虚报未执行过的验证。
 
-{harness_block}## 任务上下文
+{harness_block}{multi_repo_block}## 任务上下文
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
@@ -405,7 +491,15 @@ def build_fix_fresh_prompt(
 ) -> str:
     """跨阶段打回 / MR 评审意见 / 多轮构建失败的全新上下文（Fresh Context）精炼修复提示词。"""
     plan_md = workspace.read_text(workspace.plan_path)
-    harness_block = render_project_harness_block(config, task.get("project", ""))
+    harness_block, multi_repo_block = render_bound_repos_and_harness_block(config, task)
+    bound_repos = get_task_bound_repos(task)
+    scope_desc = (
+        f"已绑定的 {len(bound_repos)} 个仓库（"
+        + "、".join(f"`{b['repo_path']}`" for b in bound_repos)
+        + "）"
+        if len(bound_repos) > 1
+        else f"已分配仓库 `{repo_path}`"
+    )
     triage_block = (
         "\n## 先前只读核实结论参考（docs/mr-triage.md）\n"
         f"{triage_summary.strip()[:5000]}\n"
@@ -430,11 +524,11 @@ def build_fix_fresh_prompt(
 为避免旧长会话上下文腐化，本次已为你开启全新会话，并附上批准方案、当前分支真实 diff 与待修问题清单。
 
 ## 强约束（必须遵守）
-1. 只在已分配仓库 `{repo_path}` 当前分支 `{task.get('branch_name', '')}` 做**最小定点修复**；禁止 `git commit`、禁止 `git push`、禁止修改无关文件或格式化。
+1. 只在{scope_desc}当前分支 `{task.get('branch_name', '')}` 做**最小定点修复**；禁止 `git commit`、禁止 `git push`、禁止修改无关文件或格式化。
 2. 逐条核实下面的问题清单：确凿缺陷直接修复并补齐/更新单测；若某条意见与代码事实不符，在 `{workspace.implement_report_path}` 中用文件行号证据说明即可。
 3. 修复完成后，流水台会重新执行 BUILD_TEST、自测与独立审查，并停在闸门 B 等待人工确认（绝不自动 push）。
 
-{harness_block}## 任务信息
+{harness_block}{multi_repo_block}## 任务信息
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
@@ -653,7 +747,7 @@ def build_selftest_prompt(
 ) -> str:
     plan_md = workspace.read_text(workspace.plan_path)
     build_md = workspace.read_text(workspace.build_test_report_path)
-    harness_block = render_project_harness_block(config, task.get("project", ""))
+    harness_block, multi_repo_block = render_bound_repos_and_harness_block(config, task)
     progress_cli = (
         f"python3 {Path(__file__).resolve().parent / 'selftest_progress.py'} "
         f"--file {workspace.selftest_progress_path}"
@@ -729,7 +823,7 @@ def build_selftest_prompt(
    - 状态只能是 `todo` / `doing` / `pass` / `fail` / `skip` / `investigating`；结果与预期不符、转去读代码或查日志找原因时，**立刻**设为 `investigating` 并在 `note` 写明现象；确认是缺陷设 `fail`，无法覆盖设 `skip` 并写原因。
    - 超过 {stall_min} 分钟没有打卡会在控制群告警「可能卡住」；起服务、长时间等待前先打卡说明，长耗时步骤中途也可重复 `set` 同一状态更新进展。
 
-{harness_block}## 任务上下文
+{harness_block}{multi_repo_block}## 任务上下文
 - 禅道：{task['item_type']}-{task['zentao_id']} | 项目：{task['project']}
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 - 证据目录：`{workspace.evidence_dir}`
@@ -853,7 +947,7 @@ def build_review_prompt(
     )
     plan_md = workspace.read_text(workspace.plan_path)
     build_md = workspace.read_text(workspace.build_test_report_path)
-    harness_block = render_project_harness_block(config, task.get("project", ""))
+    harness_block, multi_repo_block = render_bound_repos_and_harness_block(config, task)
     oos_list = out_of_scope_files or []
     oos_block = (
         "\n".join(f"- `{f}`" for f in oos_list)
@@ -900,7 +994,7 @@ def build_review_prompt(
    - **代码工程质量审查**：Java/Spring/MyBatis 正确性（事务边界、并发锁顺序、`@SyncLockable`、NPE、分页语义、tk.mybatis `insertList` null 覆盖默认值、下划线列映射）、SQL 性能与索引、是否把 `.sql` 或临时文件误放进仓库、幂等与回归风险。
 4. 只报有确凿代码证据的真实问题，按 `[P0 阻断]`、`[P1 高风险]`、`[P2 建议]` 严格标注分级，每条给出准确文件路径和行号。
 
-{harness_block}## 禅道与方案参考
+{harness_block}{multi_repo_block}## 禅道与方案参考
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
@@ -961,6 +1055,17 @@ def build_draft_mr_prompt(
 
     files_text = "\n".join(f"- [{f['status']}] {f['path']}" for f in changed_files) or "（工作区无未提交改动）"
     commit_prefix = "fix" if task.get("item_type") == "bug" else "feat"
+    bound_repos = get_task_bound_repos(task)
+    repo_summary = (
+        "、".join(f"`{b['project']}`(`{b['repo_path']}`)" for b in bound_repos)
+        if len(bound_repos) > 1
+        else f"`{repo_path}`"
+    )
+    multi_note_hint = (
+        "\n   - 本单为跨多仓库联改：只需写 **1 条汇总禅道备注**，保留 `{{{{COMMIT}}}}`、`{{{{BRANCH}}}}`、`dev：{{{{DEV_MR}}}}` 和 `master Draft：{{{{MASTER_MR}}}}` 占位符，流水台推送各仓后会自动合并填入所有仓库的 commit 号与 MR 链接；"
+        if len(bound_repos) > 1
+        else ""
+    )
 
     fixing_list = [c for c in (fixing_comments or []) if c.get("note_id") is not None]
     fixing_section = ""
@@ -999,12 +1104,12 @@ def build_draft_mr_prompt(
    - **绝不写入测试库/自测数据的 SQL 语句**（会被漏提巡检机器人误报为待上线 DML）；
    - 必须包含 `【需人工处理】`（要执行的 SQL / 授权 / 配置 / 定时任务，没有写“无”）；
    - `【测试】` 段代码版本写 `{{{{COMMIT}}}}（{{{{BRANCH}}}}）`；截图若有存放在 `{workspace.evidence_dir}` 的小图，单独一行写 `{{{{image:<绝对路径>|<说明>}}}}`；
-   - `【MR】` 段保留 `dev：{{{{DEV_MR}}}}` 和 `master Draft：{{{{MASTER_MR}}}}` 占位符；
+   - `【MR】` 段保留 `dev：{{{{DEV_MR}}}}` 和 `master Draft：{{{{MASTER_MR}}}}` 占位符；{multi_note_hint}
    - 不出现任何 token、密码、cookie 等敏感值。
 
 ## 任务现场
 - 禅道：{task['item_type']}-{task['zentao_id']} | 链接：{task['zentao_url']} | 标题：{task['title']}
-- 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
+- 仓库：{repo_summary} | 分支：`{task.get('branch_name', '')}`
 - 变更文件：
 {files_text}
 

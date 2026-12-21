@@ -164,7 +164,10 @@ def check_scope_drift(plan_md: str, changed_files: List[str]) -> Dict[str, Any]:
 
 
 def _file_match_key(path_str: str) -> str:
-    norm = path_str.replace("\\", "/").strip().strip("./")
+    norm = path_str.replace("\\", "/").strip()
+    if "::" in norm:
+        norm = norm.split("::", 1)[1].strip()
+    norm = norm.strip("./")
     base = Path(norm).name.lower()
     if base in _GENERIC_BASENAMES or "/" in norm and base in _GENERIC_BASENAMES:
         return norm.lower()
@@ -177,11 +180,22 @@ def detect_cross_task_file_conflicts(
     current_task_id: int,
     project: str,
     candidate_files: List[str],
+    target_projects: Optional[List[str]] = None,
+    promoted_zentao_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """跨单并行“改同文件”冲突预警（0 AI 额度）：扫描同项目活跃任务，返回重叠文件清单。"""
+    """跨单并行“改同文件”冲突预警（0 AI 额度）：扫描同项目尚未合并上线的活跃/在途任务，返回重叠文件清单。"""
+    from mt_pipeline.master_release import derive_task_release_status
+    from mt_pipeline.multi_repo import get_task_bound_repos, get_task_target_projects
+
     cleaned = [f.replace("\\", "/").strip() for f in candidate_files if f and f.strip()]
     if not cleaned:
         return []
+
+    my_projects = {
+        str(p).strip()
+        for p in (target_projects or ([project] if project else []))
+        if str(p).strip()
+    }
 
     active_statuses = {
         "WAIT_PLAN_APPROVAL",
@@ -198,20 +212,42 @@ def detect_cross_task_file_conflicts(
     for f in cleaned:
         k = _file_match_key(f)
         if k not in my_keys:
-            my_keys[k] = f
+            my_keys[k] = f.split("::", 1)[1].strip() if "::" in f else f
 
     conflicts: List[Dict[str, Any]] = []
     for other in db.list_tasks(limit=200):
         if other["id"] == current_task_id:
             continue
-        if other.get("project") != project:
-            continue
-        st = other.get("status") or ""
-        # 活跃进行中，或已交付但仍锁着仓库槽位（可能还在等 MR 合并）
-        if st not in active_statuses and not (st == "DELIVERED" and other.get("repo_slot")):
+        other_projects = (
+            set(get_task_target_projects(other))
+            | {b["project"] for b in get_task_bound_repos(other) if b.get("project")}
+        )
+        if not other_projects and other.get("project"):
+            other_projects = {str(other["project"])}
+        if my_projects and other_projects and not (my_projects & other_projects):
             continue
 
+        st = other.get("status") or ""
         ext = other.get("extra_context") or {}
+        status_label = ""
+        if st in active_statuses:
+            pass
+        elif st == "DELIVERED":
+            rel_phase, rel_label = derive_task_release_status(other, promoted_zentao_ids)
+            # Master MR 已全部 merged（已上线）的任务代码已在主干中，绝不再报在途合并冲突
+            if rel_phase == "merged":
+                continue
+            has_mr_tracking = bool(
+                ((ext.get("mr_watch") or {}).get("mrs"))
+                or ((ext.get("master_release") or {}).get("mrs"))
+                or rel_phase in ("promoted", "blocked", "review_fixes")
+            )
+            if not has_mr_tracking and not other.get("repo_slot"):
+                continue
+            status_label = rel_label
+        else:
+            continue
+
         other_files = ext.get("touched_files") or ext.get("planned_files") or []
         if not other_files:
             continue
@@ -230,6 +266,7 @@ def detect_cross_task_file_conflicts(
                     "zentao_id": other.get("zentao_id") or "",
                     "title": other.get("title") or "",
                     "status": st,
+                    "status_label": status_label,
                     "branch_name": other.get("branch_name") or "",
                     "overlap_files": overlap[:12],
                 }

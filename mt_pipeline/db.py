@@ -360,6 +360,25 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def list_task_locked_slots(self, task_id: int) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM repo_slots WHERE lock_task_id = ? ORDER BY project, name",
+                (int(task_id),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def release_all_task_repo_slots(self, task_id: int) -> List[str]:
+        slots = [r["name"] for r in self.list_task_locked_slots(task_id)]
+        if not slots:
+            return []
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE repo_slots SET lock_task_id = NULL, locked_at = NULL WHERE lock_task_id = ?",
+                (int(task_id),),
+            )
+        return slots
+
     def lock_repo_slot(self, slot_name: str, task_id: int) -> bool:
         now = utc_now_iso()
         with self.connect() as conn:
@@ -696,8 +715,9 @@ class Database:
         role: str,
         content: str,
         session_id: str = "",
+        created_at: Optional[str] = None,
     ) -> int:
-        now = utc_now_iso()
+        now = created_at or utc_now_iso()
         with self.connect() as conn:
             cur = conn.execute(
                 """

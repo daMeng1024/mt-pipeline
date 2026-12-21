@@ -27,7 +27,14 @@ from mt_pipeline.db import Database
 from mt_pipeline.gates import evaluate_proof_of_work
 from mt_pipeline.models import TaskStatus
 from mt_pipeline.mr_watch import format_mr_comments_brief
-from mt_pipeline.master_release import format_master_release_markdown
+from mt_pipeline.multi_repo import (
+    collect_task_changed_files,
+    format_task_repos_display,
+)
+from mt_pipeline.master_release import (
+    derive_task_release_status,
+    format_master_release_markdown,
+)
 from mt_pipeline.notifier import BOT_MSG_PREFIX, ShaniuNotifier
 from mt_pipeline.product_qa import (
     ProductQAError,
@@ -96,15 +103,15 @@ def _is_active_task(task: Dict[str, Any]) -> bool:
     return True
 
 
-def _task_status_label(task: Dict[str, Any]) -> str:
-    """面向群内列表/状态展示的中文状态标签（区分已交付待 MR 评审与已释放完结）。"""
+def _task_status_label(
+    task: Dict[str, Any], promoted_zentao_ids: Optional[List[str]] = None
+) -> str:
+    """面向群内列表/状态展示的中文状态标签（区分已交付·待测、已提Master与已上线）。"""
     st = str(task.get("status") or "")
-    if st == TaskStatus.DELIVERED.value and _is_active_task(task):
-        watch = (task.get("extra_context") or {}).get("mr_watch") or {}
-        pending_cnt = len(watch.get("pending_comments") or [])
-        if pending_cnt > 0:
-            return f"已交付·待修{pending_cnt}条MR评论"
-        return "已交付·待MR评审"
+    if st == TaskStatus.DELIVERED.value:
+        _, rel_lbl = derive_task_release_status(task, promoted_zentao_ids)
+        if rel_lbl:
+            return rel_lbl
     return STATUS_ZH.get(st, st)
 
 
@@ -1171,7 +1178,7 @@ class DingTalkControlPoller:
         spent = float(task.get("total_cost_usd") or 0)
         events = self.db.list_events(tid, limit=5)
         ev_lines = "\n".join(
-            f"- [{e['created_at'][11:]}] {e['event_type']}: {e['message'][:90]}"
+            f"- [{e['created_at']}] {e['event_type']}: {e['message'][:90]}"
             for e in events
         )
         err_part = f"\n阻塞原因：{task['error_message'][:300]}" if task.get("error_message") else ""
@@ -1183,7 +1190,7 @@ class DingTalkControlPoller:
         return (
             f"【#{task['zentao_id']} {task['title']}】\n"
             f"- 状态：{st_zh} | 运行中：{running} | 阶段：`{task['current_stage']}`\n"
-            f"- 项目/仓库：`{task['project']}` / `{task.get('repo_slot') or '-'}`\n"
+            f"- 项目/仓库：`{format_task_repos_display(task)}`\n"
             f"- 分支：`{task.get('branch_name') or '-'}`\n"
             f"- 引擎：{eng_summary}\n"
             f"- 费用：${spent:.3f} / {lim_text}{err_part}\n\n"
@@ -1353,11 +1360,12 @@ class DingTalkControlPoller:
                 prev_eng = self.runner.resolve_stage_engine(task, st).engine
                 cur_ov.pop("engine", None)
                 cur_ov.pop("model", None)
+                cur_ov.pop("effort", None)
                 if cur_ov:
                     eng_overrides[st] = cur_ov
                 else:
                     eng_overrides.pop(st, None)
-                base_eng = (self.config.engines.get(st).engine if st in self.config.engines else "claude")
+                base_eng = self.runner.resolve_stage_engine({"engine_overrides": {}}, st).engine
                 if prev_eng != base_eng:
                     smap.pop(st, None)
             self.db.update_task(tid, engine_overrides=eng_overrides, session_map=smap)
@@ -1407,10 +1415,12 @@ class DingTalkControlPoller:
             cur_ov = dict(eng_overrides.get(st) or {})
             cur_ov["engine"] = new_engine
             cur_ov["model"] = new_model
+            if prev_eff.engine != new_engine:
+                cur_ov.pop("effort", None)
+                if st in smap:
+                    smap.pop(st, None)
+                    cleared_sessions.append(st)
             eng_overrides[st] = cur_ov
-            if prev_eff.engine != new_engine and st in smap:
-                smap.pop(st, None)
-                cleared_sessions.append(st)
             mod_tag = f"/{new_model}" if new_model else ""
             changes.append(f"{st}→{new_engine}{mod_tag}")
 
@@ -1602,22 +1612,29 @@ class DingTalkControlPoller:
 
     def _cmd_release_slot(self, task: Dict[str, Any]) -> str:
         tid = int(task["id"])
-        slot = task.get("repo_slot")
-        if not slot:
+        locked = [r["name"] for r in self.db.list_task_locked_slots(tid)]
+        if not locked and task.get("repo_slot"):
+            locked = [str(task["repo_slot"])]
+        if not locked:
             return f"#{task['zentao_id']} 当前未锁定任何仓库槽位。"
         if self.runner.is_running(tid):
             return f"#{task['zentao_id']} 正在运行中，请先回复 `中止` 再释放仓库锁。"
-        self.db.release_repo_slot(slot, task_id=tid)
-        self.db.add_event(tid, "REPO_RELEASED", f"钉钉群控释放仓库槽位 {slot}")
-        return f"✅ 已释放仓库槽位 `{slot}`。"
+        self.db.release_all_task_repo_slots(tid)
+        for s in locked:
+            self.db.release_repo_slot(s, task_id=tid)
+            self.repo_pool.unbind_finished_task_on_manual_release(s, tid)
+        joined = ", ".join(locked)
+        self.db.add_event(tid, "REPO_RELEASED", f"钉钉群控释放仓库槽位 {joined}")
+        return f"✅ 已释放仓库槽位 `{joined}`。"
 
     def _cmd_cancel(self, task: Dict[str, Any]) -> str:
         tid = int(task["id"])
         if self.runner.is_running(tid):
             return f"#{task['zentao_id']} 正在运行中，请先回复 `中止` 再取消。"
-        if task.get("repo_slot"):
+        released = self.db.release_all_task_repo_slots(tid)
+        if not released and task.get("repo_slot"):
             self.db.release_repo_slot(task["repo_slot"], task_id=tid)
-        self.db.update_task(tid, status=TaskStatus.CANCELLED.value)
+        self.db.update_task(tid, status=TaskStatus.CANCELLED.value, repo_slot=None)
         self.db.add_event(tid, "TASK_CANCELLED", "钉钉群控取消任务并释放仓库锁")
         return f"✅ 已取消任务 #{task['zentao_id']} 并释放仓库锁。"
 
@@ -1931,11 +1948,12 @@ class DingTalkControlPoller:
 
         draft = ws.read_mr_draft()
         suggested = list(draft.get("suggested_files") or [])
-        live_files = (
-            [f["path"] for f in list_changed_relative_paths(task["repo_path"], self.config.git.ignored_untracked)]
-            if task.get("repo_path") and Path(task["repo_path"]).exists()
-            else []
-        )
+        live_files = [
+            f["path"]
+            for f in collect_task_changed_files(
+                task, self.config.git.ignored_untracked
+            )
+        ]
 
         if dry_run_only:
             self.runner.deliver_mr(tid, files=[], write_zentao_note=False, dry_run_only=True)

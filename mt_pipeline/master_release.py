@@ -511,6 +511,76 @@ def mr_has_conflict(mr: Dict[str, Any]) -> bool:
     return False
 
 
+def derive_task_release_status(
+    task: Dict[str, Any],
+    promoted_zentao_ids: Optional[Sequence[str]] = None,
+) -> Tuple[str, str]:
+    """为 DELIVERED 状态任务推导第 10 阶段(上线)的细分阶段与展示文案。
+
+    返回 (release_phase, release_label)：
+    - 非 DELIVERED -> ("", "")
+    - 有未解决的开启审查评论 -> ("review_fixes", "已交付·待修N条评论")
+    - Master MR 已全部 merged -> ("merged", "已上线")
+    - 上线执行遇到冲突/阻断待介入 -> ("blocked", "上线待介入")
+    - Master MR 已去 Draft 指派组长 -> ("promoted", "已提Master")
+    - 已推 dev 等待测试测完通知 -> ("pending_test", "已交付·待测")
+    """
+    if str(task.get("status") or "") != "DELIVERED":
+        return "", ""
+
+    extra = task.get("extra_context") or {}
+    mw = extra.get("mr_watch") or {}
+    mr_rel = extra.get("master_release") or {}
+
+    open_iids = {
+        int(m["iid"])
+        for m in (mw.get("mrs") or [])
+        if isinstance(m, dict)
+        and m.get("state") == "opened"
+        and m.get("iid") is not None
+    }
+    pending_comments = [
+        c
+        for c in (mw.get("pending_comments") or [])
+        if isinstance(c, dict)
+        and c.get("resolvable") is not False
+        and (
+            not mw.get("mrs")
+            or c.get("mr_iid") is None
+            or int(c["mr_iid"]) in open_iids
+        )
+    ]
+    if pending_comments:
+        return "review_fixes", f"已交付·待修{len(pending_comments)}条评论"
+
+    # 检查 Master MR 是否已全部合并
+    watch_master_mrs = [
+        m
+        for m in (mw.get("mrs") or [])
+        if isinstance(m, dict) and str(m.get("target") or "") == "master"
+    ]
+    rel_mrs = [m for m in (mr_rel.get("mrs") or []) if isinstance(m, dict)]
+    if (
+        mr_rel.get("phase") == "merged"
+        or (
+            watch_master_mrs
+            and all(str(m.get("state") or "") == "merged" for m in watch_master_mrs)
+        )
+        or (rel_mrs and all(bool(m.get("already_merged")) for m in rel_mrs))
+    ):
+        return "merged", "已上线"
+
+    if mr_rel.get("phase") == "blocked":
+        return "blocked", "上线待介入"
+
+    zid = str(task.get("zentao_id") or "")
+    promoted_set = set(str(x) for x in (promoted_zentao_ids or ()))
+    if mr_rel.get("phase") == "promoted" or (zid and zid in promoted_set):
+        return "promoted", "已提Master"
+
+    return "pending_test", "已交付·待测"
+
+
 # ==================== 3. 冲突自动自愈与主编排器 ====================
 
 
@@ -551,12 +621,14 @@ class MasterReleaseCoordinator:
         engine_runner: Callable[..., Any] = run_engine,
         build_gate_runner: Callable[..., Any] = run_build_and_test_gate,
         zentao_fetcher: Callable[..., Dict[str, Any]] = fetch_zentao_item,
+        event_bus: Any = None,
     ) -> None:
         self.config = config
         self.db = db
         self.repo_pool = repo_pool
         self.notifier = notifier
         self.runner = runner
+        self.event_bus = event_bus
         self.gitlab = gitlab_client or GitLabReleaseClient(
             config,
             hostname=config.master_release.gitlab_hostname,
@@ -1246,6 +1318,7 @@ class MasterReleaseCoordinator:
     ) -> MasterReleaseReport:
         """执行完整的『冲突自愈 -> SQL 分级与 ODC 提单 -> Master MR 去 Draft 指派组长 -> 控制群汇报』流程。"""
         with self._exec_lock:
+            t0 = time.monotonic()
             report = self._execute_release_locked(
                 zentao_id=str(zentao_id).strip(),
                 item_type=(item_type or "task").strip().lower(),
@@ -1254,9 +1327,155 @@ class MasterReleaseCoordinator:
                 dry_run=dry_run,
                 strategy_override=strategy_override.strip().upper(),
             )
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            self._sync_local_task_release_stage(
+                report, dry_run=dry_run, duration_ms=duration_ms
+            )
             if not dry_run:
                 self._record_release_history(report)
             return report
+
+    def _sync_local_task_release_stage(
+        self,
+        report: MasterReleaseReport,
+        *,
+        dry_run: bool,
+        duration_ms: int = 0,
+    ) -> None:
+        """将第 10 阶段（10.上线）预检/执行产物、extra_context 与 step_runs 轨迹同步写回本地任务。"""
+        local_task, ws_dir = self._find_local_task_and_workspace(report.zentao_id)
+        md = format_master_release_markdown(report)
+        if ws_dir:
+            try:
+                from mt_pipeline.workspace import stamp_markdown_updated_at
+
+                docs_dir = ws_dir / "docs"
+                docs_dir.mkdir(parents=True, exist_ok=True)
+                (docs_dir / "master-release.md").write_text(
+                    stamp_markdown_updated_at(md), encoding="utf-8"
+                )
+            except Exception:
+                pass
+
+        if not local_task or not local_task.get("id"):
+            return
+
+        tid = int(local_task["id"])
+        fresh_task = self.db.get_task(tid) or local_task
+        extra = dict(fresh_task.get("extra_context") or {})
+        prev_rel = dict(extra.get("master_release") or {})
+        prev_phase = str(prev_rel.get("phase") or "")
+
+        all_merged = bool(report.mrs) and all(m.already_merged for m in report.mrs)
+        if all_merged and not report.sql_plan.has_pending_sql and report.ok:
+            new_phase = "merged"
+        elif not dry_run:
+            new_phase = "promoted" if report.ok else "blocked"
+        else:
+            # 只读预检不降级已完成的 promoted/merged 状态
+            new_phase = (
+                prev_phase
+                if prev_phase in ("promoted", "merged")
+                else ("previewed" if report.ok else "preview_blocked")
+            )
+
+        extra["master_release"] = {
+            "phase": new_phase,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "dry_run": dry_run,
+            "ok": report.ok,
+            "trigger_source": report.trigger_source,
+            "blocked_reason": report.blocked_reason,
+            "execution_strategy": report.sql_plan.execution_strategy,
+            "scheduled_time_str": report.sql_plan.scheduled_time_str,
+            "sql_count": len(report.sql_plan.items),
+            "pending_sql_count": sum(
+                1 for it in report.sql_plan.items if not it.is_fully_executed
+            ),
+            "non_sql_todos": list(report.sql_plan.non_sql_todos),
+            "mrs": [
+                {
+                    "project_path": m.project_path,
+                    "mr_iid": m.mr_iid,
+                    "web_url": m.web_url,
+                    "source_branch": m.source_branch,
+                    "assignee_username": m.assignee_username,
+                    "already_merged": m.already_merged,
+                    "conflict_resolved": bool(
+                        m.conflict_heal and m.conflict_heal.resolved
+                    ),
+                }
+                for m in report.mrs
+            ],
+            "odc_tickets": [
+                {
+                    "env_keys": tk.env_keys,
+                    "flow_instance_ids": tk.flow_instance_ids,
+                    "task_type": tk.task_type,
+                    "execution_strategy": tk.execution_strategy,
+                    "database_summary": tk.database_summary,
+                    "ticket_urls": tk.ticket_urls,
+                }
+                for tk in report.odc_tickets
+            ],
+            "existing_odc_flows": list(report.existing_odc_flows),
+        }
+
+        update_kwargs: Dict[str, Any] = {"extra_context": extra}
+        if (
+            not dry_run
+            and str(fresh_task.get("status") or "") == "DELIVERED"
+            and report.ok
+        ):
+            update_kwargs["current_stage"] = "release"
+        self.db.update_task(tid, **update_kwargs)
+
+        if not dry_run and new_phase == "merged" and fresh_task.get("repo_slot"):
+            is_busy = bool(self.runner and self.runner.is_running(tid))
+            self.repo_pool.auto_release_completed_task_slot(
+                tid,
+                is_task_running=is_busy,
+                reason="10.上线核验确认 Master MR 已全部合并，自动释放仓库槽位",
+            )
+
+        if not dry_run:
+            run_id = self.db.create_step_run(
+                task_id=tid,
+                stage="release",
+                engine="master_release",
+            )
+            log_dir = Path(self.config.paths.log_dir)
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / f"task-{tid}-release-{run_id}.log"
+            log_file.write_text(md + "\n", encoding="utf-8")
+            self.db.update_step_run(run_id, log_path=str(log_file))
+            summary_txt = (
+                f"Master 上线完成（SQL策略: {report.sql_plan.execution_strategy}，MR数: {len(report.mrs)}）"
+                if report.ok
+                else f"需介入：{report.blocked_reason[:160]}"
+            )
+            self.db.finish_step_run(
+                run_id,
+                status="SUCCESS" if report.ok else "FAILED",
+                exit_code=0 if report.ok else 1,
+                duration_ms=duration_ms,
+                summary=summary_txt,
+                command=f"master_release #{report.zentao_id} ({report.trigger_source})",
+            )
+
+        if self.event_bus and hasattr(self.event_bus, "publish"):
+            try:
+                self.event_bus.publish(
+                    tid,
+                    {
+                        "type": "state",
+                        "task_id": tid,
+                        "status": fresh_task.get("status"),
+                        "stage": "release",
+                    },
+                )
+            except Exception:
+                pass
 
     def _record_release_history(self, report: MasterReleaseReport) -> None:
         base_zt = (

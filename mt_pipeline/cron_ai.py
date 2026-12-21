@@ -394,7 +394,7 @@ class CronAiAssistant:
     def _append_log(self, job_id: str, msg: str) -> None:
         with self._lock:
             job = self._jobs[job_id]
-            job["log_lines"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg[:400]}")
+            job["log_lines"].append(f"[{_now()}] {msg[:400]}")
             if len(job["log_lines"]) > MAX_LOG_LINES:
                 job["log_lines"] = job["log_lines"][-MAX_LOG_LINES:]
 
