@@ -280,12 +280,13 @@ def fetch_mr_review_comments(
     project_path: str,
     mrs: List[Dict[str, Any]],
     *,
-    self_username: str,
+    self_username: str = "",
     seen_note_ids: List[int],
     config: Optional[AppConfig] = None,
     hostname: str = "",
+    resolved_note_ids_out: Optional[set[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """只读拉取所有追踪 MR 的最新状态与新增非本人可解决评审意见（跳过未开启审查的普通评论）。
+    """只读拉取所有追踪 MR 的最新状态与全部未解决的可解决评审意见（含本人账号发起的审查评论，跳过普通非审查留言）。
     返回 (updated_mrs, new_comments)。
     """
     enc_proj = urllib.parse.quote(project_path, safe="")
@@ -309,13 +310,23 @@ def fetch_mr_review_comments(
         if state != "opened":
             continue
 
-        discussions = _run_glab_api(
-            f"projects/{enc_proj}/merge_requests/{iid}/discussions?per_page=100",
-            config=config,
-            hostname=hostname,
-        )
-        if not isinstance(discussions, list):
-            continue
+        discussions: List[Any] = []
+        for page in range(1, 6):
+            endpoint = (
+                f"projects/{enc_proj}/merge_requests/{iid}/discussions?per_page=100"
+                if page == 1
+                else f"projects/{enc_proj}/merge_requests/{iid}/discussions?per_page=100&page={page}"
+            )
+            page_items = _run_glab_api(
+                endpoint,
+                config=config,
+                hostname=hostname,
+            )
+            if not isinstance(page_items, list) or not page_items:
+                break
+            discussions.extend(page_items)
+            if len(page_items) < 100:
+                break
 
         for disc in discussions:
             if not isinstance(disc, dict):
@@ -332,19 +343,21 @@ def fetch_mr_review_comments(
                     continue
                 if note.get("system"):
                     continue
-                # 仅采集开启审查的可解决讨论/行内评审（resolvable=True 且未 resolved）
-                if not note.get("resolvable") or note.get("resolved"):
-                    continue
                 nid = note.get("id")
                 if nid is None:
                     continue
                 nid_int = int(nid)
+                if note.get("resolved"):
+                    if resolved_note_ids_out is not None:
+                        resolved_note_ids_out.add(nid_int)
+                    continue
+                # 采集所有未解决的可解决评审（resolvable=True 且未 resolved），不再按本人账号过滤
+                if not note.get("resolvable"):
+                    continue
                 if nid_int in seen_set:
                     continue
                 author = note.get("author") if isinstance(note.get("author"), dict) else {}
                 uname = str(author.get("username") or "").strip()
-                if self_username and uname == self_username:
-                    continue
                 body = str(note.get("body") or "").strip()
                 if not body:
                     continue
@@ -892,6 +905,7 @@ class MrReviewPoller:
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self_user = self._get_self_username(hostname=hostname)
+        resolved_nids: set[int] = set()
         updated_mrs, new_comments = fetch_mr_review_comments(
             watch["project_path"],
             watch["mrs"],
@@ -899,6 +913,7 @@ class MrReviewPoller:
             seen_note_ids=watch.get("seen_note_ids") or [],
             config=self.config,
             hostname=hostname,
+            resolved_note_ids_out=resolved_nids,
         )
         watch["mrs"] = updated_mrs
         watch["last_polled_at"] = now_str
@@ -983,6 +998,7 @@ class MrReviewPoller:
         pending = filter_resolvable_review_comments(
             list(watch.get("pending_comments") or []),
             open_mr_iids=open_iids,
+            resolved_note_ids=resolved_nids,
         )
         for c in new_comments:
             nid = int(c["note_id"])
@@ -1228,7 +1244,12 @@ class MrReviewPoller:
                 comment["replied_at"] = now_str
                 comment["reply_body"] = reply_body
                 if api_res.get("reply_note_id") is not None:
-                    comment["reply_note_id"] = api_res["reply_note_id"]
+                    rep_nid = int(api_res["reply_note_id"])
+                    comment["reply_note_id"] = rep_nid
+                    seen_list = list(watch.get("seen_note_ids") or [])
+                    if rep_nid not in seen_list:
+                        seen_list.append(rep_nid)
+                        watch["seen_note_ids"] = seen_list
             if api_res["resolved"]:
                 resolved_count += 1
                 comment["resolved"] = True

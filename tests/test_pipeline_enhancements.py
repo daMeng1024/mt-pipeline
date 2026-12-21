@@ -238,23 +238,36 @@ def test_mr_watch_batching_debounce_and_escalation(monkeypatch: pytest.MonkeyPat
                             "position": {"new_path": "OrderService.java", "new_line": 88},
                             "created_at": "2026-12-12T06:01:00Z",
                         },
+                        {
+                            "id": 12,
+                            "system": False,
+                            "resolvable": True,
+                            "resolved": False,
+                            "body": "用本人账号发起的未解决审查意见也必须拉取",
+                            "author": {"username": "devuser", "name": "本人"},
+                            "position": {"new_path": "OrderService.java", "new_line": 96},
+                            "created_at": "2026-12-12T06:00:30Z",
+                        },
                     ],
                 }
             ]
         return {}
 
     monkeypatch.setattr("mt_pipeline.mr_watch._run_glab_api", fake_glab)
+    resolved_out: set[int] = set()
     mrs, comments = fetch_mr_review_comments(
         "root/trade_cloud",
         [{"iid": 88, "target": "dev", "web_url": "https://gl/mr/88", "state": "opened"}],
         self_username="devuser",
         seen_note_ids=[],
+        resolved_note_ids_out=resolved_out,
     )
     assert len(mrs) == 1 and mrs[0]["state"] == "opened"
-    assert [c["note_id"] for c in comments] == [10, 11]
+    assert [c["note_id"] for c in comments] == [10, 12, 11]
+    assert 3 in resolved_out
     formatted = format_mr_comments_for_fix(comments)
-    assert "共聚合 2 条" in formatted
-    assert "OrderService.java:42" in formatted and "OrderService.java:88" in formatted
+    assert "共聚合 3 条" in formatted
+    assert "OrderService.java:42" in formatted and "OrderService.java:96" in formatted
 
     # 静默防抖：最新评论 06:01:00Z，当前 06:02:00Z (<180s) -> 等待；06:05:00Z (>=180s) -> 放行
     in_q, rem = is_within_quiet_window(
