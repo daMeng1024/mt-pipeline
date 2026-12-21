@@ -367,7 +367,7 @@ class AppConfig(BaseModel):
             ),
             "review": StageEngineConfig(
                 engine="agy",
-                model="Gemini 4 Neon (High)",
+                model="gemini-4-neon-high",
                 timeout_sec=600,
                 readonly=True,
             ),

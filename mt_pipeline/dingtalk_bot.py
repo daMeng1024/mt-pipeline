@@ -388,7 +388,7 @@ def _help_text() -> str:
         "- `列表` / `待办`：看当前任务和下一步编号 / 看禅道待办\n"
         "- `录单 <禅道号> [项目]`：新建任务并自动出方案\n"
         "- `额度` / `仓库`：看 AI 剩余额度 / 仓库占用\n"
-        "- 进阶维护（按需用）：`#单号 重跑 <阶段>`、`#单号 调预算 不限`、`#单号 切引擎 编码 codex`、`#单号 取消`"
+        "- 进阶维护（按需用）：`#单号 改代码 [unit_only] <问题>`、`#单号 重跑 <阶段>`、`#单号 调预算 不限`、`#单号 切引擎 编码 codex`、`#单号 取消`"
     )
 
 
@@ -767,6 +767,19 @@ class DingTalkControlPoller:
             return self._cmd_triage_mr(
                 task,
                 extra_note=tri_note,
+                message_id=message_id,
+                media_ids=mids,
+            )
+
+        m_code_fb = re.match(
+            r"^(?:改代码|代码意见|提意见改代码|codefix)(?:\s+([\s\S]+))?$",
+            cmd_body,
+            re.IGNORECASE,
+        )
+        if m_code_fb:
+            return self._cmd_code_feedback(
+                task,
+                (m_code_fb.group(1) or "").strip(),
                 message_id=message_id,
                 media_ids=mids,
             )
@@ -1397,7 +1410,7 @@ class DingTalkControlPoller:
         else:
             return (
                 f"未识别阶段或引擎：`{tokens[0]}`\n"
-                f"示例：`#{zid} 切引擎 编码 codex`、`#{zid} 切引擎 全部 agy`、`#{zid} 切引擎 编码 agy Gemini 4 Neon (High)`"
+                f"示例：`#{zid} 切引擎 编码 codex`、`#{zid} 切引擎 全部 agy`、`#{zid} 切引擎 编码 agy gemini-4-neon-high`"
             )
 
         if not rest:
@@ -2050,6 +2063,67 @@ class DingTalkControlPoller:
         return (
             f"🔍 已启动 #{task['zentao_id']} 的 **AI 只读核实**（共 {res['triage_count']} 条 MR 评审评论{img_tip}，绝不改业务代码），"
             "核实完成后会把逐条改/不改建议发到本群。"
+        )
+
+    def _cmd_code_feedback(
+        self,
+        task: Dict[str, Any],
+        raw_arg: str,
+        *,
+        message_id: str = "",
+        media_ids: Optional[List[str]] = None,
+    ) -> str:
+        tid = int(task["id"])
+        zid = task["zentao_id"]
+        if self.runner.is_running(tid):
+            return f"#{zid} 正在运行中，请先等待完成或发 `中止`。"
+        st = str(task.get("status") or "")
+        if st == TaskStatus.CANCELLED.value:
+            return f"#{zid} 已取消，不支持提意见改代码。"
+        if st in (
+            TaskStatus.QUEUED.value,
+            TaskStatus.INTAKE.value,
+            TaskStatus.CLARIFYING.value,
+            TaskStatus.ANALYZING.value,
+            TaskStatus.WAIT_PLAN_APPROVAL.value,
+        ) or (
+            st == TaskStatus.FAILED.value
+            and str(task.get("current_stage") or "") in ("intake", "clarify", "analyze")
+            and not str(task.get("branch_name") or "").strip()
+        ):
+            return f"#{zid} 尚未进入编码阶段，请直接在方案阶段回复意见修订方案。"
+
+        selftest_mode: Optional[str] = None
+        fb_text = (raw_arg or "").strip()
+        m_mode = re.match(r"^(unit_only|auto_local|manual_local|仅单测)(?:\s+([\s\S]*))?$", fb_text, re.IGNORECASE)
+        if m_mode:
+            tok = m_mode.group(1).lower()
+            selftest_mode = "unit_only" if tok == "仅单测" else tok
+            fb_text = (m_mode.group(2) or "").strip()
+
+        merged_fb, img_cnt = self._append_dingtalk_media(
+            task,
+            fb_text,
+            message_id=message_id,
+            media_ids=media_ids,
+            default_text="请结合下方附带的钉钉截图修改当前分支代码：",
+        )
+        if not merged_fb.strip():
+            return f"请填写修改意见或附截图，例如：`#{zid} 改代码 unit_only 1、xxx逻辑需要调整`"
+
+        if selftest_mode and selftest_mode != task.get("selftest_mode"):
+            self.db.update_task(tid, selftest_mode=selftest_mode)
+            self.db.add_event(
+                tid,
+                "SELFTEST_MODE_CHANGED",
+                f"钉钉提意见改代码前切换自测模式：{task.get('selftest_mode')} → {selftest_mode}",
+            )
+        mode_tip = f"（本轮自测：{selftest_mode or task.get('selftest_mode') or 'auto_local'}）"
+        img_tip = f"（附 {img_cnt} 张图）" if img_cnt else ""
+        self.runner.submit_code_feedback(tid, feedback=merged_fb, fresh_session=True)
+        return (
+            f"✍️ #{zid} 已收到代码修改意见{img_tip}{mode_tip}，"
+            "已开启全新上下文定点修改（原槽位若已释放会自动续接原分支），完成后依次跑构建/自测/审查并停在闸门 B。"
         )
 
     def _cmd_fix_mr(

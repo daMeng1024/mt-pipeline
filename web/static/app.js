@@ -1113,12 +1113,20 @@ function renderDetail() {
     `<span>#${esc(t.zentao_id)} ${esc(t.title)}</span>` +
     `<span class="status-badge ${taskStatusBadgeClass(t)}">${esc(taskStatusLabel(t))}</span>`;
 
-  const canRetryStage = !t.is_running && t.status !== 'DELIVERED';
+  const POST_CODE_STATUSES = [
+    'IMPLEMENTING', 'BUILDING_TESTING', 'SELFTESTING', 'WAIT_MANUAL_SELFTEST',
+    'REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL',
+    'DELIVERING', 'DELIVERED',
+  ];
+  const hasEnteredCoding = POST_CODE_STATUSES.includes(t.status) || Boolean((t.branch_name || '').trim());
+  const canCodeFeedback = !t.is_running && t.status !== 'CANCELLED' && hasEnteredCoding;
+  const canRetryStage = !t.is_running && t.status !== 'CANCELLED';
   const canReleaseSlot = !t.is_running && Boolean(t.repo_slot);
   const canCancelTask = !t.is_running && !['DELIVERED', 'CANCELLED'].includes(t.status);
   const keepMoreOpen = state.lastHeaderTaskId === t.id && Boolean(document.querySelector('#detailHeaderActions details.more-menu[open]'));
   state.lastHeaderTaskId = t.id;
   document.getElementById('detailHeaderActions').innerHTML = `
+    ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="直接对当前分支代码提修改意见，改完走构建/自测/审查停在闸门 B（绝不自动 push）" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
     <button type="button" class="mini-btn icon-btn" title="刷新当前任务详情" onclick="reloadSelectedDetail(true)">⟳</button>
     <details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
       <summary class="mini-btn">⋯ 更多</summary>
@@ -1867,6 +1875,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           <h4 style="margin:0;">7. 独立代码审查与需求覆盖核对（docs/code-review.md）</h4>
           <div class="row" style="gap:6px;">
             ${revDone ? nodeBadge(rRev) : ''}
+            ${canCodeFeedback ? `<button type="button" class="mini-btn warn" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
             ${art.review_report_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/review" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
           </div>
         </div>
@@ -1981,8 +1990,9 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           </label>
           <input type="text" id="powForceReason" placeholder="可选：填写放行说明（会记录到审计事件流）..." style="margin-top:4px;" />
         </div>` : ''}
-        <div class="row">
+        <div class="row" style="flex-wrap:wrap;gap:8px;">
           <button onclick="saveDraft(${t.id})">仅保存草稿修改</button>
+          <button class="warn" onclick="openCodeFeedbackModal(${t.id})" ${t.is_running?'disabled':''}>✍️ 提意见改代码</button>
           <button onclick="approveMr(${t.id}, true)" ${t.is_running?'disabled':''}>再跑一次 Dry-Run 预检</button>
           <button class="success" onclick="approveMr(${t.id}, false)" ${t.is_running?'disabled':''}>✓ 确认批准并执行 mr-create.sh 交付</button>
         </div>
@@ -2046,7 +2056,10 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
           <h4 style="margin:0;">9. mr-create.sh 正式交付回读结果</h4>
-          ${deliveredBadge}
+          <div class="row" style="gap:6px;">
+            ${canCodeFeedback ? `<button type="button" class="mini-btn warn" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
+            ${deliveredBadge}
+          </div>
         </div>
         ${renderModuleRunBar('deliver', '执行交付', false)}
         ${art.deliver_result
@@ -4216,7 +4229,7 @@ function refreshSlotImageUi(slotKey) {
   if (btnEl) {
     const uploading = Boolean(state.composerUploading[slotKey]);
     btnEl.textContent = uploading ? '上传中...' : '🖼️ 添加图片';
-    const running = Boolean(state.selectedDetail?.task?.is_running) && slotKey !== 'retryModal';
+    const running = Boolean(state.selectedDetail?.task?.is_running) && slotKey !== 'retryModal' && slotKey !== 'codeFeedbackModal';
     btnEl.disabled = uploading || running;
   }
 }
@@ -5355,7 +5368,7 @@ const BUDGET_STAGE_ORDER = ['clarify', 'analyze', 'implement', 'selftest', 'revi
 function isIncompatibleModelForEngine(eng, modelStr) {
   const s = (modelStr || '').trim();
   if (!s || eng === 'agy') return false;
-  return /^Gemini\b/i.test(s) || /\s+\((?:None|Low|Medium|High|XHigh|Max|Carbon|Neon)\)\s*$/i.test(s);
+  return /^Gemini\b/i.test(s) || /\s+\((?:None|Low|Medium|High|XHigh|Max|Carbon|Neon|Helium|Hydrogen)\)\s*$/i.test(s);
 }
 
 function agyModelHasEmbeddedEffort(modelVal) {
@@ -5367,8 +5380,14 @@ function agyModelHasEmbeddedEffort(modelVal) {
 function findCatalogModel(eng, modelVal) {
   const s = (modelVal || '').trim();
   if (!s) return null;
+  const low = s.toLowerCase();
   const list = state.engineModels?.[eng]?.models || [];
-  return list.find(m => m.id === s || m.name === s) || null;
+  return list.find(m =>
+    m.id === s
+    || m.name === s
+    || (m.id && m.id.toLowerCase() === low)
+    || (m.name && m.name.toLowerCase() === low)
+  ) || null;
 }
 
 function initBudgetModalDrafts(sMap) {
@@ -5452,7 +5471,13 @@ function renderBudgetModelMenu(st) {
     html += `<div class="muted-sm" style="padding:5px 8px;">当前引擎暂无候选列表，可直接手填模型名</div>`;
   } else {
     html += models.map(m => {
-      const active = (curMod === m.id || (m.name && curMod === m.name));
+      const low = curMod.toLowerCase();
+      const active = (
+        curMod === m.id
+        || (m.name && curMod === m.name)
+        || (curMod && m.id && m.id.toLowerCase() === low)
+        || (curMod && m.name && m.name.toLowerCase() === low)
+      );
       const showSub = m.name && m.name !== m.id;
       return `
         <div class="model-combo-item ${active ? 'active' : ''}" data-stage="${esc(st)}" data-model-id="${esc(m.id)}">
@@ -5673,13 +5698,22 @@ function refreshBudgetRowModelOptions(st, engineChanged, modelChanged) {
   }
   const curMod = (modInput?.value || '').trim();
   const matchedModel = findCatalogModel(eng, curMod);
+  const cat = state.engineModels?.[eng] || { models: [], efforts: [] };
+  const hasLiveCatalog = (eng === 'agy' || eng === 'codex') && Array.isArray(cat.models) && cat.models.length > 0 && !cat.error;
 
   const modHint = document.getElementById(`bg_stage_mod_hint_${st}`);
   if (modHint) {
-    modHint.textContent = (isDefaultEng && info.default_model) ? ('默认 ' + info.default_model) : '默认模型';
+    if (curMod && hasLiveCatalog && !matchedModel) {
+      modHint.innerHTML = `<span style="color:var(--danger);font-weight:600;">⚠ 当前 ${esc(eng)} CLI 未识别此模型，建议下拉重选</span>`;
+    } else if (curMod && matchedModel && matchedModel.id && matchedModel.id !== curMod) {
+      modHint.textContent = `运行时自动对齐为稳定 ID：${matchedModel.id}`;
+    } else if (!curMod && isDefaultEng && info.default_model && hasLiveCatalog && !findCatalogModel(eng, info.default_model)) {
+      modHint.innerHTML = `<span style="color:var(--danger);font-weight:600;">⚠ 默认模型 ${esc(info.default_model)} 未被当前 CLI 识别</span>`;
+    } else {
+      modHint.textContent = (isDefaultEng && info.default_model) ? ('默认 ' + info.default_model) : '默认模型';
+    }
   }
 
-  const cat = state.engineModels?.[eng] || { models: [], efforts: [] };
   const menu = document.getElementById(`bg_stage_menu_${st}`);
   if (menu && menu.classList.contains('open')) {
     renderBudgetModelMenu(st);
@@ -5917,6 +5951,71 @@ async function quickRetryStage(taskId, stage) {
 
 function openBuildFixInImplementModal(taskId) {
   retryPrompt(taskId, 'implement');
+}
+
+function openCodeFeedbackModal(taskId) {
+  state.codeFeedbackTaskId = taskId;
+  const t = state.selectedDetail?.task;
+  const titleEl = document.getElementById('codeFeedbackModalTitle');
+  if (titleEl) {
+    titleEl.textContent = t ? `✍️ 提意见改代码 · #${t.zentao_id}` : `✍️ 提意见改代码 · 任务 #${taskId}`;
+  }
+  const hintBox = document.getElementById('codeFeedbackHintBox');
+  if (hintBox) {
+    const br = t?.branch_name || '-';
+    const isReleased = t?.status === 'DELIVERED' && !t?.repo_slot;
+    const slotTip = isReleased
+      ? `<div style="color:#b45309;margin-top:4px;"><strong>提示：</strong>该任务原仓库槽位已释放，提交后将自动锁定空闲干净槽位并检出原分支 <code>${esc(br)}</code> 再增量修改。</div>`
+      : '';
+    const ztTip = t?.status === 'DELIVERED'
+      ? `<div class="muted-sm" style="margin-top:3px;">本单已交付过，修完停在闸门 B 时不会重复默认勾选禅道备注（可安全二次推送更新原 MR）。</div>`
+      : '';
+    hintBox.innerHTML = `
+      <div>针对分支 <code>${esc(br)}</code> 直接提问题清单，AI 改完后自动走 <strong>5.构建单测 → 6.自测 → 7.审查 → 8.MR草稿</strong>，停在<strong>闸门 B</strong> 等你确认（绝不自动 push）。</div>
+      ${slotTip}${ztTip}
+    `;
+  }
+  const inputEl = document.getElementById('codeFeedbackInput');
+  if (inputEl) inputEl.value = '';
+  clearSlot('codeFeedbackModal');
+  const freshEl = document.getElementById('codeFeedbackFresh');
+  if (freshEl) freshEl.checked = true;
+  const modeEl = document.getElementById('codeFeedbackSelftestMode');
+  if (modeEl) modeEl.value = t?.selftest_mode || 'auto_local';
+  openModal('codeFeedbackModal');
+  setTimeout(() => { try { inputEl?.focus(); } catch (_) {} }, 50);
+}
+
+async function submitCodeFeedbackModal() {
+  const taskId = state.codeFeedbackTaskId;
+  if (!taskId) return;
+  const feedback = (document.getElementById('codeFeedbackInput')?.value || getComposerDraft('codeFeedbackModal')).trim();
+  const images = getSlotImageFilenames('codeFeedbackModal');
+  if (!feedback && !images.length) {
+    alert('请先填写代码修改意见或附加截图');
+    return;
+  }
+  const fresh_session = document.getElementById('codeFeedbackFresh') ? !!document.getElementById('codeFeedbackFresh').checked : true;
+  const selftest_mode = document.getElementById('codeFeedbackSelftestMode')?.value || undefined;
+  const btn = document.getElementById('btnSubmitCodeFeedback');
+  if (btn) btn.disabled = true;
+  try {
+    await api(`/api/tasks/${taskId}/code-feedback`, {
+      method: 'POST',
+      body: JSON.stringify({ feedback, images, fresh_session, selftest_mode }),
+    });
+    clearSlot('codeFeedbackModal');
+    closeModal('codeFeedbackModal');
+    state.userPinnedTab = false;
+    state.activeTab = 'implement';
+    toast(fresh_session ? '已开新会话按修改意见定点返工（修完停在闸门 B）' : '已续聊原编码会话定点返工（修完停在闸门 B）');
+    await reloadSelectedDetail(true);
+    await loadTasks();
+  } catch (e) {
+    alert('提交修改意见失败：' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function retryPrompt(taskId, forceStage = '') {

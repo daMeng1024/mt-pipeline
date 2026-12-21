@@ -49,6 +49,7 @@
   - 只读预检冲突与 SQL 风险：`#单号 预检master`
   - 正式执行（自动解冲突 + 提 ODC 工单 + Master MR 去 Draft 指派组长）：`#单号 提master`（可选强制覆盖时间策略：`#单号 提master 立即` / `#单号 提master 定时`）
 - **重试与维护**：
+  - 提意见改代码（适用于 `4.编码` 之后任意阶段，含已交付自动续接原分支）：`#单号 改代码 [unit_only/auto_local/manual_local/仅单测] <问题清单>`（别名 `代码意见` / `提意见改代码` / `codefix`，支持附图）
   - 指定阶段重跑：`#单号 重跑 <intake/clarify/analyze/implement/build_test/selftest/review/draft_mr> [说明]`（也支持 `重跑draft_mr`）
   - 调预算：`#单号 调预算 不限` / `#单号 调预算 20` / `#单号 调预算 implement 8 150`
   - 切引擎：`#单号 切引擎 需求解读 claude` / `#单号 切引擎 编码 codex` / `#单号 切引擎 全部 agy` / `#单号 切引擎 默认`

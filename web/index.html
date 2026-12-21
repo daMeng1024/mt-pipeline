@@ -324,6 +324,58 @@
     </div>
   </div>
 
+  <!-- 提意见改代码弹窗（适用于 4.编码 之后全阶段，含 7.审查通过 / 8.闸门B / 9.已交付） -->
+  <div class="modal-mask" id="codeFeedbackModal">
+    <div class="modal" style="width:650px;max-width:96vw;">
+      <div class="modal-head">
+        <span id="codeFeedbackModalTitle">✍️ 提意见改代码</span>
+        <button onclick="closeModal('codeFeedbackModal')">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div id="codeFeedbackHintBox" class="retry-stage-desc" style="margin-bottom:10px;"></div>
+        <div class="form-field">
+          <label for="codeFeedbackInput">输入要修改的问题清单（支持多条编号、Ctrl+V 粘贴截图 / 拖拽图片）*</label>
+          <div class="reply-img-box" id="replyBox_codeFeedbackModal"
+            ondragover="event.preventDefault();this.classList.add('drag-over');"
+            ondragleave="this.classList.remove('drag-over');"
+            ondrop="handleSlotDrop(event, state.codeFeedbackTaskId, 'codeFeedbackModal')">
+            <div id="imgStrip_codeFeedbackModal"></div>
+            <textarea id="codeFeedbackInput" rows="5"
+              placeholder="例如：&#10;1、AmazonFbaShipPrimeTimeParser.java 里日期为空时不要覆盖原值&#10;2、补充单测覆盖 US 低价站点&#10;（支持 Ctrl+V 粘贴截图，修完自动跑构建/自测/审查并停在闸门 B）"
+              oninput="setComposerDraft('codeFeedbackModal', this.value)"
+              onpaste="handleSlotPaste(event, state.codeFeedbackTaskId, 'codeFeedbackModal')"
+              onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();submitCodeFeedbackModal();}"></textarea>
+            <input type="file" id="imgFile_codeFeedbackModal" accept="image/*" multiple style="display:none;"
+              onchange="handleSlotFileInput(event, state.codeFeedbackTaskId, 'codeFeedbackModal')" />
+            <div class="reply-img-toolbar">
+              <button type="button" class="mini-btn" id="imgBtn_codeFeedbackModal"
+                onclick="document.getElementById('imgFile_codeFeedbackModal').click()"
+                title="选择图片或直接 Ctrl+V 粘贴截图">🖼️ 添加图片</button>
+              <span class="muted-sm">支持 Ctrl+V 贴图 / Ctrl+Enter 直接提交</span>
+            </div>
+          </div>
+        </div>
+        <div class="row" style="flex-wrap:wrap;gap:14px;align-items:center;">
+          <label class="check-row" style="margin:0;font-weight:500;">
+            <input type="checkbox" id="codeFeedbackFresh" checked /> 开新会话定点改（Fresh Context：喂入方案 + 当前分支真实 diff，防长会话腐化）
+          </label>
+          <label class="muted-sm" style="display:inline-flex;align-items:center;gap:6px;">
+            本轮自测模式：
+            <select id="codeFeedbackSelftestMode" style="width:auto;padding:3px 8px;">
+              <option value="auto_local">auto_local（自动起服务联调）</option>
+              <option value="unit_only">unit_only（仅跑编译单测，小改推荐）</option>
+              <option value="manual_local">manual_local（人工自测）</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button onclick="closeModal('codeFeedbackModal')">取消</button>
+        <button class="warn" id="btnSubmitCodeFeedback" onclick="submitCodeFeedbackModal()">提交修改意见并返工（停在闸门 B）</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 本任务各阶段 AI 引擎与预算弹窗 -->
   <div class="modal-mask" id="budgetModal">
     <div class="modal" style="width:820px;max-width:96vw;">
@@ -370,7 +422,7 @@
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/app.js?v=20261218-2"></script>
+  <script src="/static/app.js?v=20261221-1"></script>
   <script src="/static/release.js?v=20261217-4"></script>
   <script src="/static/cron.js?v=20261216-5"></script>
   <script src="/static/memory.js?v=20261216-5"></script>

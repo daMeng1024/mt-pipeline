@@ -43,6 +43,7 @@ from mt_pipeline.models import (
     ApprovePlanRequest,
     ChatPlanRequest,
     ClarifyRequirementRequest,
+    CodeFeedbackRequest,
     ConfirmSelftestRequest,
     CreateTaskRequest,
     EnqueueInboxRequest,
@@ -122,8 +123,14 @@ class PipelineContext:
         self.repo_pool = RepoPoolManager(config, self.db)
         self.notifier = ShaniuNotifier(config)
         self.event_bus = TaskEventBus()
+        self.model_catalog = EngineModelCatalog(agy_bin=config.quotas.agy_bin or "agy")
         self.runner = PipelineRunner(
-            config, self.db, self.repo_pool, self.notifier, event_bus=self.event_bus
+            config,
+            self.db,
+            self.repo_pool,
+            self.notifier,
+            event_bus=self.event_bus,
+            model_catalog=self.model_catalog,
         )
         self.product_poller = ProductReplyPoller(
             config, self.db, self.runner, self.notifier
@@ -310,11 +317,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         return {"ok": True, **updated}
 
     # ---------- 各引擎可选模型与思考强度（CLI 实时拉取，缓存 10 分钟） ----------
-    model_catalog = EngineModelCatalog(agy_bin=cfg.quotas.agy_bin or "agy")
-
     @app.get("/api/engines/models")
     def get_engine_models(refresh: bool = False) -> Dict[str, Any]:
-        return model_catalog.get(refresh=refresh)
+        return ctx.model_catalog.get(refresh=refresh)
 
     # ---------- 定时任务工作台（当前用户 crontab，写入前备份 + diff 确认） ----------
     if cfg.cron_admin.enabled:
@@ -1809,6 +1814,57 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             task_id,
             decision=req.decision,
             note=merged_note,
+            fresh_session=req.fresh_session,
+        )
+        return {"ok": True, "images": valid_imgs}
+
+    # ---------- 编码后人工提意见改代码（含 7.审查通过 / 8.闸门B / 9.已交付槽位续接） ----------
+    @app.post("/api/tasks/{task_id}/code-feedback")
+    def submit_code_feedback(task_id: int, req: CodeFeedbackRequest) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        if ctx.runner.is_running(task_id):
+            raise HTTPException(status_code=409, detail="任务正在执行中，请先等待完成或中止")
+        st = str(task.get("status") or "")
+        if st == TaskStatus.CANCELLED.value:
+            raise HTTPException(status_code=409, detail="已取消任务不支持提意见改代码")
+        pre_code_statuses = {
+            TaskStatus.QUEUED.value,
+            TaskStatus.INTAKE.value,
+            TaskStatus.CLARIFYING.value,
+            TaskStatus.ANALYZING.value,
+            TaskStatus.WAIT_PLAN_APPROVAL.value,
+        }
+        if st in pre_code_statuses or (
+            st == TaskStatus.FAILED.value
+            and str(task.get("current_stage") or "") in ("intake", "clarify", "analyze")
+            and not str(task.get("branch_name") or "").strip()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="当前任务尚未进入编码阶段，请直接在「3.方案」中继续对话修订方案",
+            )
+        merged_fb, valid_imgs = _merge_text_and_images(
+            task,
+            req.feedback,
+            req.images,
+            default_text="请结合下方附带截图修改当前分支代码：",
+        )
+        if not merged_fb.strip():
+            raise HTTPException(status_code=400, detail="请填写代码修改意见或附带截图")
+        if req.selftest_mode is not None:
+            new_mode = req.selftest_mode.value
+            if new_mode != task.get("selftest_mode"):
+                ctx.db.update_task(task_id, selftest_mode=new_mode)
+                ctx.db.add_event(
+                    task_id,
+                    "SELFTEST_MODE_CHANGED",
+                    f"提意见改代码前切换自测模式：{task.get('selftest_mode')} → {new_mode}",
+                )
+        ctx.runner.submit_code_feedback(
+            task_id,
+            feedback=merged_fb,
             fresh_session=req.fresh_session,
         )
         return {"ok": True, "images": valid_imgs}

@@ -148,12 +148,14 @@ class PipelineRunner:
         repo_pool: RepoPoolManager,
         notifier: ShaniuNotifier,
         event_bus: Optional[TaskEventBus] = None,
+        model_catalog: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.db = db
         self.repo_pool = repo_pool
         self.notifier = notifier
         self.bus = event_bus or TaskEventBus()
+        self.model_catalog = model_catalog
         self.mr_poller: Optional[Any] = None
         self._active_lock = threading.Lock()
         self._active_tasks: Dict[int, threading.Thread] = {}
@@ -469,6 +471,120 @@ class PipelineRunner:
             )
         return updated_task, bound_repos
 
+    def _ensure_existing_branch_bound_repos(
+        self, task_id: int
+    ) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
+        """提意见改代码时复用已锁槽位；若原槽位已释放（如 DELIVERED 完结回收），自动锁空闲干净槽位并检出原特性分支。"""
+        task = self.db.get_task(task_id)
+        assert task is not None
+        known_projs = known_project_names(self.config)
+        target_projects = get_task_target_projects(task, known_projs)
+        if not target_projects:
+            target_projects = [str(task.get("project") or "trade_cloud")]
+
+        all_pool_slots = self.db.list_repo_slots()
+        if not all_pool_slots and task.get("repo_slot") and task.get("repo_path"):
+            fallback_bound = [
+                {
+                    "project": str(task["project"]),
+                    "repo_slot": str(task["repo_slot"]),
+                    "repo_path": str(task["repo_path"]),
+                    "branch_name": str(task.get("branch_name") or ""),
+                }
+            ]
+            return task, fallback_bound
+
+        locked_before = {r["name"]: r for r in self.db.list_task_locked_slots(task_id)}
+        existing_bound = get_task_bound_repos(task)
+        already_matched = (
+            bool(existing_bound)
+            and [b["project"] for b in existing_bound] == target_projects
+            and all(
+                b["repo_slot"] in locked_before and Path(b["repo_path"]).exists()
+                for b in existing_bound
+            )
+        )
+        if already_matched:
+            return task, existing_bound
+
+        target_branch = str(task.get("branch_name") or "").strip()
+        if not target_branch:
+            raise RepoPoolError(
+                "当前任务未记录原特性分支名，无法自动检出空闲槽位续接改代码"
+            )
+
+        extra = dict(task.get("extra_context") or {})
+        fetch_remote = not bool(extra.get("skip_git_fetch"))
+
+        # 自动从各目标项目挑选空闲干净槽位（已由本任务锁定的同项目槽位直接复用，不抢他人锁）
+        acquired_slots = self.repo_pool.acquire_slots_atomic(
+            task_id=task_id,
+            projects=target_projects,
+            preferred_slots=None,
+        )
+        newly_locked_slots = [s for s in acquired_slots if s["name"] not in locked_before]
+        checked_out_slots: List[Dict[str, Any]] = []
+        try:
+            for s in newly_locked_slots:
+                br_info = self.repo_pool.checkout_existing_branch(
+                    repo_path=s["path"],
+                    target_branch=target_branch,
+                    fetch_remote=fetch_remote,
+                )
+                checked_out_slots.append(s)
+                self.db.add_event(
+                    task_id,
+                    "BRANCH_REBOUND",
+                    f"[{s['project']}/{s['name']}] 已重新锁定槽位并检出原分支：{br_info['branch']} ({br_info['action']})",
+                )
+        except Exception:
+            for s in newly_locked_slots:
+                if s in checked_out_slots:
+                    try:
+                        base_br = str(s.get("base_branch") or "master").strip() or "master"
+                        self.repo_pool.prepare_branch(
+                            repo_path=s["path"],
+                            base_branch=base_br,
+                            target_branch=base_br,
+                            use_existing_branch=True,
+                            fetch_remote=False,
+                        )
+                    except Exception:
+                        pass
+                self.db.release_repo_slot(s["name"], task_id=task_id)
+            raise
+
+        bound_repos: List[Dict[str, str]] = [
+            {
+                "project": str(s["project"]),
+                "repo_slot": str(s["name"]),
+                "repo_path": str(s["path"]),
+                "branch_name": target_branch,
+            }
+            for s in acquired_slots
+        ]
+        if extra.get("released_repo_slot"):
+            extra["last_released_repo_slot"] = extra.pop("released_repo_slot")
+        extra["target_projects"] = target_projects
+        extra["bound_repos"] = bound_repos
+        primary = bound_repos[0]
+        updated_task = self.db.update_task(
+            task_id,
+            project=primary["project"],
+            repo_slot=primary["repo_slot"],
+            repo_path=primary["repo_path"],
+            branch_name=target_branch,
+            extra_context=extra,
+        )
+        bound_desc = ", ".join(f"{b['project']}({b['repo_slot']})" for b in bound_repos)
+        self.db.add_event(
+            task_id,
+            "REPOS_REBOUND",
+            f"提意见改代码已续接绑定仓库槽位：{bound_desc}（分支：{target_branch}）",
+            {"bound_repos": bound_repos},
+        )
+        return updated_task, bound_repos
+
     def _run_multi_or_single_build_gate(
         self, task: Dict[str, Any], log_file: Path, tw: TraceWriter
     ) -> BuildTestGateResult:
@@ -671,6 +787,27 @@ class PipelineRunner:
                 self._run_review_decision,
                 decision=decision,
                 note=note,
+                fresh_session=fresh_session,
+            )
+
+    def submit_code_feedback(
+        self,
+        task_id: int,
+        *,
+        feedback: str,
+        fresh_session: bool = True,
+        sync: bool = False,
+    ) -> None:
+        """基于人工代码意见发起定点返工（已释放槽位自动续接原分支，修完停在闸门 B，绝不自动 push）。"""
+        if sync:
+            self._run_code_feedback(
+                task_id, feedback=feedback, fresh_session=fresh_session
+            )
+        else:
+            self._spawn(
+                task_id,
+                self._run_code_feedback,
+                feedback=feedback,
                 fresh_session=fresh_session,
             )
 
@@ -1048,6 +1185,60 @@ class PipelineRunner:
         except Exception as exc:
             task = self.db.get_task(task_id)
             stage = task["current_stage"] if task else "review"
+            self._fail_task(task_id, stage, str(exc))
+
+    def _run_code_feedback(
+        self,
+        task_id: int,
+        *,
+        feedback: str,
+        fresh_session: bool = True,
+    ) -> None:
+        try:
+            task, _ = self._ensure_existing_branch_bound_repos(task_id)
+            ws = self._load_workspace(task)
+            repo_path = Path(task["repo_path"])
+            fb_clean = (feedback or "").strip()
+            if not fb_clean:
+                raise ValueError("代码修改意见不能为空")
+            mode_tag = "全新上下文" if fresh_session else "续聊原编码会话"
+            self.db.add_event(
+                task_id,
+                "CODE_FEEDBACK_SUBMITTED",
+                f"人工提交代码修改意见（{mode_tag}，修完将经构建/自测/审查停在闸门 B）：{fb_clean[:240]}",
+                {"feedback": fb_clean, "fresh_session": fresh_session},
+            )
+            if fresh_session:
+                _, diff_bundle, _ = self._collect_task_review_bundle(
+                    task, max_chars=14000
+                )
+                fix_prompt = build_fix_fresh_prompt(
+                    config=self.config,
+                    task=task,
+                    workspace=ws,
+                    repo_path=repo_path,
+                    reason_label="人工代码意见定点修改",
+                    issue_details=fb_clean,
+                    diff_bundle=diff_bundle,
+                )
+            else:
+                fix_prompt = (
+                    "用户对当前分支代码提出了以下修改意见，请逐条核实并做最小定点修复（禁止 `git commit` / `git push`）：\n\n"
+                    f"{fb_clean}\n\n"
+                    f"修复完成后请更新 `{ws.implement_report_path}`（报告最末尾输出 `TEST_DATA_DELTA: NONE` 或 `TEST_DATA_DELTA: <变更的测试数据类型>`），"
+                    "流水台将自动重跑 BUILD_TEST、自测与独立审查，并停在闸门 B 等待人工确认。"
+                )
+            self._stage_implement(
+                task_id,
+                resume_prompt=fix_prompt,
+                fresh_session=fresh_session,
+                skip_branch_prepare=True,
+                retry_reason_label="人工代码意见定点修改",
+            )
+            self._continue_from_build_test(task_id)
+        except Exception as exc:
+            task = self.db.get_task(task_id)
+            stage = task["current_stage"] if task else "implement"
             self._fail_task(task_id, stage, str(exc))
 
     def _run_mr_triage(
@@ -1653,6 +1844,29 @@ class PipelineRunner:
         cancel_event_override: Optional[threading.Event] = None,
     ) -> tuple[int, EngineResult]:
         self._check_task_budget_fuse(task_id, stage)
+        raw_model = (eng_cfg.model or "").strip()
+        model_alias_note = ""
+        preflight_model_err = ""
+        avail_models_for_log: List[Dict[str, Any]] = []
+        if (
+            self.model_catalog is not None
+            and (eng_cfg.engine or "").strip().lower() in ("agy", "codex")
+            and raw_model
+        ):
+            m_res = self.model_catalog.resolve_model(eng_cfg.engine, raw_model)
+            if m_res.get("ok"):
+                resolved_m = str(m_res.get("resolved_model") or raw_model).strip()
+                if resolved_m and resolved_m != raw_model:
+                    model_alias_note = (
+                        f"模型名已自动对齐为稳定 ID: {raw_model} -> {resolved_m}"
+                    )
+                    eng_cfg = eng_cfg.model_copy(update={"model": resolved_m})
+            else:
+                preflight_model_err = str(
+                    m_res.get("error") or f"模型不可用: {raw_model}"
+                )
+                avail_models_for_log = list(m_res.get("available_models") or [])
+
         run_id = self.db.create_step_run(
             task_id=task_id,
             stage=stage,
@@ -1685,6 +1899,41 @@ class PipelineRunner:
             trace_path=trace_file,
             bus=self.bus,
         )
+        if preflight_model_err:
+            ts_now = time.strftime("%Y-%m-%d %H:%M:%S")
+            cmd_disp = f"{eng_cfg.engine} --model {raw_model!r} (启动前模型目录校验阻断)"
+            lines = [
+                f"[{ts_now}] 启动前模型校验失败: {preflight_model_err}",
+                f"[{ts_now}] 当前 {eng_cfg.engine} 可用模型列表:",
+            ]
+            for m in avail_models_for_log:
+                lines.append(f"  {m.get('id', '')}\t{m.get('name', '')}")
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+            tw.emit("error", preflight_model_err, cmd_disp)
+            return run_id, EngineResult(
+                exit_code=2,
+                output_text="",
+                command_display=cmd_disp,
+                log_path=str(log_file),
+                trace_path=str(trace_file),
+                session_id=resume_session_id or "",
+                cost_usd=0.0,
+                raw_session_cost_usd=0.0,
+                duration_ms=0,
+                error_summary=preflight_model_err,
+                cancelled=False,
+                permission_denials=[],
+                tool_calls=0,
+                budget_exceeded=False,
+                fuse_reason="",
+                assistant_chunks=[],
+            )
+        if model_alias_note:
+            tw.emit("system", model_alias_note)
 
         def _on_progress(msg: str) -> None:
             self.db.update_step_run(run_id, summary=msg[:240])

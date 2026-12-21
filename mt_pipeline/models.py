@@ -191,6 +191,22 @@ class ReviewDecisionRequest(BaseModel):
     )
 
 
+class CodeFeedbackRequest(BaseModel):
+    feedback: str = Field(default="", description="对当前分支代码提出的修改意见清单（可仅附截图）")
+    images: List[str] = Field(
+        default_factory=list,
+        description="通过 /attachments 上传后的图片文件名列表",
+    )
+    fresh_session: bool = Field(
+        default=True,
+        description="默认开新会话（Fresh Context：喂入方案 + 当前分支真实 diff + 意见清单），取消勾选可续聊原编码会话",
+    )
+    selftest_mode: Optional[SelftestMode] = Field(
+        default=None,
+        description="可选：本轮修改后切换自测模式（unit_only / auto_local / manual_local）",
+    )
+
+
 class UpdateDraftRequest(BaseModel):
     commit_message: Optional[str] = None
     mr_title: Optional[str] = None

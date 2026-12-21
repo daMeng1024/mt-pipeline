@@ -915,6 +915,48 @@ def _clean_engine_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, st
     return env
 
 
+_STDERR_ERROR_LINE_RE = re.compile(
+    r"(?:^|\b)(?:error|fatal|panic|exception|traceback|invalid\b|unknown\b|"
+    r"not recognized|not found|permission denied|unauthorized|forbidden|failed)\b",
+    re.IGNORECASE,
+)
+
+
+def summarize_stderr_error(stderr_lines: List[str], max_chars: int = 600) -> str:
+    """从引擎 stderr 提取错误摘要：优先保留首部关键错误行与尾部上下文，防止长候选列表截丢真正根因。"""
+    cleaned = [str(ln).rstrip() for ln in (stderr_lines or []) if str(ln).strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 6:
+        return "\n".join(cleaned).strip()[:max_chars]
+
+    picked_indices: List[int] = []
+    for idx, ln in enumerate(cleaned):
+        if _STDERR_ERROR_LINE_RE.search(ln):
+            picked_indices.append(idx)
+            if len(picked_indices) >= 3:
+                break
+    if 0 not in picked_indices:
+        picked_indices.insert(0, 0)
+    first_err_idx = picked_indices[0]
+    for extra_idx in range(first_err_idx + 1, min(len(cleaned), first_err_idx + 4)):
+        if extra_idx not in picked_indices:
+            picked_indices.append(extra_idx)
+
+    tail_start = max(0, len(cleaned) - 3)
+    tail_indices = [
+        i for i in range(tail_start, len(cleaned)) if i not in picked_indices
+    ]
+
+    out_lines: List[str] = [cleaned[i] for i in sorted(picked_indices)]
+    if tail_indices:
+        gap = min(tail_indices) - max(picked_indices) - 1
+        if out_lines and gap > 0:
+            out_lines.append(f"... (省略中间 {gap} 行)")
+        out_lines.extend(cleaned[i] for i in tail_indices)
+    return "\n".join(out_lines).strip()[:max_chars]
+
+
 def run_engine(
     engine_cfg: StageEngineConfig,
     *,
@@ -1315,7 +1357,7 @@ def run_engine(
         err_summary = timeout_reason or f"引擎执行超时（>{engine_cfg.timeout_sec}s）"
     elif last_rc != 0:
         err_summary = (
-            "\n".join(stderr_lines[-5:]) or output_text or f"exit={last_rc}"
+            summarize_stderr_error(stderr_lines) or output_text or f"exit={last_rc}"
         ).strip()[:600]
 
     turn_cost = (

@@ -21,6 +21,7 @@ from mt_pipeline.engine_models import (
     EngineModelCatalog,
     parse_agy_models,
     parse_codex_models,
+    resolve_model_in_catalog,
 )
 from mt_pipeline.engines import build_engine_command
 from mt_pipeline.trace import prompt_file_path
@@ -301,3 +302,107 @@ def test_full_modal_save_prunes_unchanged_defaults_and_resets_overridden(tmp_pat
     sbs2 = client.get(f"/api/tasks/{tid}").json()["budget"]["stage_budgets"]
     assert all(sbs2[st]["overridden"] is False for st in stages)
     assert app.state.ctx.db.get_task(tid)["engine_overrides"] == {}
+
+
+def test_resolve_model_normalizes_display_and_legacy_names_and_blocks_retired():
+    agy_live = parse_agy_models(
+        "gemini-4-neon-high\tGemini Neon (High)\n"
+        "gemini-helium-high\tGemini Helium (High)\n"
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+    )
+    # 1. 稳定 ID 原样通过
+    r_id = resolve_model_in_catalog("agy", "gemini-4-neon-high", agy_live)
+    assert r_id["ok"] is True and r_id["resolved_model"] == "gemini-4-neon-high"
+    assert r_id["matched_by"] == "id"
+
+    # 2. 当前显示名（含忽略大小写）归一为稳定 ID
+    r_name = resolve_model_in_catalog("agy", "Gemini Neon (High)", agy_live)
+    assert r_name["ok"] is True and r_name["resolved_model"] == "gemini-4-neon-high"
+    assert r_name["matched_by"] == "name"
+
+    # 3. 历史带版本号显示名 "Gemini 4 Neon (High)" 对齐到底层稳定 ID "gemini-4-neon-high"
+    r_legacy = resolve_model_in_catalog("agy", "Gemini 4 Neon (High)", agy_live)
+    assert r_legacy["ok"] is True and r_legacy["resolved_model"] == "gemini-4-neon-high"
+    assert r_legacy["matched_by"] == "legacy_slug"
+
+    # 4. 底层无版本号的同系显示名 "Gemini 4 Helium (High)" -> "gemini-helium-high"
+    r_helium = resolve_model_in_catalog("agy", "Gemini 4 Helium (High)", agy_live)
+    assert r_helium["ok"] is True and r_helium["resolved_model"] == "gemini-helium-high"
+    assert r_helium["matched_by"] == "legacy_alias"
+
+    # 5. 跨代下线模型（如 4.5 vs 5.5、3 vs 4）严禁静默换代，必须快速失败阻断并列出可用模型
+    r_old_opus = resolve_model_in_catalog("agy", "Claude Opus 4.5 (High)", agy_live)
+    assert r_old_opus["ok"] is False
+    assert "未自动切换模型" in r_old_opus["error"]
+    assert "claude-opus-5-5-high" in r_old_opus["error"]
+
+    r_old_gem = resolve_model_in_catalog("agy", "Gemini 3 Neon (High)", agy_live)
+    assert r_old_gem["ok"] is False
+
+
+def test_catalog_resolve_model_auto_refreshes_stale_cache_once():
+    calls = [0]
+    now = [1000.0]
+
+    def runner(cmd, timeout):
+        if cmd[0] == "codex":
+            return CODEX_OUT
+        calls[0] += 1
+        if calls[0] == 1:
+            return "gemini-4-neon-high\tGemini Neon (High)\n"
+        return (
+            "gemini-4-neon-high\tGemini Neon (High)\n"
+            "gemini-5-nova-high\tGemini Nova (High)\n"
+        )
+
+    cat = EngineModelCatalog(ttl_sec=600, runner=runner, clock=lambda: now[0])
+    # 先热缓存
+    assert cat.resolve_model("agy", "gemini-4-neon-high")["ok"] is True
+    assert calls[0] == 1
+    # 缓存未过期时遇到新上线模型：自动强刷 1 次即可识别
+    res_new = cat.resolve_model("agy", "gemini-5-nova-high")
+    assert res_new["ok"] is True and res_new["resolved_model"] == "gemini-5-nova-high"
+    assert calls[0] == 2
+
+
+def test_execute_ai_step_preflight_blocks_unknown_model(tmp_path):
+    import pytest
+
+    app, client, tid = _make_client(tmp_path)
+    runner = app.state.ctx.runner
+    runner.model_catalog = EngineModelCatalog(
+        ttl_sec=600,
+        runner=lambda cmd, t: (
+            "gemini-4-neon-high\tGemini Neon (High)\n"
+            if cmd[0] != "codex"
+            else CODEX_OUT
+        ),
+    )
+    task = app.state.ctx.db.get_task(tid)
+    ws = runner._load_workspace(task)
+
+    run_id, res = runner._execute_ai_step(
+        task_id=tid,
+        stage="review",
+        eng_cfg=StageEngineConfig(engine="agy", model="Retired Model 99", readonly=True),
+        prompt="review it",
+        repo_path=tmp_path / "repo",
+        task=task,
+        workspace=ws,
+    )
+    assert res.exit_code == 2
+    assert "Retired Model 99" in res.error_summary
+    assert "gemini-4-neon-high" in res.error_summary
+    assert "gemini-4-neon-high" in Path(res.log_path).read_text(encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Retired Model 99"):
+        runner._assert_ai_stage_ok(
+            stage="review",
+            run_id=run_id,
+            result=res,
+            report_text="",
+        )
+    runs = app.state.ctx.db.list_step_runs(tid)
+    matched = [r for r in runs if r["id"] == run_id][0]
+    assert matched["status"] == "FAILED"
+    assert "Retired Model 99" in matched["summary"]

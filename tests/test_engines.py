@@ -83,14 +83,14 @@ def test_build_engine_commands(tmp_path: Path) -> None:
 
     # agy 关键约束：带 --dangerously-skip-permissions、--output-format stream-json、--print 在最后
     c2 = build_engine_command(
-        StageEngineConfig(engine="agy", model="Gemini 4 Neon (High)", readonly=True),
+        StageEngineConfig(engine="agy", model="gemini-4-neon-high", readonly=True),
         prompt="review diff",
         cwd=tmp_path,
     )
     assert "--dangerously-skip-permissions" in c2.cmd
     assert "--output-format" in c2.cmd and "stream-json" in c2.cmd
     assert c2.cmd[-2:] == ["--print", "review diff"]
-    assert "--model" in c2.cmd and "Gemini 4 Neon (High)" in c2.cmd
+    assert "--model" in c2.cmd and "gemini-4-neon-high" in c2.cmd
 
     # codex exec
     c3 = build_engine_command(
@@ -340,3 +340,46 @@ def test_clean_engine_env_strips_outer_virtualenv() -> None:
     allowed_idx = c_ro.cmd.index("--allowedTools") + 1
     assert "Bash(python3 *)" in c_ro.cmd[allowed_idx]
     assert "Bash(python *)" in c_ro.cmd[allowed_idx]
+
+
+def test_summarize_stderr_error_preserves_root_cause_over_long_model_list() -> None:
+    from mt_pipeline.engines import summarize_stderr_error
+
+    stderr_lines = [
+        'error: invalid model selection (--model "Gemini 4 Neon (High)" --effort ""): model Gemini 4 Neon (High) is not recognized as a known model or custom model in settings',
+        "Available models:",
+        "  Gemini Neon (High)",
+        "  Gemini Neon (XHigh)",
+        "  Gemini Neon (Medium)",
+        "  Gemini Neon (Low)",
+        "  Gemini Carbon (Medium)",
+        "  Gemini Carbon (High)",
+        "  Gemini Carbon (Low)",
+        "  Gemini Helium (High)",
+        "  Orchestrator (Neon)",
+        "  Claude Opus 5.5 (Medium)",
+        "  Claude Opus 5.5 (High)",
+        "  Claude Sonnet 5.5 (Low)",
+        "  Claude Sonnet 5.5 (Medium)",
+        "  Claude Sonnet 5.5 (High)",
+    ]
+    summary = summarize_stderr_error(stderr_lines)
+    assert summary.startswith('error: invalid model selection (--model "Gemini 4 Neon (High)"')
+    assert "Available models:" in summary
+    assert "Gemini Neon (High)" in summary
+    assert "省略中间" in summary
+    assert "Claude Sonnet 5.5 (High)" in summary
+
+    tb_lines = [
+        "Traceback (most recent call last):",
+        '  File "a.py", line 1, in <module>',
+        '  File "b.py", line 2, in f1',
+        '  File "c.py", line 3, in f2',
+        '  File "d.py", line 4, in f3',
+        '  File "e.py", line 5, in f4',
+        '  File "f.py", line 6, in f5',
+        "ValueError: bad config value",
+    ]
+    tb_summary = summarize_stderr_error(tb_lines)
+    assert "Traceback (most recent call last):" in tb_summary
+    assert "ValueError: bad config value" in tb_summary

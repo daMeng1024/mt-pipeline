@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **编码后原生「✍️ 提意见改代码」定点返工闭环（`POST /api/tasks/{id}/code-feedback` + 钉钉 `#单号 改代码`）**：
+  - 在任务顶栏、`7.审查`（含已通过态）、`8.MR草稿`（闸门 B）与 `9.交付` 新增「✍️ 提意见改代码」入口并放开 `DELIVERED` 任务顶栏「指定阶段重跑」限制，无需先推半成品 MR 绕道 GitLab 写评论。
+  - 支持多条问题 + `Ctrl+V` 贴图、默认 Fresh Context 开新会话（喂入方案 + 当前分支真实 diff，防长会话腐化）及当轮切换自测模式（如 `unit_only`）；已交付且原仓库槽位已释放时，通过 `RepoPoolManager.checkout_existing_branch` 自动锁定空闲干净槽位并检出原特性分支（检出失败自动回滚锁），改完依次重跑 `5.构建单测 → 6.自测 → 7.审查 → 8.MR草稿` 停在闸门 B（绝不自动 push）。
+  - 钉钉控制群同步支持 `#单号 改代码 [unit_only/auto_local/manual_local/仅单测] <问题清单>`（支持附截图）。
 - **只读阶段免独占锁、自动识别目标项目与一单绑定多仓库协同交付（`mt_pipeline/multi_repo.py`）**：
   - **只读阶段免锁防阻塞**：`1.接单（INTAKE） → 2.需求解读（CLARIFY） → 3.方案（ANALYZE）` 全程不抢占 `repo_slots` 独占锁，改为按项目自动挑选最佳本地只读参考仓并将全项目只读参考目录清单注入提示词；即使目标项目全部槽位被编码任务锁满或存在未提交改动，新单依然 0 阻塞完成接单与方案输出。
   - **分析自动选项目 & 闸门 A 多仓库勾选**：禅道待办池移除强制手选单项目的下拉框（改为「🤖 分析自动识别」）；`1.接单` 先按禅道标题+正文初判，`3.方案` 由 AI 核实各仓代码后输出 `TARGET_PROJECTS` 自动回填 `target_projects`，闸门 A 面板提供全部配置项目的多选复选框供一键增删确认。
@@ -29,6 +33,10 @@
 - 新增 `AGENTS.md`（`CLAUDE.md` 引用）。
 
 ### Changed
+- **引擎模型标识统一稳定 ID、启动前自动对齐/快速失败阻断与长 `stderr` 根因提取**：
+  - `review` 默认模型从易随 CLI 改版的显示名 `"Gemini 4 Neon (High)"` 改为稳定模型 ID `"gemini-4-neon-high"`（同步 `config.py`、`config.example.yaml` 与钉钉示例）。
+  - `PipelineRunner._execute_ai_step` 接入 `EngineModelCatalog` 启动前校验：`agy` / `codex` 配置了显示名或历史同代显示名（如 `"Gemini 4 Neon (High)"` / `"Gemini Neon (High)"`）时自动归一化为稳定模型 ID；若模型确实不在当前 CLI 可用列表中（含强刷一次缓存确认），立即快速失败阻断并报出不可用模型名与当前可用稳定 ID 列表，绝不静默切换模型。
+  - 修复 `engines.py` 非 0 退出码仅截取 `stderr_lines[-5:]` 导致首行真报错被末尾 `Available models:` 列表淹没的问题，改为优先提取首部关键错误行 + 首尾上下文；「预算与引擎」弹窗同步对 CLI 未识别模型给出红色预警提示。
 - **跨单改同文件冲突预警排除已上线任务并改为详情实时计算**：`detect_cross_task_file_conflicts` 复用 `derive_task_release_status` 剔除 Master MR 已 `merged`（已上线）的任务（即使本地槽位尚未释放也不再误报），对仍在途的已交付任务（如 `已交付·待测`、`已提Master`）保留合并顺序提醒并展示细分状态标签；`GET /api/tasks/{id}` 改为实时查库计算冲突，避免其他单上线/取消后残留旧缓存快照。
 - **交付与审查闭环五大体验优化**：
   - **MR 全部完结自动切回基线并释放仓库槽位**：`MrReviewPoller` 检测到追踪的 `dev` / `master` MR 全部合并或关闭时，自动校验本地工作区干净度（`inspect_repo` 无未提交改动）后将仓库切回 `base_branch`（`master`）、释放 `repo_slots` 锁并解绑已完成任务的 `repo_slot`（若检测到未提交文件则拒绝自动释放并提醒保护现场）；同时在轮询启动与周期巡检时自动回收存量已完结任务的干净槽位。

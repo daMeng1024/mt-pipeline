@@ -346,6 +346,78 @@ class RepoPoolManager:
             )
         return {"branch": target_branch, "action": f"created_from_{start_point}"}
 
+    def checkout_existing_branch(
+        self,
+        *,
+        repo_path: str | Path,
+        target_branch: str,
+        fetch_remote: bool = True,
+    ) -> Dict[str, Any]:
+        """在空闲干净槽位上检出已有特性分支（支持远端同名分支拉取跟踪，绝不覆盖未提交改动）。"""
+        p = Path(repo_path)
+        live = inspect_repo(p, self.config.git.ignored_untracked)
+        if not live["exists"]:
+            raise RepoPoolError(f"仓库不存在: {p}")
+        if live["branch"] == target_branch:
+            return {"branch": target_branch, "action": "already_on_branch"}
+        if not live["is_clean"]:
+            raise RepoPoolError(
+                f"仓库 {p.name} 存在未提交改动({len(live['dirty_files'])}项)，拒绝自动切分支"
+            )
+
+        rc_rem, out_rem, _ = _run_git(p, ["remote"])
+        has_origin = rc_rem == 0 and "origin" in out_rem.splitlines()
+        has_remote_ref = False
+        if fetch_remote and has_origin:
+            rc_f, _, _ = _run_git(p, ["fetch", "origin", target_branch], timeout=120)
+            if rc_f == 0:
+                rc_rf, _, _ = _run_git(
+                    p, ["show-ref", "--verify", f"refs/remotes/origin/{target_branch}"]
+                )
+                has_remote_ref = rc_rf == 0
+        if not has_remote_ref and has_origin:
+            rc_rf, _, _ = _run_git(
+                p, ["show-ref", "--verify", f"refs/remotes/origin/{target_branch}"]
+            )
+            has_remote_ref = rc_rf == 0
+
+        rc_loc, _, _ = _run_git(p, ["show-ref", "--verify", f"refs/heads/{target_branch}"])
+        has_local_ref = rc_loc == 0
+
+        if has_local_ref:
+            rc, out, err = _run_git(p, ["checkout", target_branch])
+            if rc != 0:
+                raise RepoPoolError(f"切到本地已有分支 {target_branch} 失败: {err or out}")
+            if has_remote_ref:
+                rc_anc, _, _ = _run_git(
+                    p, ["merge-base", "--is-ancestor", "HEAD", f"origin/{target_branch}"]
+                )
+                if rc_anc == 0:
+                    rc_ff, _, _ = _run_git(
+                        p, ["merge", "--ff-only", f"origin/{target_branch}"]
+                    )
+                    if rc_ff == 0:
+                        return {
+                            "branch": target_branch,
+                            "action": "checked_out_local_fast_forwarded",
+                        }
+            return {"branch": target_branch, "action": "checked_out_local_existing"}
+
+        if has_remote_ref:
+            rc, out, err = _run_git(
+                p,
+                ["checkout", "-b", target_branch, "--track", f"origin/{target_branch}"],
+            )
+            if rc != 0:
+                raise RepoPoolError(
+                    f"基于远端 origin/{target_branch} 检出分支失败: {err or out}"
+                )
+            return {"branch": target_branch, "action": "checked_out_remote_tracking"}
+
+        raise RepoPoolError(
+            f"在仓库 {p.name} 的本地与远端 origin 均未找到原特性分支 {target_branch}，无法续接修改代码"
+        )
+
     def unbind_finished_task_on_manual_release(
         self, slot_name: str, task_id: Optional[int]
     ) -> None:
