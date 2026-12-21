@@ -15,9 +15,16 @@ class RepoPoolError(RuntimeError):
     pass
 
 
-def _run_git(repo_path: Path, args: List[str], timeout: int = 60) -> Tuple[int, str, str]:
+def _run_git(
+    repo_path: Path,
+    args: List[str],
+    timeout: int = 60,
+    *,
+    no_optional_locks: bool = False,
+) -> Tuple[int, str, str]:
+    prefix = ["git", "--no-optional-locks"] if no_optional_locks else ["git"]
     proc = subprocess.run(
-        ["git", "-C", str(repo_path), *args],
+        [*prefix, "-C", str(repo_path), *args],
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -63,7 +70,9 @@ def inspect_repo(repo_path: str | Path, ignored_untracked: List[str]) -> Dict[st
     rc_b, out_b, _ = _run_git(p, ["rev-parse", "--abbrev-ref", "HEAD"])
     rc_s, out_s, _ = _run_git(p, ["rev-parse", "--short", "HEAD"])
     rc_st, out_st, _ = _run_git(
-        p, ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]
+        p,
+        ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+        no_optional_locks=True,
     )
 
     dirty_files: List[str] = []
@@ -95,7 +104,9 @@ def list_changed_relative_paths(
     """返回可供提交勾选的文件列表（排除已知本地忽略文件，展开目录且禁止中文八进制转义）。"""
     p = Path(repo_path)
     rc, out, _ = _run_git(
-        p, ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]
+        p,
+        ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+        no_optional_locks=True,
     )
     if rc != 0:
         return []

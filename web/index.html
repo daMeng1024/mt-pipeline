@@ -23,6 +23,7 @@
     </div>
     <div class="header-actions" id="headerActions">
       <button class="warn" id="btnZentaoInbox" onclick="openInboxModal()">📥 禅道待办 <span class="inbox-badge" id="inboxBadge">-</span></button>
+      <button class="ghost" onclick="openGlobalEngineModal()" title="配置全局默认各阶段 AI 引擎、模型、思考强度与预算（即时热生效，不动 config.yaml）">⚙️ 全局引擎</button>
       <button class="ghost" onclick="refreshAll()">刷新</button>
       <button class="primary" onclick="openCreateModal()">+ 手工录单</button>
     </div>
@@ -385,10 +386,13 @@
       </div>
       <div class="modal-body" id="budgetModalBody"></div>
       <div class="modal-foot" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
-        <button class="mini-btn" onclick="setBudgetModalAllUnlimited()" title="将总预算和各阶段单轮限额全部设为 0（不限）">本任务预算全部不限 (0)</button>
+        <div class="row" style="gap:6px;">
+          <button class="mini-btn" onclick="setBudgetModalAllUnlimited()" title="将总预算和各阶段单轮限额全部设为 0（不限）">预算全部不限 (0)</button>
+          <button class="mini-btn" id="btnResetGlobalYaml" style="display:none;" onclick="resetGlobalEngineDefaults()" title="清除页面保存的全局覆盖，恢复为 config.yaml 默认值">恢复 config.yaml 默认</button>
+        </div>
         <div class="row">
           <button onclick="closeModal('budgetModal')">取消</button>
-          <button class="primary" onclick="submitBudgetModal()">保存引擎与预算（即时生效）</button>
+          <button class="primary" id="btnSubmitBudgetModal" onclick="submitBudgetModal()">保存引擎与预算（即时生效）</button>
         </div>
       </div>
     </div>
@@ -422,7 +426,7 @@
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/app.js?v=20261221-1"></script>
+  <script src="/static/app.js?v=20261221-3"></script>
   <script src="/static/release.js?v=20261217-4"></script>
   <script src="/static/cron.js?v=20261216-5"></script>
   <script src="/static/memory.js?v=20261216-5"></script>

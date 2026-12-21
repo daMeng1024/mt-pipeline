@@ -1155,9 +1155,24 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
                 if cleaned:
                     soft_deviation_items.append(f"[需求缺失/偏离] {cleaned[:180]}")
         if "[越界-阻断]" in s:
-            cleaned = _clean_md_line(s.strip("|").replace("|", " | "))
-            if cleaned:
-                drift_items.append(f"[越界-阻断] {cleaned[:180]}")
+            drift_pos = s.index("[越界-阻断]")
+            after_drift = s[drift_pos + len("[越界-阻断]") :].lstrip("`*_：: \t-").strip()
+            before_drift = s[:drift_pos]
+            is_drift_negated = bool(
+                re.search(
+                    r"(?:无|没有|未发现|不存在|不含|非|0\s*[个项条])\s*(?:任何|明显)?[`*_「“\"'\s]*$",
+                    before_drift,
+                )
+                or re.search(
+                    r"(?:无越界(?:改动|项|文件)?|无计划外(?:改动|文件)|未发现越界)",
+                    before_drift,
+                )
+                or (after_drift and _EMPTY_ISSUE_RE.match(after_drift))
+            )
+            if not is_drift_negated:
+                cleaned = _clean_md_line(s.strip("|").replace("|", " | "))
+                if cleaned:
+                    drift_items.append(f"[越界-阻断] {cleaned[:180]}")
 
         if not s:
             continue
@@ -1166,12 +1181,13 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
         m_tag = re.search(r"\[(P[012])[^\]]*\]", s, re.IGNORECASE)
         if m_tag:
             lvl = m_tag.group(1).upper()
-            after = s[m_tag.end() :].lstrip("*_：: \t-").strip()
-            if not after:
-                # 纯分组标题（如 `**[P1 高风险]**`），后续顶层列表项归入该分级
+            after = s[m_tag.end() :].lstrip("`*_：: \t-").strip()
+            after_plain = after.strip("`").strip()
+            if not after_plain:
+                # 纯分组标题（如 `**[P1 高风险]**` 或 ``- **`[P2 建议]`**：``），后续列表项归入该分级
                 current_bucket = lvl
                 bucket_base_indent = None
-            elif _EMPTY_ISSUE_RE.match(after):
+            elif _EMPTY_ISSUE_RE.match(after_plain):
                 # 明确写明“无”或“无（补充说明）”，计数为 0
                 current_bucket = None
                 bucket_base_indent = None

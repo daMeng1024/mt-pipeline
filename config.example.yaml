@@ -17,6 +17,7 @@ paths:
   mr_create_script: ""
   build_queue_script: ""
   trade_cloud_local_script: ""
+  service_log_root: "/mnt/d/agent/logs/trade-cloud"
   shaniu_send_bin: ""
   shaniu_config: ""
   dws_wrapper_bin: "dws-wrapper"

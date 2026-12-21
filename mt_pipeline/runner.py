@@ -4143,6 +4143,12 @@ class PipelineRunner:
                 except Exception:
                     pass
                 err_txt = str(exc)[:500]
+                self.db.finish_step_run(
+                    run_id,
+                    status="FAILED",
+                    exit_code=1,
+                    summary=err_txt[:400],
+                )
                 self.db.update_task(
                     task_id,
                     status=TaskStatus.WAIT_MR_APPROVAL.value,

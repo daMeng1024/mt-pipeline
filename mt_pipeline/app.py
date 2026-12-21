@@ -35,6 +35,7 @@ from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
 from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
 from mt_pipeline.db import Database
 from mt_pipeline.engines import format_takeover_command
+from mt_pipeline.engine_defaults import GlobalEngineDefaultsManager
 from mt_pipeline.engine_models import EngineModelCatalog
 from mt_pipeline.gates import detect_cross_task_file_conflicts, evaluate_proof_of_work
 from mt_pipeline.models import (
@@ -47,6 +48,7 @@ from mt_pipeline.models import (
     ConfirmSelftestRequest,
     CreateTaskRequest,
     EnqueueInboxRequest,
+    GlobalEngineDefaultsRequest,
     MrWatchAbsorbProductRepliesRequest,
     MrWatchFixRequest,
     MrWatchPrepareProductQARequest,
@@ -124,6 +126,10 @@ class PipelineContext:
         self.notifier = ShaniuNotifier(config)
         self.event_bus = TaskEventBus()
         self.model_catalog = EngineModelCatalog(agy_bin=config.quotas.agy_bin or "agy")
+        self.engine_defaults = GlobalEngineDefaultsManager(
+            config, self.db, model_catalog=self.model_catalog
+        )
+        self.engine_defaults.apply_persisted_on_startup()
         self.runner = PipelineRunner(
             config,
             self.db,
@@ -320,6 +326,27 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @app.get("/api/engines/models")
     def get_engine_models(refresh: bool = False) -> Dict[str, Any]:
         return ctx.model_catalog.get(refresh=refresh)
+
+    # ---------- 全局默认 AI 引擎 / 模型 / 思考强度 / 预算（写 SQLite global_settings，即时热生效） ----------
+    @app.get("/api/settings/engines")
+    def get_global_engine_defaults() -> Dict[str, Any]:
+        return ctx.engine_defaults.get_snapshot()
+
+    @app.put("/api/settings/engines")
+    def update_global_engine_defaults(req: GlobalEngineDefaultsRequest) -> Dict[str, Any]:
+        try:
+            updated = ctx.engine_defaults.update(
+                max_task_cost_usd=req.max_task_cost_usd,
+                stages=req.stages,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **updated}
+
+    @app.delete("/api/settings/engines")
+    def reset_global_engine_defaults() -> Dict[str, Any]:
+        updated = ctx.engine_defaults.reset_to_baseline()
+        return {"ok": True, **updated}
 
     # ---------- 定时任务工作台（当前用户 crontab，写入前备份 + diff 确认） ----------
     if cfg.cron_admin.enabled:
@@ -1254,6 +1281,97 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         found.sort(key=lambda x: x[0], reverse=True)
         capped = max(1, min(int(limit or 30), 60))
         return {"items": [item for _, item in found[:capped]]}
+
+    @app.get("/api/tasks/{task_id}/service-logs")
+    def get_task_service_logs(
+        task_id: int, file: str = "", tail: int = 100
+    ) -> Dict[str, Any]:
+        """只读拉取 trade-cloud-local.sh 写入的打包/本地服务日志尾部（默认只读最新 64KB，防大文件阻塞）。"""
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        zid = str(task.get("zentao_id") or "").strip()
+        if not zid or not re.fullmatch(r"[A-Za-z0-9_-]+", zid):
+            return {"exists": False, "dir": "", "files": [], "selected": "", "content": "", "tail_cmd": ""}
+        root = Path(os.path.expanduser(ctx.config.paths.service_log_root or "/mnt/d/agent/logs/trade-cloud")).resolve()
+        task_dir = (root / f"task-{zid}").resolve()
+        try:
+            task_dir.relative_to(root)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="非法日志目录路径")
+        if not task_dir.is_dir():
+            return {"exists": False, "dir": str(task_dir), "files": [], "selected": "", "content": "", "tail_cmd": ""}
+
+        entries: List[Tuple[float, Dict[str, Any]]] = []
+        for fp in task_dir.iterdir():
+            if not fp.is_file() or fp.suffix.lower() != ".log":
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            entries.append(
+                (
+                    st.st_mtime,
+                    {
+                        "name": fp.name,
+                        "size_bytes": int(st.st_size),
+                        "mtime": int(st.st_mtime),
+                        "mtime_str": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    },
+                )
+            )
+        entries.sort(key=lambda x: x[0], reverse=True)
+        files = [item for _, item in entries]
+        if not files:
+            return {"exists": True, "dir": str(task_dir), "files": [], "selected": "", "content": "", "tail_cmd": ""}
+
+        req_name = str(file or "").strip()
+        if req_name:
+            if "/" in req_name or "\\" in req_name or ".." in req_name or not req_name.lower().endswith(".log"):
+                raise HTTPException(status_code=400, detail="非法日志文件名")
+            chosen_meta = next((f for f in files if f["name"] == req_name), None)
+            if chosen_meta is None:
+                chosen_meta = files[0]
+        else:
+            chosen_meta = files[0]
+
+        target = (task_dir / chosen_meta["name"]).resolve()
+        try:
+            target.relative_to(task_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="非法日志文件路径")
+
+        max_lines = max(20, min(int(tail or 100), 400))
+        max_bytes = 65536
+        content = ""
+        try:
+            with target.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                read_len = min(size, max_bytes)
+                if read_len > 0:
+                    fh.seek(size - read_len, os.SEEK_SET)
+                    raw = fh.read(read_len)
+                    text = raw.decode("utf-8", errors="replace")
+                    lines = text.splitlines()
+                    if read_len < size and lines:
+                        lines = lines[1:]
+                    content = "\n".join(lines[-max_lines:])
+        except OSError as exc:
+            content = f"读取日志失败: {exc}"
+
+        return {
+            "exists": True,
+            "dir": str(task_dir),
+            "files": files[:30],
+            "selected": chosen_meta["name"],
+            "size_bytes": chosen_meta["size_bytes"],
+            "mtime_str": chosen_meta["mtime_str"],
+            "log_path": str(target),
+            "tail_cmd": f"tail -f {target}",
+            "content": content,
+        }
 
     @app.get("/api/tasks/{task_id}/evidence/file")
     def get_task_evidence_file(task_id: int, path: str) -> FileResponse:

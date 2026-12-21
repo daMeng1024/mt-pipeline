@@ -386,6 +386,16 @@ class RaiseBudgetRequest(BaseModel):
     )
 
 
+class GlobalEngineDefaultsRequest(BaseModel):
+    max_task_cost_usd: Optional[float] = Field(
+        default=None, ge=0, description="全局默认单任务总预算上限（USD，0 表示不限）"
+    )
+    stages: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="按阶段更新全局默认 engine / model / effort / max_budget_usd / max_tool_calls",
+    )
+
+
 class UpdateQuotaConfigRequest(BaseModel):
     cache_ttl_sec: int = Field(
         ...,

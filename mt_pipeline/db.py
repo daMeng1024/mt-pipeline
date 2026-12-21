@@ -128,6 +128,12 @@ CREATE TABLE IF NOT EXISTS product_inquiries (
     FOREIGN KEY(task_id) REFERENCES tasks(id)
 );
 
+CREATE TABLE IF NOT EXISTS global_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_step_runs_task ON step_runs(task_id, id);
 CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id);
@@ -864,3 +870,45 @@ class Database:
         inq = self.get_inquiry(inquiry_id)
         assert inq is not None
         return inq
+
+    # ---------- global_settings (页面可配全局默认值覆盖层) ----------
+    def get_setting_with_meta(self, key: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT key, value_json, updated_at FROM global_settings WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                val = json.loads(row["value_json"] or "{}")
+            except json.JSONDecodeError:
+                val = {}
+            return {
+                "key": row["key"],
+                "value": val,
+                "updated_at": row["updated_at"],
+            }
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        rec = self.get_setting_with_meta(key)
+        return rec["value"] if rec is not None else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        now = utc_now_iso()
+        raw = json.dumps(value, ensure_ascii=False)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO global_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (str(key), raw, now),
+            )
+
+    def delete_setting(self, key: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM global_settings WHERE key = ?", (str(key),))

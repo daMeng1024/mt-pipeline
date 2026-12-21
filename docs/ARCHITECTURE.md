@@ -17,7 +17,7 @@ flowchart TB
   subgraph CTRL["控制面（单进程 FastAPI / uvicorn :18900）"]
     API["REST API + SSE 推流\nmt_pipeline/app.py"]
     BUS["内存事件总线 TaskEventBus\n实时广播 progress / state"]
-    DB[("SQLite 数据库\ndata/mt_pipeline.db\n6 张核心表")]
+    DB[("SQLite 数据库\ndata/mt_pipeline.db\n7 张核心表（含 global_settings）")]
     POLLERS["0 AI 额度后台常驻轮询线程\n• DingTalkControlPoller (15s)\n• MasterReleasePoller (30s)\n• ProductQAPoller (5m)\n• MrWatchPoller (5m)"]
     QUOTA["AI 套餐额度缓存\nQuotaService (只读)"]
     CRON["定时任务工作台\ncron_admin.py + cron_ai.py\n备份 · diff 确认 · AI 分析/执行/回滚"]

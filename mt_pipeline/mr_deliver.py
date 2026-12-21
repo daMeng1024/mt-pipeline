@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -136,6 +137,36 @@ def _strip_trailing_ws_on_lines(raw: bytes, target_lines: Optional[Set[int]]) ->
     return "".join(out_lines).encode("utf-8")
 
 
+def _is_head_crlf(repo: Path, rel_path: str) -> bool:
+    """判断仓库 HEAD 中该文件本身是否采用 CRLF 换行风格（避免沿用原文件换行被误判为行尾空白）。"""
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), "show", f"HEAD:{rel_path}"],
+        capture_output=True,
+        timeout=10,
+    )
+    return proc.returncode == 0 and b"\r\n" in (proc.stdout or b"")
+
+
+def _with_cr_at_eol_env(
+    base_env: Dict[str, str], repo_path: str | Path, files: List[str]
+) -> Dict[str, str]:
+    """若本次待提交的已跟踪文件在 HEAD 中本就为 CRLF，则向 git 注入 core.whitespace=cr-at-eol。"""
+    repo = Path(repo_path)
+    if not repo.exists() or not files:
+        return base_env
+    if not any(_is_head_crlf(repo, f.strip()) for f in files if f and f.strip()):
+        return base_env
+    env = dict(base_env)
+    try:
+        idx = int(env.get("GIT_CONFIG_COUNT") or "0")
+    except ValueError:
+        idx = 0
+    env["GIT_CONFIG_COUNT"] = str(idx + 1)
+    env[f"GIT_CONFIG_KEY_{idx}"] = "core.whitespace"
+    env[f"GIT_CONFIG_VALUE_{idx}"] = "cr-at-eol"
+    return env
+
+
 def check_worktree_whitespace(
     repo_path: str | Path,
     files: List[str],
@@ -195,15 +226,24 @@ def check_worktree_whitespace(
 
     issue_chunks: List[str] = []
     if tracked:
-        proc_t = subprocess.run(
-            ["git", "-C", str(repo), "diff", "HEAD", "--check", "--", *tracked],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        out_t = ((proc_t.stdout or "") + "\n" + (proc_t.stderr or "")).strip()
-        if proc_t.returncode != 0 and out_t:
-            issue_chunks.append(out_t)
+        crlf_tracked = [rel for rel in tracked if _is_head_crlf(repo, rel)]
+        lf_tracked = [rel for rel in tracked if rel not in crlf_tracked]
+        for group_files, allow_cr in ((crlf_tracked, True), (lf_tracked, False)):
+            if not group_files:
+                continue
+            cmd_d = ["git", "--no-optional-locks", "-C", str(repo)]
+            if allow_cr:
+                cmd_d.extend(["-c", "core.whitespace=cr-at-eol"])
+            cmd_d.extend(["diff", "HEAD", "--check", "--", *group_files])
+            proc_t = subprocess.run(
+                cmd_d,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            out_t = ((proc_t.stdout or "") + "\n" + (proc_t.stderr or "")).strip()
+            if proc_t.returncode != 0 and out_t:
+                issue_chunks.append(out_t)
 
     for rel in untracked:
         fp = repo / rel
@@ -272,28 +312,36 @@ def stage_selected_files(repo_path: str | Path, files: List[str]) -> Tuple[int, 
     if not to_add:
         return 0, f"所选 {len(already_staged_deletions)} 个删除文件已在暂存区就绪"
 
-    # 对 D 盘/CRLF 敏感仓库使用标准 git add -- <paths>
-    proc = subprocess.run(
-        ["git", "-C", str(p), "add", "--", *to_add],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-    return proc.returncode, out
+    # 对 D 盘/CRLF 敏感仓库使用标准 git add -- <paths>；遇瞬时 index.lock 争用时短暂退避重试
+    delays = (0.25, 0.5, 1.0, 1.5)
+    last_rc = 1
+    last_out = ""
+    for attempt in range(len(delays) + 1):
+        proc = subprocess.run(
+            ["git", "-C", str(p), "add", "--", *to_add],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        last_rc = proc.returncode
+        last_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        if last_rc == 0 or "index.lock" not in last_out.lower() or attempt >= len(delays):
+            return last_rc, last_out
+        time.sleep(delays[attempt])
+    return last_rc, last_out
 
 
 def has_staged_or_unpushed_changes(repo_path: str | Path) -> bool:
     p = Path(repo_path)
     rc_idx = subprocess.run(
-        ["git", "-C", str(p), "diff", "--cached", "--quiet"],
+        ["git", "--no-optional-locks", "-C", str(p), "diff", "--cached", "--quiet"],
         capture_output=True,
     ).returncode
     if rc_idx != 0:
         return True
     # 检查是否有已 commit 但未 push 的改动
     proc = subprocess.run(
-        ["git", "-C", str(p), "status", "-sb"],
+        ["git", "--no-optional-locks", "-C", str(p), "status", "-sb"],
         capture_output=True,
         text=True,
     )
@@ -365,7 +413,7 @@ def execute_mr_deliver(
         cmd,
         capture_output=True,
         text=True,
-        env=_build_deliver_env(config),
+        env=_with_cr_at_eol_env(_build_deliver_env(config), repo_path, selected_files),
         timeout=180,
     )
     out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -481,11 +529,12 @@ def execute_multi_repo_mr_deliver(
 
         cmd_str = " ".join(cmd)
         cmd_displays.append(cmd_str)
+        r_files = grouped.get(b["repo_slot"], [])
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            env=env,
+            env=_with_cr_at_eol_env(env, b["repo_path"], r_files),
             timeout=180,
         )
         out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()

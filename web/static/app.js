@@ -1249,6 +1249,7 @@ function renderDetail() {
         }
       </div>
       ${liveStage === 'selftest' ? renderSelftestProgress(t, art.selftest_progress, true) : ''}
+      ${liveStage === 'selftest' ? renderServiceLogsPanel(t, true) : ''}
       ${isLiveVisualOpen(liveStage) ? renderLiveVisualShell(t) : ''}
     </div>
   ` : '';
@@ -1861,6 +1862,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         </div>
         ${renderModuleRunBar('selftest', '本地自测', true)}
         ${!(showLive && liveStage === 'selftest') ? renderSelftestProgress(t, art.selftest_progress, false) : ''}
+        ${!(showLive && liveStage === 'selftest') ? renderServiceLogsPanel(t, false) : ''}
         <div class="md-body">${renderMarkdown(art.selftest_report_md)}</div>
         ${!showLive ? renderLiveVisualShell(t, true) : ''}
       </div>
@@ -2142,6 +2144,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
   } else {
     stopLiveVisualTimers();
   }
+  syncServiceLogsPolling(t.id, Boolean(t.is_running && liveStage === 'selftest'));
 }
 
 // 自测打卡进度清单（docs/selftest-progress.json），手动点刷新拉最新
@@ -2266,6 +2269,158 @@ function stopLiveVisualTimers() {
   if (state.adbTimer) {
     clearTimeout(state.adbTimer);
     state.adbTimer = null;
+  }
+}
+
+function stopServiceLogsTimer() {
+  if (state.serviceLogTimer) {
+    clearInterval(state.serviceLogTimer);
+    state.serviceLogTimer = null;
+  }
+}
+
+function formatBytesShort(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderServiceLogsPanel(task, isLiveBanner) {
+  const open = isSectionOpen(task.id, 'service_logs', false);
+  const cached = (state.serviceLogTaskId === task.id) ? state.serviceLogData : null;
+  const metaText = cached?.selected
+    ? `${cached.selected} · ${formatBytesShort(cached.size_bytes)} · ${cached.mtime_str || ''}`
+    : (cached && cached.files && !cached.files.length ? '暂无服务日志文件' : '点击展开查看最新打包 / LMS / 网关日志尾部');
+  const fileOptions = (cached?.files || []).map(f =>
+    `<option value="${esc(f.name)}" ${f.name === cached.selected ? 'selected' : ''}>${esc(f.name)} (${esc(formatBytesShort(f.size_bytes))})</option>`
+  ).join('');
+  const wrapStyle = isLiveBanner
+    ? 'margin-top:8px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;'
+    : 'margin:8px 0 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;';
+  return `
+    <div id="serviceLogsCard" style="${wrapStyle}">
+      <div class="collapsible-head" style="padding:7px 10px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;gap:8px;flex-wrap:wrap;" onclick="toggleServiceLogsPanel(${task.id})">
+        <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+          <span class="collapse-arrow">${open ? '▾' : '▸'}</span>
+          <strong style="font-size:12.5px;">📄 打包 / 本地服务日志</strong>
+          <span class="muted-sm" id="serviceLogsMeta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:440px;">${esc(metaText)}</span>
+        </span>
+        <span class="row" style="gap:6px;" onclick="event.stopPropagation()">
+          ${open ? `
+            ${fileOptions ? `<select id="serviceLogsSelect" style="width:auto;max-width:260px;padding:2px 6px;font-size:12px;" onchange="onSelectServiceLogFile(${task.id}, this.value)">${fileOptions}</select>` : ''}
+            <button type="button" class="mini-btn" onclick="loadTaskServiceLogs(${task.id}, true)">刷新日志</button>
+            ${cached?.tail_cmd ? `<button type="button" class="mini-btn" onclick="copyServiceLogTailCmd(${task.id})">复制 tail -f</button>` : ''}
+          ` : `<span class="muted-sm" style="font-size:11.5px;">展开（运行中每 3s 自动刷新）</span>`}
+        </span>
+      </div>
+      ${open ? `
+        <div style="padding:0 10px 10px;">
+          <pre id="serviceLogsPre" class="trace-list" style="margin:0;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:11.5px;line-height:1.45;">${esc(cached ? (cached.content || '（日志暂无内容或尚未生成 /mnt/d/agent/logs/trade-cloud/task-' + task.zentao_id + '/*.log）') : '正在读取最新服务日志尾部...')}</pre>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function toggleServiceLogsPanel(taskId) {
+  const next = !isSectionOpen(taskId, 'service_logs', false);
+  state.sectionToggles[`${taskId}:service_logs`] = next;
+  if (!next) {
+    stopServiceLogsTimer();
+  }
+  renderDetail();
+  if (next) {
+    loadTaskServiceLogs(taskId, false);
+  }
+}
+
+function onSelectServiceLogFile(taskId, filename) {
+  state.serviceLogSelectedFile = filename || '';
+  loadTaskServiceLogs(taskId, false);
+}
+
+async function copyServiceLogTailCmd(taskId) {
+  const cmd = (state.serviceLogTaskId === taskId && state.serviceLogData?.tail_cmd) || '';
+  if (!cmd) return;
+  try {
+    await navigator.clipboard.writeText(cmd);
+    toast('已复制：' + cmd);
+  } catch (_) {
+    prompt('请手动复制以下命令：', cmd);
+  }
+}
+
+function syncServiceLogsPolling(taskId, shouldAutoPoll) {
+  const isOpen = isSectionOpen(taskId, 'service_logs', false);
+  const card = document.getElementById('serviceLogsCard');
+  if (!isOpen || !card) {
+    stopServiceLogsTimer();
+    return;
+  }
+  if (state.serviceLogTaskId !== taskId) {
+    state.serviceLogTaskId = taskId;
+    state.serviceLogSelectedFile = '';
+    state.serviceLogData = null;
+    loadTaskServiceLogs(taskId, false);
+  } else if (!state.serviceLogData && !state.serviceLogLoading) {
+    loadTaskServiceLogs(taskId, false);
+  }
+  if (shouldAutoPoll) {
+    if (!state.serviceLogTimer) {
+      state.serviceLogTimer = setInterval(() => {
+        if (document.hidden || state.selectedTaskId !== taskId) return;
+        if (isSectionOpen(taskId, 'service_logs', false) && document.getElementById('serviceLogsPre')) {
+          loadTaskServiceLogs(taskId, false);
+        }
+      }, 3000);
+    }
+  } else {
+    stopServiceLogsTimer();
+  }
+}
+
+async function loadTaskServiceLogs(taskId, notify) {
+  if (state.serviceLogLoading && !notify) return;
+  state.serviceLogLoading = true;
+  try {
+    const fileParam = (state.serviceLogTaskId === taskId && state.serviceLogSelectedFile)
+      ? `&file=${encodeURIComponent(state.serviceLogSelectedFile)}`
+      : '';
+    const res = await api(`/api/tasks/${taskId}/service-logs?tail=100${fileParam}`);
+    if (state.selectedTaskId !== taskId) return;
+    state.serviceLogTaskId = taskId;
+    state.serviceLogData = res;
+    if (res.selected && !state.serviceLogSelectedFile) {
+      state.serviceLogSelectedFile = res.selected;
+    }
+    const pre = document.getElementById('serviceLogsPre');
+    if (pre) {
+      const wasAtBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 40;
+      pre.textContent = res.content || `（暂无日志文件：${res.dir || '/mnt/d/agent/logs/trade-cloud/'}）`;
+      if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
+    }
+    const meta = document.getElementById('serviceLogsMeta');
+    if (meta) {
+      meta.textContent = res.selected
+        ? `${res.selected} · ${formatBytesShort(res.size_bytes)} · ${res.mtime_str || ''}`
+        : '暂无服务日志文件';
+    }
+    const sel = document.getElementById('serviceLogsSelect');
+    if (sel && Array.isArray(res.files)) {
+      const html = res.files.map(f =>
+        `<option value="${esc(f.name)}" ${f.name === res.selected ? 'selected' : ''}>${esc(f.name)} (${esc(formatBytesShort(f.size_bytes))})</option>`
+      ).join('');
+      if (sel.innerHTML !== html) sel.innerHTML = html;
+    } else if (!sel && Array.isArray(res.files) && res.files.length && isSectionOpen(taskId, 'service_logs', false)) {
+      renderDetail();
+    }
+    if (notify) toast(res.selected ? `已刷新 ${res.selected}` : '暂无服务日志文件');
+  } catch (e) {
+    if (notify) toast('读取服务日志失败：' + e.message);
+  } finally {
+    state.serviceLogLoading = false;
   }
 }
 
@@ -5424,10 +5579,14 @@ function rememberBudgetStageEngineChoice(st) {
   }
 }
 
+function getActiveBudgetStageMap() {
+  return state.budgetModalInfoMap || state.selectedDetail?.budget?.stage_budgets || {};
+}
+
 function refreshBudgetRowOverriddenTag(st) {
   const tag = document.getElementById(`bg_stage_ov_tag_${st}`);
   if (!tag) return;
-  const info = state.selectedDetail?.budget?.stage_budgets?.[st] || {};
+  const info = getActiveBudgetStageMap()[st] || {};
   const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
   const mod = (document.getElementById(`bg_stage_mod_${st}`)?.value || '').trim();
   const effEl = document.getElementById(`bg_stage_eff_${st}`);
@@ -5456,7 +5615,7 @@ function renderBudgetModelMenu(st) {
   if (!menu) return;
   const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
   const curMod = (document.getElementById(`bg_stage_mod_${st}`)?.value || '').trim();
-  const info = state.selectedDetail?.budget?.stage_budgets?.[st] || {};
+  const info = getActiveBudgetStageMap()[st] || {};
   const defEng = info.default_engine || 'claude';
   const defModLabel = (eng === defEng && info.default_model)
     ? `默认：${info.default_model}`
@@ -5546,17 +5705,21 @@ function onBudgetStageEffortChange(st) {
   refreshBudgetRowOverriddenTag(st);
 }
 
-function openBudgetModal(taskId) {
+function renderBudgetModalCore({ mode, taskId, title, budget, sMap, bannerHtml }) {
+  state.budgetModalMode = mode;
   state.budgetTaskId = taskId;
-  const d = state.selectedDetail;
-  const t = d?.task;
-  const budget = d?.budget || { spent_usd: 0, limit_usd: 0, default_limit_usd: 8, stage_budgets: {} };
-  const sMap = budget.stage_budgets || {};
+  state.budgetModalInfoMap = sMap;
   initBudgetModalDrafts(sMap);
   const titleEl = document.getElementById('budgetModalTitle');
-  if (titleEl) {
-    titleEl.textContent = t ? `调整 AI 引擎与预算 · #${t.zentao_id}` : `调整 AI 引擎与预算 · 任务 #${taskId}`;
-  }
+  if (titleEl) titleEl.textContent = title;
+  const isGlobal = mode === 'global';
+  const resetYamlBtn = document.getElementById('btnResetGlobalYaml');
+  if (resetYamlBtn) resetYamlBtn.style.display = isGlobal ? 'inline-block' : 'none';
+  const submitBtn = document.getElementById('btnSubmitBudgetModal');
+  if (submitBtn) submitBtn.textContent = isGlobal ? '保存为全局默认（热生效）' : '保存引擎与预算（即时生效）';
+  const ovLabel = isGlobal ? '已覆盖' : '已定制';
+  const baseTag = isGlobal ? '基线 ' : '默认 ';
+
   const rowsHtml = BUDGET_STAGE_ORDER.map(st => {
     const meta = STEP_MAP[st] || { label: st, desc: '' };
     const info = sMap[st] || {
@@ -5579,11 +5742,11 @@ function openBudgetModal(taskId) {
       <tr title="${esc(meta.desc)}">
         <td>
           <strong>${esc(meta.label)}</strong> <code>${esc(st)}</code>
-          <span id="bg_stage_ov_tag_${esc(st)}" class="pqa-src-tag" style="margin-left:4px;display:${info.overridden ? 'inline-block' : 'none'};">已定制</span>
+          <span id="bg_stage_ov_tag_${esc(st)}" class="pqa-src-tag" style="margin-left:4px;display:${info.overridden ? 'inline-block' : 'none'};">${ovLabel}</span>
         </td>
         <td>
           <select id="bg_stage_eng_${esc(st)}" style="width:98px;" onchange="refreshBudgetRowModelOptions('${esc(st)}', true)">${engOpts}</select>
-          <div class="muted-sm">默认 ${esc(info.default_engine || 'claude')}</div>
+          <div class="muted-sm">${baseTag}${esc(info.default_engine || 'claude')}</div>
         </td>
         <td>
           <div class="model-combo" id="bg_stage_combo_${esc(st)}">
@@ -5592,46 +5755,43 @@ function openBudgetModal(taskId) {
             <button type="button" class="model-combo-btn" tabindex="-1" title="展开当前引擎全部可选模型" onclick="toggleBudgetModelMenu(event, '${esc(st)}')">▼</button>
             <div class="model-combo-menu" id="bg_stage_menu_${esc(st)}"></div>
           </div>
-          <div class="muted-sm" id="bg_stage_mod_hint_${esc(st)}">${info.default_model ? '默认 ' + esc(info.default_model) : '默认模型'}</div>
+          <div class="muted-sm" id="bg_stage_mod_hint_${esc(st)}">${info.default_model ? baseTag + esc(info.default_model) : '默认模型'}</div>
         </td>
         <td>
           <select id="bg_stage_eff_${esc(st)}" data-cur="${esc(info.effort || '')}" data-inited="0" style="width:92px;" onchange="onBudgetStageEffortChange('${esc(st)}')"></select>
-          <div class="muted-sm" id="bg_stage_eff_hint_${esc(st)}">${info.default_effort ? '默认 ' + esc(info.default_effort) : 'CLI 默认'}</div>
+          <div class="muted-sm" id="bg_stage_eff_hint_${esc(st)}">${info.default_effort ? baseTag + esc(info.default_effort) : 'CLI 默认'}</div>
         </td>
         <td>
           <input type="number" step="0.5" min="0" id="bg_stage_usd_${esc(st)}" value="${Number(info.limit_usd || 0)}" style="width:82px;" oninput="refreshBudgetRowOverriddenTag('${esc(st)}')" />
-          <div class="muted-sm">默认 ${info.default_usd > 0 ? '$' + Number(info.default_usd).toFixed(2) : '不限'}</div>
+          <div class="muted-sm">${baseTag}${info.default_usd > 0 ? '$' + Number(info.default_usd).toFixed(2) : '不限'}</div>
         </td>
         <td>
           <input type="number" step="10" min="0" id="bg_stage_tools_${esc(st)}" value="${Number(info.max_tool_calls || 0)}" style="width:78px;" oninput="refreshBudgetRowOverriddenTag('${esc(st)}')" />
-          <div class="muted-sm">默认 ${info.default_tool_calls > 0 ? info.default_tool_calls + '次' : '不限'}</div>
+          <div class="muted-sm">${baseTag}${info.default_tool_calls > 0 ? info.default_tool_calls + '次' : '不限'}</div>
         </td>
       </tr>
     `;
   }).join('');
 
+  const summaryTitle = isGlobal
+    ? '全局默认单任务累计总预算上限（USD，填 0 表示不限）'
+    : '本任务累计总预算上限（USD，填 0 表示不限）';
+  const summarySub = isGlobal
+    ? `config.yaml 基线 $${Number(budget.default_limit_usd || 0).toFixed(2)}${budget.updated_at ? ' · 上次修改 ' + esc(budget.updated_at) : ''}`
+    : `当前累计已花 $${Number(budget.spent_usd || 0).toFixed(3)} · 全局默认 $${Number(budget.default_limit_usd || 0).toFixed(2)}`;
+
   document.getElementById('budgetModalBody').innerHTML = `
     <div class="budget-summary-bar">
       <div>
-        <div><strong>本任务累计总预算上限（USD，填 0 表示不限）</strong></div>
-        <div class="muted-sm">当前累计已花 $${Number(budget.spent_usd || 0).toFixed(3)} · 全局默认 $${Number(budget.default_limit_usd || 0).toFixed(2)}</div>
+        <div><strong>${summaryTitle}</strong></div>
+        <div class="muted-sm">${summarySub}</div>
       </div>
       <div class="row" style="gap:6px;">
         <input type="number" step="1" min="0" id="bg_total_usd" value="${Number(budget.limit_usd || 0)}" style="width:110px;border:1px solid #cbd5e1;border-radius:6px;padding:6px 8px;font-family:var(--mono);" />
         <span class="muted-sm">USD</span>
       </div>
     </div>
-    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
-      <span style="font-size:12.5px;color:var(--muted);">
-        仅对<strong>当前任务</strong>生效（跨引擎切换会自动清该阶段旧会话 ID，防 <code>--resume</code> 冲突）：
-      </span>
-      <div class="row" style="gap:5px;">
-        <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('claude')">全切 claude</button>
-        <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('agy')">全切 agy</button>
-        <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('codex')">全切 codex</button>
-        <button type="button" class="mini-btn" onclick="resetBudgetModalDefaultEngines()">恢复默认引擎</button>
-      </div>
-    </div>
+    ${bannerHtml}
     <table class="budget-table">
       <thead>
         <tr>
@@ -5650,6 +5810,75 @@ function openBudgetModal(taskId) {
   openModal('budgetModal');
   BUDGET_STAGE_ORDER.forEach(st => refreshBudgetRowModelOptions(st, false));
   loadEngineModelsForBudgetModal(false);
+}
+
+function openBudgetModal(taskId) {
+  const d = state.selectedDetail;
+  const t = d?.task;
+  const budget = d?.budget || { spent_usd: 0, limit_usd: 0, default_limit_usd: 8, stage_budgets: {} };
+  const sMap = budget.stage_budgets || {};
+  renderBudgetModalCore({
+    mode: 'task',
+    taskId,
+    title: t ? `调整 AI 引擎与预算 · #${t.zentao_id}` : `调整 AI 引擎与预算 · 任务 #${taskId}`,
+    budget,
+    sMap,
+    bannerHtml: `
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+        <span style="font-size:12.5px;color:var(--muted);">
+          仅对<strong>当前任务</strong>生效（跨引擎切换会自动清该阶段旧会话 ID，防 <code>--resume</code> 冲突）·
+          <a href="javascript:void(0)" onclick="openGlobalEngineModal()">管理全局默认 ↗</a>
+        </span>
+        <div class="row" style="gap:5px;">
+          <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('claude')">全切 claude</button>
+          <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('agy')">全切 agy</button>
+          <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('codex')">全切 codex</button>
+          <button type="button" class="mini-btn" onclick="resetBudgetModalDefaultEngines()">恢复默认引擎</button>
+        </div>
+      </div>
+    `,
+  });
+}
+
+async function openGlobalEngineModal() {
+  try {
+    const snap = await api('/api/settings/engines');
+    renderBudgetModalCore({
+      mode: 'global',
+      taskId: null,
+      title: '⚙️ 全局默认引擎、模型与预算',
+      budget: snap,
+      sMap: snap.stages || {},
+      bannerHtml: `
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <span style="font-size:12.5px;color:var(--muted);">
+            <strong>即时热生效、免重启</strong>（存 SQLite，不动 <code>config.yaml</code>）；对新任务及未单独覆盖的存量任务生效，已定制任务不受影响。
+          </span>
+          <div class="row" style="gap:5px;">
+            <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('claude')">全切 claude</button>
+            <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('agy')">全切 agy</button>
+            <button type="button" class="mini-btn" onclick="setBudgetModalAllEngine('codex')">全切 codex</button>
+            <button type="button" class="mini-btn" onclick="resetBudgetModalDefaultEngines()">填入基线</button>
+          </div>
+        </div>
+      `,
+    });
+  } catch (e) {
+    alert('加载全局引擎配置失败：' + e.message);
+  }
+}
+
+async function resetGlobalEngineDefaults() {
+  if (!confirm('确认清除页面保存的全局覆盖，恢复为 config.yaml 的默认引擎、模型与预算？')) return;
+  try {
+    await api('/api/settings/engines', { method: 'DELETE' });
+    closeModal('budgetModal');
+    toast('已恢复为 config.yaml 全局默认配置（即时生效）');
+    try { state.health = await api('/api/health'); } catch (_) {}
+    if (state.selectedTaskId) await reloadSelectedDetail(true);
+  } catch (e) {
+    alert('恢复失败：' + e.message);
+  }
 }
 
 async function loadEngineModelsForBudgetModal(refresh) {
@@ -5685,7 +5914,7 @@ function onGateAEngineChange() {
 
 function refreshBudgetRowModelOptions(st, engineChanged, modelChanged) {
   const eng = document.getElementById(`bg_stage_eng_${st}`)?.value || 'claude';
-  const info = state.selectedDetail?.budget?.stage_budgets?.[st] || {};
+  const info = getActiveBudgetStageMap()[st] || {};
   const defEng = info.default_engine || 'claude';
   const isDefaultEng = eng === defEng;
   const savedDraft = state.budgetModalDrafts?.[st]?.[eng];
@@ -5783,7 +6012,7 @@ function setBudgetModalAllEngine(engineName) {
 
 function resetBudgetModalDefaultEngines() {
   closeAllBudgetModelMenus();
-  const sMap = state.selectedDetail?.budget?.stage_budgets || {};
+  const sMap = getActiveBudgetStageMap();
   state.budgetModalDrafts = {};
   BUDGET_STAGE_ORDER.forEach(st => {
     const info = sMap[st] || {};
@@ -5817,8 +6046,9 @@ function setBudgetModalAllUnlimited() {
 }
 
 async function submitBudgetModal() {
+  const isGlobal = state.budgetModalMode === 'global';
   const taskId = state.budgetTaskId;
-  if (!taskId) return;
+  if (!isGlobal && !taskId) return;
   const totalVal = Number(document.getElementById('bg_total_usd')?.value ?? 0);
   if (!Number.isFinite(totalVal) || totalVal < 0) {
     alert('总预算必须为大于等于 0 的数字（0 表示不限）');
@@ -5827,6 +6057,7 @@ async function submitBudgetModal() {
   const stage_budgets = {};
   const stage_tool_calls = {};
   const stage_engines = {};
+  const globalStages = {};
   for (const st of BUDGET_STAGE_ORDER) {
     const u = Number(document.getElementById(`bg_stage_usd_${st}`)?.value ?? 0);
     const tc = Number(document.getElementById(`bg_stage_tools_${st}`)?.value ?? 0);
@@ -5841,21 +6072,45 @@ async function submitBudgetModal() {
     const effort = document.getElementById(`bg_stage_eff_${st}`)?.value || '';
     if (eng) {
       stage_engines[st] = { engine: eng, model: mod, effort };
+      globalStages[st] = {
+        engine: eng,
+        model: mod,
+        effort,
+        max_budget_usd: u,
+        max_tool_calls: Math.floor(tc),
+      };
     }
   }
   try {
-    await api(`/api/tasks/${taskId}/budget`, {
-      method: 'POST',
-      body: JSON.stringify({
-        max_task_cost_usd: totalVal,
-        stage_budgets,
-        stage_tool_calls,
-        stage_engines,
-      }),
-    });
-    closeModal('budgetModal');
-    toast('已保存本任务 AI 引擎与预算配置（下一次执行即刻生效）');
-    await reloadSelectedDetail(true);
+    if (isGlobal) {
+      const res = await api('/api/settings/engines', {
+        method: 'PUT',
+        body: JSON.stringify({
+          max_task_cost_usd: totalVal,
+          stages: globalStages,
+        }),
+      });
+      closeModal('budgetModal');
+      const normTip = (res.normalized_models && res.normalized_models.length)
+        ? `（已自动对齐稳定 ID：${res.normalized_models.join('；')}）`
+        : '';
+      toast('已保存全局默认引擎与预算（即时热生效，免重启）' + normTip);
+      try { state.health = await api('/api/health'); } catch (_) {}
+      if (state.selectedTaskId) await reloadSelectedDetail(true);
+    } else {
+      await api(`/api/tasks/${taskId}/budget`, {
+        method: 'POST',
+        body: JSON.stringify({
+          max_task_cost_usd: totalVal,
+          stage_budgets,
+          stage_tool_calls,
+          stage_engines,
+        }),
+      });
+      closeModal('budgetModal');
+      toast('已保存本任务 AI 引擎与预算配置（下一次执行即刻生效）');
+      await reloadSelectedDetail(true);
+    }
   } catch (e) {
     alert('保存失败：' + e.message);
   }

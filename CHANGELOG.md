@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- **自测面板新增默认折叠的「📄 打包 / 本地服务日志」实时尾部预览（`GET /api/tasks/{id}/service-logs`）**：
+  - 针对 `agy` 执行 `trade-cloud-local.sh` 期间黑框仅显示 `tool_use` 无法实时看打包/启动进度的问题，新增按 EOF 只读截取最新 64KB 的服务日志接口（支持切换 `lms-*.log` / `gateway-*.log` 等文件与路径穿越拦截，新增 `paths.service_log_root` 默认 `/mnt/d/agent/logs/trade-cloud`）。
+  - 在 `6.自测` 实时横幅与阶段卡片内默认折叠展示，展开后自动拉取并支持运行中每 3 秒自动刷新、手动刷新与一键复制 `tail -f` 命令；折叠态 0 轮询 0 开销。
+- **全局默认 AI 引擎 / 模型 / 思考强度 / 预算页面配置（`mt_pipeline/engine_defaults.py` + `GET/PUT/DELETE /api/settings/engines`）**：
+  - 顶部栏新增 **「⚙️ 全局引擎」** 按钮（任务级「引擎 / 预算」弹窗内同步提供「管理全局默认 ↗」快捷跳转），复用同一套模型稳定 ID 下拉、思考强度联动与红色失配预警弹窗。
+  - 持久化至 SQLite `global_settings` 表（绝不改写 `config.yaml`，保留原注释与密钥），支持即时热生效免重启、模型名自动对齐稳定 ID、下线/未知模型 400 拦截及一键恢复 `config.yaml` 默认基线；已单独定制的任务仍保留自身覆盖。
 - **编码后原生「✍️ 提意见改代码」定点返工闭环（`POST /api/tasks/{id}/code-feedback` + 钉钉 `#单号 改代码`）**：
   - 在任务顶栏、`7.审查`（含已通过态）、`8.MR草稿`（闸门 B）与 `9.交付` 新增「✍️ 提意见改代码」入口并放开 `DELIVERED` 任务顶栏「指定阶段重跑」限制，无需先推半成品 MR 绕道 GitLab 写评论。
   - 支持多条问题 + `Ctrl+V` 贴图、默认 Fresh Context 开新会话（喂入方案 + 当前分支真实 diff，防长会话腐化）及当轮切换自测模式（如 `unit_only`）；已交付且原仓库槽位已释放时，通过 `RepoPoolManager.checkout_existing_branch` 自动锁定空闲干净槽位并检出原特性分支（检出失败自动回滚锁），改完依次重跑 `5.构建单测 → 6.自测 → 7.审查 → 8.MR草稿` 停在闸门 B（绝不自动 push）。
@@ -33,6 +39,13 @@
 - 新增 `AGENTS.md`（`CLAUDE.md` 引用）。
 
 ### Changed
+- **修复交付时 `.git/index.lock` 自撞锁、CRLF 文件被 `git diff --cached --check` 误拦及预检退回遗留 `RUNNING`**：
+  - `repo_pool.py`（`inspect_repo` / `list_changed_relative_paths`）与 `mr_deliver.py`（`has_staged_or_unpushed_changes`）的只读 `git status` / `diff --cached` 统一补加 `--no-optional-locks`，彻底避免刷新状态与 `git add` 争用 `.git/index.lock`；`stage_selected_files` 遇外部瞬时 `index.lock` 自动退避重试（最多 4 次）。
+  - `mr_deliver.py` 自动识别仓库 `HEAD` 本就为 CRLF 的文件（如 `#19053` 的 `matchchannel.jsp`），预检与调用 `mr-create.sh` 时注入 `core.whitespace=cr-at-eol`，保留原文件换行风格且仍严格拦截真实行尾空格与冲突标记。
+  - `runner.py` 走 `DELIVER_PRECOMMIT_BLOCKED` 退回闸门 B 时补调 `finish_step_run(status="FAILED")`，不再留下卡在 `RUNNING` 的交付记录。
+- **修复独立审查报告 `parse_review_verdict` 对反引号标签与否定句的误判**：
+  - 剥离 `[P0/P1/P2]` 标签后紧跟的反引号 `` ` ``（如 ``- **`[P0 阻断]`**：无``、``- **`[P2 建议]`**：``），避免把“无”误计为阻断问题或漏读缩进子条目；
+  - 排除「无越界改动（无 `[越界-阻断]` ...）」及 `[越界-阻断]：无` 等否定表述，同时保留反引号包裹的真实越界表格行拦截（回归 `#19053` 实测误报）。
 - **引擎模型标识统一稳定 ID、启动前自动对齐/快速失败阻断与长 `stderr` 根因提取**：
   - `review` 默认模型从易随 CLI 改版的显示名 `"Gemini 4 Neon (High)"` 改为稳定模型 ID `"gemini-4-neon-high"`（同步 `config.py`、`config.example.yaml` 与钉钉示例）。
   - `PipelineRunner._execute_ai_step` 接入 `EngineModelCatalog` 启动前校验：`agy` / `codex` 配置了显示名或历史同代显示名（如 `"Gemini 4 Neon (High)"` / `"Gemini Neon (High)"`）时自动归一化为稳定模型 ID；若模型确实不在当前 CLI 可用列表中（含强刷一次缓存确认），立即快速失败阻断并报出不可用模型名与当前可用稳定 ID 列表，绝不静默切换模型。

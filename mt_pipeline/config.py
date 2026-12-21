@@ -40,6 +40,7 @@ class PathsConfig(BaseModel):
     mr_create_script: str = ""
     build_queue_script: str = ""
     trade_cloud_local_script: str = ""
+    service_log_root: str = "/mnt/d/agent/logs/trade-cloud"
     shaniu_send_bin: str = ""
     shaniu_config: str = ""
     dws_wrapper_bin: str = "dws-wrapper"

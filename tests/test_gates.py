@@ -123,6 +123,41 @@ def test_parse_review_verdict() -> None:
     assert len(v4.issues) == 2
     assert all("现象：" not in x and "后续步骤" not in x and "提交时排除" not in x for x in v4.issues)
 
+    # 回归（#19053 实测误报）：反引号包裹的 **`[P0 阻断]`**：无 与否定句「无越界改动（无 `[越界-阻断]` ...）」不误判为 NEEDS_FIX
+    backtick_md = """PASS_WITH_NOTES
+
+## 改动范围核对
+- 无越界改动（无 `[越界-阻断]` 或 `[越界-关注]` 项）。
+
+## 代码审查问题清单
+- **`[P0 阻断]`**：无
+- **`[P1 高风险]`**：无
+- **`[P2 建议]`**：
+  1. **过时旧注释**：仍挂在旧函数上方。
+  2. **`countForAllTab` 冗余分组列说明**：保留符合最小改动。
+"""
+    v5 = parse_review_verdict(backtick_md)
+    assert v5.verdict == "PASS_WITH_NOTES"
+    assert v5.needs_decision is False
+    assert v5.p0_count == 0
+    assert v5.p1_count == 0
+    assert v5.p2_count == 2
+    assert v5.scope_drift_count == 0
+    assert any("过时旧注释" in x for x in v5.issues)
+    assert any("countForAllTab" in x for x in v5.issues)
+
+    # 反引号包裹的真实越界阻断表格行仍应准确拦截
+    drift_bt_md = """PASS_WITH_NOTES
+
+## 改动范围核对
+| `ExtraFile.java` | **`[越界-阻断]`** | 无关改动，请剔除 |
+- **`[越界-阻断]`**：无
+"""
+    v6 = parse_review_verdict(drift_bt_md)
+    assert v6.verdict == "NEEDS_FIX"
+    assert v6.scope_drift_count == 1
+    assert "ExtraFile.java" in v6.issues[0]
+
 
 def test_normalize_gradle_tokens_without_exec_bit(tmp_path: Path) -> None:
     gradlew = tmp_path / "gradlew"
