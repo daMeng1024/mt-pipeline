@@ -1981,7 +1981,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     ];
     const gateMrReplyHtml = gateMrReplyItems.length ? `
         <label class="check-row">
-          <input type="checkbox" id="chkAutoReplyMr" checked /> 推送成功后自动回复并标记 Resolved 本轮 MR 评审评论（共 ${gateMrReplyItems.length} 条）
+          <input type="checkbox" id="chkAutoReplyMr" checked /> 推送成功后自动回复并标记 Resolved 本轮 MR 评审评论（${isMultiRepoFiles ? '仅处理本次勾选文件所属仓库，' : ''}共 ${gateMrReplyItems.length} 条候选）
         </label>
         <details style="margin:4px 0 8px 22px;font-size:12px;">
           <summary style="cursor:pointer;color:var(--primary);">预览 / 微调各条 GitLab 回复内容（已修复项推送后自动补 commit 号；清空某条则跳过）</summary>
@@ -1990,10 +1990,10 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
               <div style="padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
                 <div class="muted-sm" style="margin-bottom:3px;">
                   <strong>[${esc(tag)}]</strong> <strong>${esc(c.author || '')}</strong>
-                  [!${esc(c.mr_iid)} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}
+                  [${esc(mrCommentLabel(c))} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}
                   · ${esc(String(c.body || '').replace(/\s+/g, ' ').slice(0, 90))}
                 </div>
-                <textarea class="gate-mr-reply-ta" data-note-id="${esc(String(c.note_id))}" rows="2" style="width:100%;font-size:12px;">${esc(defaultText)}</textarea>
+                <textarea class="gate-mr-reply-ta" data-note-id="${esc(String(c.note_id))}" data-repo-slot="${esc(c.repo_slot || '')}" rows="2" style="width:100%;font-size:12px;">${esc(defaultText)}</textarea>
               </div>
             `).join('')}
           </div>
@@ -4717,7 +4717,9 @@ async function submitReviewDecision(taskId, decision) {
 async function pollMrWatch(taskId) {
   try {
     const res = await api(`/api/tasks/${taskId}/mr-watch/poll`, { method: 'POST' });
-    toast(res.new_count ? `拉取到 ${res.new_count} 条新 MR 评审意见` : '已完成拉取，暂无新评审评论');
+    toast(res.mr_watch?.error_message
+      ? `部分仓库拉取失败，已新增 ${res.new_count} 条，详情见拉取告警`
+      : (res.new_count ? `拉取到 ${res.new_count} 条新 MR 评审意见` : '已完成拉取，暂无新评审评论'));
     await reloadSelectedDetail(true);
   } catch (e) { alert('拉取 MR 评论失败：' + e.message); }
 }
@@ -4943,6 +4945,10 @@ async function syncMrWatchTriage(taskId) {
   } catch (e) { alert('同步核实结论失败：' + e.message); }
 }
 
+function mrCommentLabel(c) {
+  return `${c.project_path || ''}!${c.mr_iid}`;
+}
+
 async function replyResolveSingleMrComment(taskId, noteId, { archiveOnly = false } = {}) {
   const mw = state.selectedDetail?.mr_watch || {};
   const allList = [...(mw.pending_comments || []), ...(mw.handled_comments || [])];
@@ -4956,7 +4962,7 @@ async function replyResolveSingleMrComment(taskId, noteId, { archiveOnly = false
   }
   const confirmMsg = archiveOnly
     ? '确认仅在本地归档该条评论（不向 GitLab 发送回复，也不修改 GitLab 状态）？'
-    : `确认向 GitLab MR !${c.mr_iid} 发送回复${resolve ? '并标记为 Resolved' : ''}？\n\n回复内容：\n${reply_body || '（仅标记 Resolved）'}`;
+    : `确认向 GitLab MR ${mrCommentLabel(c)} 发送回复${resolve ? '并标记为 Resolved' : ''}？\n\n回复内容：\n${reply_body || '（仅标记 Resolved）'}`;
   if (!confirm(confirmMsg)) return;
   state.mrReplyBusy = true;
   renderDetail();
@@ -5199,6 +5205,27 @@ async function absorbMrProductReplies(taskId) {
   }
 }
 
+function renderWatchedMrs(mw) {
+  const groups = new Map();
+  const projectOf = row => row.project_path || mw.project_path || '';
+  for (const mr of mw.mrs) {
+    const project = projectOf(mr);
+    if (!groups.has(project)) groups.set(project, []);
+    groups.get(project).push(mr);
+  }
+  return Array.from(groups, ([project, mrs]) => {
+    const pending = (mw.pending_comments || []).filter(c => projectOf(c) === project);
+    const handled = (mw.handled_comments || []).filter(c => projectOf(c) === project);
+    const resolved = handled.filter(c => c.resolved).length;
+    const waiting = handled.filter(c => ['fixing', 'fixed_pending_reply'].includes(c.resolution_status)).length;
+    return `<div style="margin-bottom:6px;font-size:13px;">
+      <strong>${esc(project || '追踪 MR')}</strong> ·
+      ${mrs.map(m => `<a href="${esc(m.web_url)}" target="_blank" rel="noopener">!${esc(m.iid)} (${esc(m.target)} · ${esc(m.state)})</a>`).join(' · ')}
+      <span class="muted-sm"> · 已解决 ${resolved} · 待处理 ${pending.length}${waiting ? ' · 待交付或回复 ' + waiting : ''}</span>
+    </div>`;
+  }).join('');
+}
+
 function renderMrWatchSection(t, mw, mrInq, art) {
   const mwPending = mw?.pending_comments || [];
   const mwHandled = mw?.handled_comments || [];
@@ -5260,7 +5287,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
                   <strong>#${idx + 1}</strong>
                   <span class="mr-dec-badge ${meta.cls}">${meta.label}</span>
                   <strong>${esc(c.author)}</strong>
-                  <span class="muted-sm">[!${esc(c.mr_iid)} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}</span>
+                  <span class="muted-sm">[${esc(mrCommentLabel(c))} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}</span>
                   ${tr?.duplicate_of ? `<span class="muted-sm" style="color:#b45309;">（与 ${esc(tr.duplicate_of)} 重复）</span>` : ''}
                 </label>
                 <div class="row" style="gap:4px;">
@@ -5425,7 +5452,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
                 <div class="mr-comment-meta">
                   <strong>#${idx + 1}</strong>
                   <strong>${esc(c.author)}</strong>
-                  <span class="muted-sm">[!${esc(c.mr_iid)} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}</span>
+                  <span class="muted-sm">[${esc(mrCommentLabel(c))} ${esc(c.mr_target)}]${c.file_path ? ' ' + esc(c.file_path) + (c.line ? ':' + c.line : '') : ''}</span>
                   ${c.fix_commit_sha ? `<code>${esc(c.fix_commit_sha)}</code>` : ''}
                 </div>
               </div>
@@ -5469,13 +5496,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
         · 上次拉取：<code>${esc(mw?.last_polled_at || '尚未拉取')}</code>
         ${mw?.waiting_quiet_sec ? ` · <span style="color:#b45309;">防抖等待中（约 ${mw.waiting_quiet_sec}s）</span>` : ''}
       </div>
-      ${mwMrs.length ? `
-        <div style="margin-bottom:8px;font-size:13px;">
-          追踪 MR：${mwMrs.map(m =>
-            `<a href="${esc(m.web_url)}" target="_blank" style="margin-right:10px;">!${esc(m.iid)} (${esc(m.target)} · ${esc(m.state)})</a>`
-          ).join('')}
-        </div>
-      ` : '<div class="hint" style="margin-bottom:8px;">尚未登记 open MR，可点右上角「立即拉取评审评论」自动按当前分支发现。</div>'}
+      ${mwMrs.length ? renderWatchedMrs(mw) : '<div class="hint" style="margin-bottom:8px;">尚未登记 open MR，可点右上角「立即拉取评审评论」按各仓任务分支发现。</div>'}
       ${mw?.escalated ? `
         <div class="err-banner" style="margin-bottom:8px;">
           <strong>🛑 已触发熔断升级叫人：</strong>${esc(mw.escalate_reason || '超过重试次数或超时上限')}
@@ -5540,7 +5561,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
                   : (c.resolution_status === 'fixing' ? '🔧 修复中' : '📦 已归档'));
               return `
                 <div style="padding:5px 8px;background:#fff;border:1px solid #e2e8f0;border-radius:5px;">
-                  <div><strong>${stLabel}${c.resolved ? ' · Resolved' : ''}</strong> · ${esc(c.author)} <span class="muted-sm">[!${esc(c.mr_iid)}]</span></div>
+                  <div><strong>${stLabel}${c.resolved ? ' · Resolved' : ''}</strong> · ${esc(c.author)} <span class="muted-sm">[${esc(mrCommentLabel(c))}]</span></div>
                   <div class="muted-sm" style="margin-top:2px;">原评：${esc((c.body || '').slice(0, 120))}</div>
                   ${c.reply_body ? `<div style="color:#166534;margin-top:2px;">回复：${esc(c.reply_body)}</div>` : ''}
                 </div>
@@ -6198,7 +6219,10 @@ async function approveMr(taskId, dryRunOnly) {
   const write_zentao_note = !!document.getElementById('chkWriteZentao')?.checked;
   const autoReplyEl = document.getElementById('chkAutoReplyMr');
   const auto_reply_mr_comments = autoReplyEl ? !!autoReplyEl.checked : true;
-  const replyTaCnt = document.querySelectorAll('.gate-mr-reply-ta').length;
+  const selectedSlots = new Set(files.filter(f => f.includes('::')).map(f => f.split('::')[0]));
+  const replyTaCnt = Array.from(document.querySelectorAll('.gate-mr-reply-ta')).filter(el =>
+    el.value.trim() && (!selectedSlots.size || selectedSlots.has(el.dataset.repoSlot))
+  ).length;
   const force_ignore_pow = !!document.getElementById('chkForcePow')?.checked;
   const force_reason = (document.getElementById('powForceReason')?.value || '').trim();
   if (!dryRunOnly) {

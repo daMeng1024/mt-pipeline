@@ -724,18 +724,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
         mr_watch_data = extra_ctx.get("mr_watch") or None
         if isinstance(mr_watch_data, dict) and mr_watch_data.get("pending_comments"):
-            open_iids_set = {
-                int(m["iid"])
-                for m in (mr_watch_data.get("mrs") or [])
-                if isinstance(m, dict)
-                and m.get("state") == "opened"
-                and m.get("iid") is not None
-            }
             old_pend = list(mr_watch_data.get("pending_comments") or [])
-            cleaned_pend = filter_resolvable_review_comments(
-                old_pend,
-                open_mr_iids=open_iids_set if mr_watch_data.get("mrs") else None,
-            )
+            cleaned_pend = filter_resolvable_review_comments(old_pend, watch=mr_watch_data)
             if len(cleaned_pend) != len(old_pend):
                 mr_watch_data = {**mr_watch_data, "pending_comments": cleaned_pend}
                 extra_ctx = {**extra_ctx, "mr_watch": mr_watch_data}

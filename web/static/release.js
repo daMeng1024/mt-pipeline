@@ -396,6 +396,7 @@ function renderTaskReleaseStageHtml(t, d) {
   const relMrs = (mrRel?.mrs && mrRel.mrs.length)
     ? mrRel.mrs.map(m => ({
         iid: m.mr_iid,
+        project_path: m.project_path,
         target: 'master',
         state: m.already_merged ? 'merged' : 'opened',
         web_url: m.web_url,
@@ -404,6 +405,7 @@ function renderTaskReleaseStageHtml(t, d) {
       }))
     : mwMrs.filter(m => m.target === 'master').map(m => ({
         iid: m.iid,
+        project_path: m.project_path,
         target: 'master',
         state: m.state || 'opened',
         web_url: m.web_url,
@@ -414,10 +416,10 @@ function renderTaskReleaseStageHtml(t, d) {
   const mrSummaryHtml = (devMrs.length || relMrs.length) ? `
     <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px;">
       ${devMrs.map(m => `
-        <span>测试分支：<a href="${esc(m.web_url)}" target="_blank" rel="noopener">!${esc(m.iid)} (dev · ${esc(m.state)}) ↗</a></span>
+        <span>测试分支：<a href="${esc(m.web_url)}" target="_blank" rel="noopener">${esc(m.project_path || mw?.project_path || '')}!${esc(m.iid)} (dev · ${esc(m.state)}) ↗</a></span>
       `).join('')}
       ${relMrs.map(m => `
-        <span>生产分支：<a href="${esc(m.web_url)}" target="_blank" rel="noopener"><b>!${esc(m.iid)} (master · ${esc(m.state)}${m.assignee && m.state !== 'merged' ? ' → ' + esc(m.assignee) : ''})</b> ↗</a>
+        <span>生产分支：<a href="${esc(m.web_url)}" target="_blank" rel="noopener"><b>${esc(m.project_path || mw?.project_path || '')}!${esc(m.iid)} (master · ${esc(m.state)}${m.assignee && m.state !== 'merged' ? ' → ' + esc(m.assignee) : ''})</b> ↗</a>
         ${m.conflict_resolved ? '<span class="cron-badge on" style="margin-left:4px;">已自动解冲突</span>' : ''}</span>
       `).join('')}
     </div>

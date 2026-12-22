@@ -180,7 +180,7 @@ def test_acquire_slots_atomic_rolls_back_on_partial_failure(tmp_path: Path) -> N
 
 
 def test_multi_repo_auto_detect_implement_and_single_merged_zentao_deliver(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证一单从方案自动识别出 2 个仓库 -> 编码原子锁双仓 -> 构建/自测/审查 -> 逐仓建 MR 并只写 1 条合并禅道备注。"""
     repo_cloud = tmp_path / "trade_cloud_s1"
@@ -315,6 +315,22 @@ def test_multi_repo_auto_detect_implement_and_single_merged_zentao_deliver(
     ]
 
     # 3. 闸门 B 勾选两个仓库的改动文件批准交付 -> 逐仓提 MR + 只发 1 条合并禅道备注
+    # 在应用初始化后开启交付登记，测试不启动后台轮询线程。
+    app.state.ctx.config.mr_watch.enabled = True
+    monkeypatch.setattr("mt_pipeline.mr_watch._get_git_origin_url",
+                        lambda path: f"git@gitlab.local:group/{Path(path).name}.git")
+    posted = []
+
+    def fake_gitlab(endpoint, *, method="GET", **kwargs):
+        if method == "POST":
+            posted.append((endpoint, kwargs["raw_fields"]["body"]))
+            return {"id": 900}
+        if method == "PUT":
+            return {"resolved": True}
+        assert "source_branch=" in endpoint
+        return [{"iid": 101, "target_branch": "master"}, {"iid": 102, "target_branch": "dev"}]
+
+    monkeypatch.setattr("mt_pipeline.mr_watch._run_glab_api", fake_gitlab)
     r_deliv = client.post(
         f"/api/tasks/{tid}/approve-mr",
         json={"files": changed_keys, "write_zentao_note": True},
@@ -325,6 +341,10 @@ def test_multi_repo_auto_detect_implement_and_single_merged_zentao_deliver(
     d_done = client.get(f"/api/tasks/{tid}").json()
     assert d_done["task"]["status"] == "DELIVERED"
     assert d_done["zentao_note_delivered"] is True
+    watch = d_done["mr_watch"]
+    assert {(m["repo_slot"], m["iid"]) for m in watch["mrs"]} == {
+        ("cloud_s1", 101), ("cloud_s1", 102), ("web_s1", 101), ("web_s1", 102)
+    }
 
     calls = [
         json.loads(line)
@@ -340,6 +360,24 @@ def test_multi_repo_auto_detect_implement_and_single_merged_zentao_deliver(
     assert "trade_cloud@" in vars_joined and "trade-web@" in vars_joined
     assert "trade_cloud_s1/-/merge_requests/102" in vars_joined
     assert "trade_web_s1/-/merge_requests/102" in vars_joined
+
+    # 仅推送前端修复时，不能回复后端同号 MR，也不能引用后端 HEAD。
+    watch["handled_comments"] = [
+        dict(note_id=n, discussion_id="thread", mr_iid=m["iid"], project_path=m["project_path"],
+             repo_slot=m["repo_slot"], resolution_status="fixing")
+        for n, m in enumerate(watch["mrs"], 1) if m["target"] == "dev"
+    ]
+    app.state.ctx.db.mutate_extra_context(tid, lambda x: x.update(mr_watch=watch))
+    (repo_web / "fix.js").write_text("fix();\n", encoding="utf-8")
+    runner.deliver_mr(tid, files=["web_s1::fix.js"], write_zentao_note=False, sync=True)
+    sha = subprocess.check_output(["git", "-C", str(repo_web), "rev-parse", "--short", "HEAD"], text=True).strip()
+    assert len(posted) == 1 and "group%2Ftrade_web_s1/merge_requests/102/" in posted[0][0]
+    assert sha in posted[0][1]
+    after = client.get(f"/api/tasks/{tid}").json()["mr_watch"]
+    assert len(after["mrs"]) == 4
+    assert {c["repo_slot"]: c["resolution_status"] for c in after["handled_comments"]} == {
+        "cloud_s1": "fixing", "web_s1": "fixed_replied",
+    }
 
     # 4. 完结后自动释放槽位时一次性释放两个仓库并切回 master
     ok, rel_names, _ = app.state.ctx.repo_pool.auto_release_completed_task_slot(tid)

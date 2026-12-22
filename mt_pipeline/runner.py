@@ -61,10 +61,8 @@ from mt_pipeline.multi_repo import (
 )
 from mt_pipeline.mr_watch import (
     apply_triage_to_comments,
-    detect_gitlab_hostname,
-    discover_open_mrs,
+    discover_task_mrs,
     extract_mr_product_questions,
-    init_mr_watch_state,
     mark_watch_fixing_delivered,
     parse_mr_triage_markdown,
     strip_triage_json_block,
@@ -1285,9 +1283,8 @@ class PipelineRunner:
                 f"开始只读核实 {len(note_ids)} 条 GitLab MR 评审意见（引擎：{eng_cfg.engine}，绝不改代码）",
                 {"note_ids": note_ids},
             )
-            before_dirty = snapshot_dirty_fingerprint(
-                repo_path, self.config.git.ignored_untracked
-            )
+            repo_paths = [Path(b["repo_path"]) for b in get_task_bound_repos(task)] or [repo_path]
+            before_dirty = [snapshot_dirty_fingerprint(p, self.config.git.ignored_untracked) for p in repo_paths]
             before_mtime = (
                 ws.mr_triage_path.stat().st_mtime
                 if ws.mr_triage_path.exists()
@@ -1301,6 +1298,7 @@ class PipelineRunner:
                 repo_path=repo_path,
                 task=task,
                 workspace=ws,
+                extra_dirs_override=[p for p in repo_paths if p != repo_path],
             )
             after_mtime = (
                 ws.mr_triage_path.stat().st_mtime
@@ -1321,9 +1319,7 @@ class PipelineRunner:
             if after_mtime > before_mtime:
                 ws.touch_report_updated_at(ws.mr_triage_path)
                 triage_md = ws.read_text(ws.mr_triage_path).strip()
-            after_dirty = snapshot_dirty_fingerprint(
-                repo_path, self.config.git.ignored_untracked
-            )
+            after_dirty = [snapshot_dirty_fingerprint(p, self.config.git.ignored_untracked) for p in repo_paths]
             if after_dirty != before_dirty:
                 self.db.add_event(
                     task_id,
@@ -1417,9 +1413,7 @@ class PipelineRunner:
                 raise RepoPoolError("仓库路径不存在或已释放，无法修复 MR 评审意见")
             ws = self._load_workspace(task)
             repo_path = Path(task["repo_path"])
-            _, diff_bundle = collect_review_diff_bundle(
-                repo_path, self.config.git.ignored_untracked, max_chars=14000
-            )
+            _, diff_bundle, _ = self._collect_task_review_bundle(task, max_chars=14000)
             mode_tag = "全新上下文" if fresh_session else "续聊原编码会话"
             note_tag = (
                 f"；补充说明：{extra_note.strip()[:200]}" if extra_note.strip() else ""
@@ -1441,6 +1435,7 @@ class PipelineRunner:
                     repo_path=repo_path,
                     reason_label="GitLab MR 审核人评审意见（changes-requested）",
                     issue_details=comments_text,
+                    is_mr_fix=True,
                     diff_bundle=diff_bundle,
                     user_note=extra_note,
                     triage_summary=triage_summary,
@@ -3951,11 +3946,13 @@ class PipelineRunner:
             engine="mr-create.sh",
         )
         try:
+            commits_by_slot = {} if len(get_task_bound_repos(task)) > 1 else None
             rc, cmd_display, output = execute_multi_repo_mr_deliver(
                 self.config,
                 task=task,
                 workspace=ws,
                 selected_files=files,
+                commits_by_slot=commits_by_slot,
                 write_zentao_note=write_zentao_note,
                 dry_run_only=dry_run_only,
             )
@@ -4007,16 +4004,36 @@ class PipelineRunner:
                 status="delivered",
                 preserve_if_exists=True,
             )
-            self.db.update_task(
-                task_id,
-                status=TaskStatus.DELIVERED.value,
-                current_stage="deliver",
-            )
-            # 交付完成后：将本轮 fixing 状态的已修评论推进为待回复，并自动登记 GitLab MR 评审意见监听
+            # 先保存各仓 MR 和本轮交付结果，最后转为 DELIVERED，避免后台拿旧监听提前回收仓库。
+            refreshed_deliv = self.db.get_task(task_id) or task
+            extra_deliv = dict(refreshed_deliv.get("extra_context") or {})
+            if self.config.mr_watch.enabled and task.get("repo_path") and task.get("branch_name"):
+                try:
+                    watch = discover_task_mrs(refreshed_deliv, self.config, after_delivery=True)
+                    extra_deliv["mr_watch"] = watch
+                    self.db.update_task(task_id, extra_context=extra_deliv)
+                    mr_desc = ", ".join(
+                        f"{m['project_path']}!{m['iid']}({m['target']})"
+                        for m in watch["mrs"] if m.get("state") == "opened"
+                    )
+                    if mr_desc:
+                        self.db.add_event(
+                            task_id,
+                            "MR_WATCH_REGISTERED",
+                            f"已开启 GitLab MR 评审意见监听（{mr_desc}，每 {self.config.mr_watch.poll_interval_sec // 60} 分钟 0 额度轮询）",
+                        )
+                    if watch["error_message"]:
+                        self.db.add_event(task_id, "MR_WATCH_REGISTER_WARN", watch["error_message"])
+                except Exception as watch_exc:
+                    self.db.add_event(
+                        task_id, "MR_WATCH_REGISTER_WARN",
+                        f"自动登记 MR 评审监听跳过（可稍后在页面点立即拉取）: {str(watch_exc)[:200]}",
+                    )
+
             delivered_fixed_cnt = 0
             commit_sha = ""
             commit_title = ""
-            if task.get("repo_path") and Path(task["repo_path"]).exists():
+            if commits_by_slot is None and task.get("repo_path") and Path(task["repo_path"]).exists():
                 try:
                     import subprocess as _sp
 
@@ -4039,8 +4056,6 @@ class PipelineRunner:
                 except Exception:
                     pass
 
-            refreshed_deliv = self.db.get_task(task_id) or task
-            extra_deliv = dict(refreshed_deliv.get("extra_context") or {})
             draft_replies = (ws.read_mr_draft().get("mr_comment_replies") or {})
             if not isinstance(draft_replies, dict):
                 draft_replies = {}
@@ -4049,6 +4064,7 @@ class PipelineRunner:
                     extra_deliv["mr_watch"],
                     commit_sha=commit_sha,
                     commit_title=commit_title,
+                    commits_by_slot=commits_by_slot,
                     draft_replies=draft_replies,
                 )
                 if delivered_fixed_cnt > 0:
@@ -4059,6 +4075,7 @@ class PipelineRunner:
                         rep_res = self.mr_poller.auto_reply_after_deliver(
                             task_id,
                             commit_sha=commit_sha,
+                            commits_by_slot=commits_by_slot,
                             draft_replies=draft_replies,
                         )
                         if rep_res.get("fail_count"):
@@ -4080,35 +4097,11 @@ class PipelineRunner:
                         f"本轮修复已推送（{commit_sha or '最新提交'}），有 {delivered_fixed_cnt} 条已修复评论可在控制台一键批量回复并 Resolve",
                     )
 
-            if self.config.mr_watch.enabled and task.get("repo_path") and task.get("branch_name"):
-                try:
-                    proj_path, open_mrs = discover_open_mrs(
-                        task["repo_path"], task["branch_name"], config=self.config
-                    )
-                    if open_mrs:
-                        refreshed = self.db.get_task(task_id) or task
-                        extra_now = dict(refreshed.get("extra_context") or {})
-                        extra_now["mr_watch"] = init_mr_watch_state(
-                            proj_path,
-                            open_mrs,
-                            existing=extra_now.get("mr_watch"),
-                            hostname=detect_gitlab_hostname(task["repo_path"]),
-                        )
-                        self.db.update_task(task_id, extra_context=extra_now)
-                        mr_desc = ", ".join(
-                            f"!{m['iid']}({m['target']})" for m in open_mrs
-                        )
-                        self.db.add_event(
-                            task_id,
-                            "MR_WATCH_REGISTERED",
-                            f"已开启 GitLab MR 评审意见监听（{mr_desc}，每 {self.config.mr_watch.poll_interval_sec // 60} 分钟 0 额度轮询）",
-                        )
-                except Exception as watch_exc:
-                    self.db.add_event(
-                        task_id,
-                        "MR_WATCH_REGISTER_WARN",
-                        f"自动登记 MR 评审监听跳过（可稍后在页面点立即拉取）: {str(watch_exc)[:200]}",
-                    )
+            self.db.update_task(
+                task_id,
+                status=TaskStatus.DELIVERED.value,
+                current_stage="deliver",
+            )
             self.db.add_event(
                 task_id,
                 "DELIVERED",

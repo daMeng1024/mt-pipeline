@@ -150,7 +150,8 @@ sequenceDiagram
    - `mt-dingtalk-control-poller`：每 15 秒轮询钉钉控制群新消息并路由指令；
    - `mt-master-release-poller`：每 30 秒轮询钉钉「订单组代码提交通知群」测试 `@本人` 的提 master 通知，自动完成冲突自愈、生产 SQL 风险分级提 ODC 工单与 Master MR 去 Draft 指派组长；
    - `mt-product-qa-poller`：每 5 分钟轮询产品专项群/私聊回复并自动吸收；
-   - `mt-mr-watch-poller`：每 5 分钟轮询已交付任务的 GitLab MR 评审意见。
+   - `mt-mr-watch-poller` 每 5 分钟按仓库轮询评审意见。交付后按 `bound_repos` 中各自的分支登记 MR，旧任务在轮询时补查缺失仓库。`mr_watch.checked_slots` 记录查询成功的仓库槽位，避免将查询失败当作没有 MR。
+     MR 以 `project_path + iid` 区分，评论携带所属项目和槽位，核实与修复轮次按任务汇总。闸门 B 仅自动回复本次交付仓库的评论，并使用对应提交号。全部仓库查询成功且 MR 均已合并或关闭后，才允许自动回收干净槽位。
 3. **每任务编排线程（`mt-task-{id}`，`daemon=True`）**：
    - 由 `PipelineRunner._spawn()` 在 `uvicorn` 进程内创建并登记到内存字典 `self._active_tasks`；
    - 通过 `subprocess.Popen(..., stdout=subprocess.PIPE)` 同步读取 AI CLI 的 `stream-json` 输出，负责：落盘轨迹、提取 `session_id`、实时费用/工具调用次数熔断、串联后续阶段与发送钉钉通知。

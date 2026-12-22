@@ -142,7 +142,7 @@ def render_readonly_all_projects_block(
 
 
 def render_bound_repos_and_harness_block(
-    config: AppConfig, task: Dict[str, Any]
+    config: AppConfig, task: Dict[str, Any], *, readonly: bool = False
 ) -> Tuple[str, str]:
     """返回 (harness_block, multi_repo_list_block)。单仓时 multi_repo_list_block 为空串保持原样。"""
     bound = get_task_bound_repos(task)
@@ -166,7 +166,8 @@ def render_bound_repos_and_harness_block(
         return harness_block, ""
 
     repo_lines = [
-        f"## 本单已绑定可修改的多仓库清单（共 {len(bound)} 个仓库，只允许在这几个目录内做最小修改）"
+        "## 只读核实范围（按评论所属仓库查找文件，所有目录均禁止写入）"
+        if readonly else f"## 本单已绑定可修改的多仓库清单（共 {len(bound)} 个仓库，只允许在这几个目录内做最小修改）"
     ]
     for idx, b in enumerate(bound, 1):
         role = "主仓/当前 cwd" if idx == 1 else f"协同仓 #{idx}"
@@ -488,6 +489,7 @@ def build_fix_fresh_prompt(
     user_note: str = "",
     triage_summary: str = "",
     product_answers: str = "",
+    is_mr_fix: bool = False,
 ) -> str:
     """跨阶段打回 / MR 评审意见 / 多轮构建失败的全新上下文（Fresh Context）精炼修复提示词。"""
     plan_md = workspace.read_text(workspace.plan_path)
@@ -539,7 +541,7 @@ def build_fix_fresh_prompt(
 {diff_bundle[:14000]}
 
 ## 待修复问题清单（{reason_label}）
-{issue_details[:6000]}
+{issue_details if is_mr_fix else issue_details[:6000]}
 {triage_block}{product_block}{note_block}
 
 ## 输出要求
@@ -566,7 +568,7 @@ def build_mr_triage_prompt(
         else ""
     )
     plan_md = workspace.read_text(workspace.plan_path)
-    harness_block = render_project_harness_block(config, task.get("project", ""))
+    harness_block, multi_repo_block = render_bound_repos_and_harness_block(config, task, readonly=True)
     note_block = f"\n## 用户重点关注说明\n{user_note.strip()}\n" if user_note.strip() else ""
 
     return f"""你是用户的 WSL2 研发独立技术顾问，当前处于【MR 评审意见只读核实（MR_TRIAGE）】。
@@ -578,7 +580,7 @@ def build_mr_triage_prompt(
 3. **指出重复与误报**：若多条评论说的是同一件事（如不同审核人提了同一个点），请在结论中明确标注「与第 X 条重复」。
 4. **直接输出报告正文**：**无需调用任何写文件工具**（也不要写计划文件），直接把完整中文报告输出为你的最终答复，流水线会自动保存到 `{workspace.mr_triage_path}` 并解析末尾 JSON 分流块。
 
-{harness_block}## 任务信息
+{harness_block}{multi_repo_block}## 任务信息
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
@@ -592,7 +594,7 @@ def build_mr_triage_prompt(
 {diff_bundle[:12000]}
 
 ## 待核实的 MR 评审意见清单（编号与群内列表一致，方括号内为 note_id）
-{comments_text[:8000]}
+{comments_text}
 {note_block}
 
 ## 输出格式要求
@@ -966,12 +968,12 @@ def build_review_prompt(
         mr_amend_parts.append(f"**产品最新确认口径**：\n{mr_prod_ans[:1500]}")
     if mr_fixing_notes:
         note_lines = []
-        for idx, c in enumerate(mr_fixing_notes[:12], 1):
+        for idx, c in enumerate(mr_fixing_notes, 1):
             loc = f" (`{c.get('file_path')}`)" if c.get("file_path") else ""
             tr_sum = str((c.get("triage") or {}).get("summary") or "").strip()
             head_ln = str(c.get("body") or "").strip().splitlines()[0][:120]
             note_lines.append(
-                f"{idx}. {c.get('author') or 'reviewer'}{loc}: {head_ln}"
+                f"{idx}. {c.get('project_path') or ''}!{c.get('mr_iid', '')} {c.get('author') or 'reviewer'}{loc}: {head_ln}"
                 + (f"（核实：{tr_sum}）" if tr_sum else "")
             )
         mr_amend_parts.append("**本轮采纳修复的 MR 评审意见**：\n" + "\n".join(note_lines))
@@ -1075,7 +1077,8 @@ def build_draft_mr_prompt(
         for c in fixing_list:
             loc = f"{c.get('file_path')}:{c.get('line')}" if c.get("file_path") else "全局"
             body_one = " ".join(str(c.get("body") or "").split())[:260]
-            c_lines.append(f"- note_id=`{c['note_id']}`（{c.get('author') or '审核人'} · {loc}）：{body_one}")
+            mr = f"{c.get('project_path') or ''}!{c.get('mr_iid', '')}"
+            c_lines.append(f"- note_id=`{c['note_id']}`（{mr} · {c.get('author') or '审核人'} · {loc}）：{body_one}")
         ans_tail = (
             f"\n产品已确认口径：{product_answers.strip()[:600]}"
             if product_answers.strip()

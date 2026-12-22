@@ -43,6 +43,8 @@ from mt_pipeline.db import Database
 from mt_pipeline.engines import run_engine
 from mt_pipeline.gates import run_build_and_test_gate
 from mt_pipeline.mr_deliver import _build_deliver_env
+from mt_pipeline.mr_watch import filter_resolvable_review_comments, watch_discovery_incomplete
+from mt_pipeline.multi_repo import get_task_bound_repos
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.odc_client import (
     OdcClient,
@@ -536,24 +538,7 @@ def derive_task_release_status(
     mw = extra.get("mr_watch") or {}
     mr_rel = extra.get("master_release") or {}
 
-    open_iids = {
-        int(m["iid"])
-        for m in (mw.get("mrs") or [])
-        if isinstance(m, dict)
-        and m.get("state") == "opened"
-        and m.get("iid") is not None
-    }
-    pending_comments = [
-        c
-        for c in (mw.get("pending_comments") or [])
-        if isinstance(c, dict)
-        and c.get("resolvable") is not False
-        and (
-            not mw.get("mrs")
-            or c.get("mr_iid") is None
-            or int(c["mr_iid"]) in open_iids
-        )
-    ]
+    pending_comments = filter_resolvable_review_comments(mw.get("pending_comments") or [], watch=mw)
     if pending_comments:
         return "review_fixes", f"已交付·待修{len(pending_comments)}条评论"
 
@@ -564,14 +549,17 @@ def derive_task_release_status(
         if isinstance(m, dict) and str(m.get("target") or "") == "master"
     ]
     rel_mrs = [m for m in (mr_rel.get("mrs") or []) if isinstance(m, dict)]
-    if (
-        mr_rel.get("phase") == "merged"
-        or (
-            watch_master_mrs
-            and all(str(m.get("state") or "") == "merged" for m in watch_master_mrs)
-        )
-        or (rel_mrs and all(bool(m.get("already_merged")) for m in rel_mrs))
-    ):
+    watch_merged = bool(watch_master_mrs) and all(m.get("state") == "merged" for m in watch_master_mrs)
+    merged = watch_merged or mr_rel.get("phase") == "merged" or (
+        bool(rel_mrs) and all(m.get("already_merged") for m in rel_mrs)
+    )
+    if mw and task.get("repo_slot") and len(get_task_bound_repos(task)) > 1:
+        # 在监听的旧任务可能只登记了主仓。已释放仓库的历史任务仍沿用原有上线记录。
+        if watch_discovery_incomplete(task, mw) or mw.get("error_message"):
+            merged = False
+        elif watch_master_mrs:
+            merged = watch_merged
+    if merged:
         return "merged", "已上线"
 
     if mr_rel.get("phase") == "blocked":

@@ -429,9 +429,10 @@ def execute_multi_repo_mr_deliver(
     selected_files: List[str],
     write_zentao_note: bool,
     dry_run_only: bool = False,
+    commits_by_slot: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, str, str]:
     """支持 1~N 个已绑定仓库的受控交付：
-    - 单仓交付（仅 1 个绑定仓或仅勾选了 1 个仓的文件）：直接走原 `execute_mr_deliver`，零差异兼容；
+    - 单仓交付（仅 1 个绑定仓）：直接走原 `execute_mr_deliver`；
     - 多仓交付：逐仓 `git add` + `mr-create.sh`（不带 `--zentao`）推送并创建各仓 MR，
       全部成功后通过同目录 `zentao-note.py` 一次性写入 **1 条** 汇总全部仓库 commit 号与 MR 链接的禅道备注。
     """
@@ -619,4 +620,6 @@ def execute_multi_repo_mr_deliver(
 
     combined_out = "\n\n".join(out_sections).strip()
     workspace.write_text(workspace.deliver_result_path, combined_out + "\n")
+    if commits_by_slot is not None and not dry_run_only:
+        commits_by_slot.update({d["repo_slot"]: d["commit_sha"] for d in repo_deliveries})
     return 0, " && ".join(cmd_displays), combined_out

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from mt_pipeline.config import AppConfig
 from mt_pipeline.db import Database
 from mt_pipeline.mr_deliver import _build_deliver_env
+from mt_pipeline.multi_repo import get_task_bound_repos
 from mt_pipeline.repo_pool import RepoPoolManager
 
 
@@ -232,37 +233,45 @@ def discover_open_mrs(
         hostname=hostname,
     )
     mrs: List[Dict[str, Any]] = []
-    if isinstance(data, list):
-        for m in data:
-            if not isinstance(m, dict):
-                continue
-            mrs.append(
-                {
-                    "iid": int(m["iid"]),
-                    "target": str(m.get("target_branch") or ""),
-                    "web_url": str(m.get("web_url") or ""),
-                    "state": str(m.get("state") or "opened"),
-                }
-            )
+    if not isinstance(data, list):
+        raise MrWatchError("GitLab 未返回有效的 MR 列表")
+    for m in data:
+        if not isinstance(m, dict) or m.get("iid") is None:
+            raise MrWatchError("GitLab 返回的 MR 缺少编号")
+        mrs.append(
+            {
+                "iid": int(m["iid"]),
+                "target": str(m.get("target_branch") or ""),
+                "web_url": str(m.get("web_url") or ""),
+                "state": str(m.get("state") or "opened"),
+            }
+        )
     return project_path, mrs
 
 
 def filter_resolvable_review_comments(
     comments: List[Dict[str, Any]],
     *,
-    open_mr_iids: Optional[ set[int] ] = None,
-    resolved_note_ids: Optional[ set[int] ] = None,
+    watch: Optional[Dict[str, Any]] = None,
+    resolved_note_ids: Optional[set[int]] = None,
 ) -> List[Dict[str, Any]]:
     """过滤掉未开启审查的普通评论(resolvable is False)、已关闭/已合并 MR 的旧评论及已在 GitLab 标记解决的评论。"""
+    watch = watch or {}
+    default_project = watch.get("project_path") or ""
+    mrs = watch.get("mrs") or []
+    open_mrs = {
+        (m.get("project_path") or default_project, int(m["iid"]))
+        for m in mrs if isinstance(m, dict) and m.get("state") == "opened" and m.get("iid") is not None
+    }
     kept: List[Dict[str, Any]] = []
     for c in comments or []:
         if not isinstance(c, dict):
             continue
         if c.get("resolvable") is False:
             continue
-        if open_mr_iids is not None and c.get("mr_iid") is not None:
+        if mrs and c.get("mr_iid") is not None:
             try:
-                if int(c["mr_iid"]) not in open_mr_iids:
+                if (c.get("project_path") or default_project, int(c["mr_iid"])) not in open_mrs:
                     continue
             except (TypeError, ValueError):
                 pass
@@ -301,12 +310,13 @@ def fetch_mr_review_comments(
             config=config,
             hostname=hostname,
         )
-        state = str(mr_info.get("state") or mr.get("state") or "opened") if isinstance(mr_info, dict) else "opened"
-        web_url = str((mr_info or {}).get("web_url") or mr.get("web_url") or "")
-        target = str((mr_info or {}).get("target_branch") or mr.get("target") or "")
-        updated_mrs.append(
-            {"iid": iid, "target": target, "web_url": web_url, "state": state}
-        )
+        if not isinstance(mr_info, dict) or not mr_info.get("state"):
+            raise MrWatchError(f"GitLab 未返回 !{iid} 的状态")
+        state = str(mr_info["state"])
+        web_url = str(mr_info.get("web_url") or mr.get("web_url") or "")
+        target = str(mr_info.get("target_branch") or mr.get("target") or "")
+        origin = {"project_path": project_path, "hostname": hostname, "repo_slot": mr.get("repo_slot", "")}
+        updated_mrs.append({**origin, "iid": iid, "target": target, "web_url": web_url, "state": state})
         if state != "opened":
             continue
 
@@ -322,7 +332,9 @@ def fetch_mr_review_comments(
                 config=config,
                 hostname=hostname,
             )
-            if not isinstance(page_items, list) or not page_items:
+            if not isinstance(page_items, list):
+                raise MrWatchError(f"GitLab 未返回 !{iid} 的讨论列表")
+            if not page_items:
                 break
             discussions.extend(page_items)
             if len(page_items) < 100:
@@ -366,6 +378,7 @@ def fetch_mr_review_comments(
                 line = pos.get("new_line") or pos.get("old_line")
                 new_comments.append(
                     {
+                        **origin,
                         "note_id": nid_int,
                         "discussion_id": disc_id,
                         "resolvable": True,
@@ -486,7 +499,8 @@ def format_mr_comments_brief(
             base = fp.rsplit("/", 1)[-1]
             loc = f"`{base}:{c['line']}` " if c.get("line") else f"`{base}` "
         author = str(c.get("author") or "审核人").strip()
-        lines.append(f"{idx}. {loc}（{author}）：{summary}")
+        repo = f"[{c['project_path']}!{c.get('mr_iid', '')}] " if c.get("project_path") else ""
+        lines.append(f"{idx}. {repo}{loc}（{author}）：{summary}")
 
     if len(comments) > max_items:
         lines.append(f"... 另有 {len(comments) - max_items} 条，请前往控制台查看完整清单")
@@ -690,27 +704,31 @@ def mark_watch_fixing_delivered(
     *,
     commit_sha: str = "",
     commit_title: str = "",
+    commits_by_slot: Optional[Dict[str, str]] = None,
     draft_replies: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """交付推送 MR 后，把本轮 fixing 状态的评论升级为 fixed_pending_reply 并预填回复草稿。"""
     new_watch = dict(watch or {})
     handled = [dict(c) for c in (new_watch.get("handled_comments") or [])]
-    sha_part = f"在提交 `{commit_sha}` 中" if commit_sha else ""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     replies_map = {str(k): str(v).strip() for k, v in (draft_replies or {}).items() if str(v or "").strip()}
     updated_cnt = 0
     for c in handled:
         if c.get("resolution_status") != "fixing":
             continue
+        if commits_by_slot is not None and c.get("repo_slot") not in commits_by_slot:
+            continue
+        sha = commits_by_slot[c["repo_slot"]] if commits_by_slot is not None else commit_sha
+        sha_part = f"在提交 `{sha}` 中" if sha else ""
         c["resolution_status"] = "fixed_pending_reply"
         c["delivered_at"] = now_str
-        if commit_sha:
-            c["fix_commit_sha"] = commit_sha
+        if sha:
+            c["fix_commit_sha"] = sha
         fresh_reply = replies_map.get(str(c.get("note_id") or ""), "")
         if fresh_reply:
             c["reply_draft"] = (
                 fresh_reply
-                if (not commit_sha or commit_sha in fresh_reply)
+                if (not sha or sha in fresh_reply)
                 else f"已{sha_part}修复：{fresh_reply}"
             )
         elif not str(c.get("reply_draft") or "").strip():
@@ -740,15 +758,20 @@ def format_mr_comments_for_fix(
         f"本次共聚合 {len(comments)} 条 GitLab MR 评审意见，请一次性核实并合并处理：",
         "",
     ]
+    # 超长批次按条分配正文篇幅，避免整段截断后排在末尾的仓库丢失。
+    body_limit = 16000 // max(1, len(comments))
     for idx, c in enumerate(comments, 1):
         loc = ""
         if c.get("file_path"):
             loc = f" `{c['file_path']}" + (f":{c['line']}" if c.get("line") else "") + "`"
-        mr_tag = f"!{c.get('mr_iid', '')}({c.get('mr_target', '')})"
+        mr_tag = f"{c.get('project_path') or ''}!{c.get('mr_iid', '')}({c.get('mr_target', '')})"
         nid_tag = f" [note_id:{c['note_id']}]" if c.get("note_id") is not None else ""
+        body = c.get("body", "").strip()
+        if len(body) > body_limit:
+            body = body[:body_limit] + "…（评论正文已截短）"
         lines.append(
             f"{idx}. [{mr_tag}]{nid_tag}{loc} **{c.get('author', '审核人')}** ({c.get('created_at', '')}):\n"
-            f"   {c.get('body', '').strip()}"
+            f"   {body}"
         )
         if include_triage and isinstance(c.get("triage"), dict):
             tr = c["triage"]
@@ -768,6 +791,7 @@ def init_mr_watch_state(
 ) -> Dict[str, Any]:
     prev = dict(existing or {})
     return {
+        **prev,
         "enabled": bool(mrs),
         "hostname": hostname or str(prev.get("hostname") or ""),
         "project_path": project_path or prev.get("project_path", ""),
@@ -785,6 +809,68 @@ def init_mr_watch_state(
         "product_qa_inquiry_id": prev.get("product_qa_inquiry_id"),
         "product_answers": str(prev.get("product_answers") or ""),
     }
+
+
+def watch_discovery_incomplete(task: Dict[str, Any], watch: Dict[str, Any]) -> bool:
+    """旧多仓监听可能只覆盖主仓。查过但没有开放 MR 的仓库也算已核对。"""
+    repos = get_task_bound_repos(task)
+    checked = set(watch.get("checked_slots") or [])
+    return len(repos) > 1 and any(b["repo_slot"] not in checked for b in repos)
+
+
+def discover_task_mrs(
+    task: Dict[str, Any], config: AppConfig, *, after_delivery: bool = False
+) -> Dict[str, Any]:
+    """交付后逐仓登记。轮询时补齐历史单和上轮发现失败的仓库，保留已有 MR 和评论。"""
+    prev = (task.get("extra_context") or {}).get("mr_watch") or {}
+    repos = get_task_bound_repos(task)
+    if not repos and task.get("repo_path"):
+        repos = [task]
+    if not after_delivery and prev.get("mrs") and not watch_discovery_incomplete(task, prev):
+        return {**prev, "error_message": ""}
+
+    primary = prev.get("project_path") or ""
+    host = prev.get("hostname") or ""
+    checked = set() if after_delivery else set(prev.get("checked_slots") or [])
+    errors = []
+    discovered = []
+    for i, repo in enumerate(repos):
+        slot = repo.get("repo_slot") or ""
+        if prev.get("mrs") and slot in checked:
+            continue
+        try:
+            project, mrs = discover_open_mrs(repo["repo_path"], repo.get("branch_name") or "", config)
+            if not project or not repo.get("branch_name"):
+                raise MrWatchError("缺少仓库地址或任务分支")
+            hostname = detect_gitlab_hostname(repo["repo_path"])
+            if i == 0:
+                primary, host = project, hostname
+            checked.add(slot)
+            for mr in mrs:
+                discovered.append({**mr, "hostname": hostname, "project_path": project, "repo_slot": slot})
+        except (MrWatchError, OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{repo.get('project') or slot} 发现 MR 失败：{exc}")
+
+    # 旧版所有无归属的记录均来自主仓，必须在加入同号协同仓 MR 前补齐。
+    def with_origin(row: Dict[str, Any]) -> Dict[str, Any]:
+        if row.get("project_path"):
+            return row
+        return {
+            **row, "project_path": prev.get("project_path") or primary,
+            "hostname": prev.get("hostname") or host, "repo_slot": task.get("repo_slot") or "",
+        }
+
+    old_mrs = [with_origin(m) for m in prev.get("mrs") or []]
+    merged = {(m["project_path"], m["iid"]): m for m in old_mrs + discovered}
+    watch = init_mr_watch_state(primary, list(merged.values()), existing=prev, hostname=host)
+    for key in ("pending_comments", "handled_comments"):
+        watch[key] = [with_origin(c) for c in watch[key]]
+    watch["checked_slots"] = sorted(checked)
+    watch["error_message"] = "；".join(errors)
+    watch["enabled"] = bool(merged or errors)
+    if not after_delivery and prev.get("enabled") is False and prev.get("mrs"):
+        watch["enabled"] = False
+    return watch
 
 
 class MrReviewPoller:
@@ -820,10 +906,12 @@ class MrReviewPoller:
                 if t.get("status") != "DELIVERED" or not t.get("repo_slot"):
                     continue
                 watch = (t.get("extra_context") or {}).get("mr_watch") or {}
+                if watch.get("error_message") or watch_discovery_incomplete(t, watch):
+                    continue
                 mrs = [m for m in (watch.get("mrs") or []) if isinstance(m, dict)]
                 if not mrs:
                     continue
-                if any(m.get("state") == "opened" for m in mrs):
+                if any(m.get("state") not in ("closed", "merged") for m in mrs):
                     continue
                 tid = int(t["id"])
                 is_busy = bool(self.runner and self.runner.is_running(tid))
@@ -880,49 +968,47 @@ class MrReviewPoller:
         if not task:
             raise MrWatchError(f"任务 #{task_id} 不存在")
         extra = dict(task.get("extra_context") or {})
-        watch = dict(extra.get("mr_watch") or {})
-        hostname = str(watch.get("hostname") or "") or (
+        watch = discover_task_mrs(task, self.config)
+        hostname = watch.get("hostname") or (
             detect_gitlab_hostname(task["repo_path"]) if task.get("repo_path") else ""
         )
-
-        # 若尚未登记 MR，尝试按分支自动发现
+        watch["hostname"] = hostname
+        watch["last_polled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if not watch.get("mrs"):
-            if not task.get("repo_path") or not task.get("branch_name"):
-                return {"new_count": 0, "mr_watch": watch, "auto_triggered": False}
-            proj, discovered = discover_open_mrs(
-                task["repo_path"], task["branch_name"], config=self.config
-            )
-            watch = init_mr_watch_state(
-                proj, discovered, existing=watch, hostname=hostname
-            )
-            if not watch.get("mrs"):
-                watch["last_polled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                extra["mr_watch"] = watch
-                self.db.update_task(task_id, extra_context=extra)
-                return {"new_count": 0, "mr_watch": watch, "auto_triggered": False}
-        elif hostname and not watch.get("hostname"):
-            watch["hostname"] = hostname
+            extra["mr_watch"] = watch
+            self.db.update_task(task_id, extra_context=extra)
+            return {"new_count": 0, "mr_watch": watch, "auto_triggered": False}
 
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self_user = self._get_self_username(hostname=hostname)
+        groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for mr in watch["mrs"]:
+            key = (mr.get("hostname") or hostname, mr.get("project_path") or watch["project_path"])
+            groups.setdefault(key, []).append(mr)
+        updated_mrs, new_comments = [], []
         resolved_nids: set[int] = set()
-        updated_mrs, new_comments = fetch_mr_review_comments(
-            watch["project_path"],
-            watch["mrs"],
-            self_username=self_user,
-            seen_note_ids=watch.get("seen_note_ids") or [],
-            config=self.config,
-            hostname=hostname,
-            resolved_note_ids_out=resolved_nids,
-        )
-        watch["mrs"] = updated_mrs
-        watch["last_polled_at"] = now_str
-        watch["error_message"] = ""
+        errors = [watch["error_message"]] if watch.get("error_message") else []
+        for (host, project), mrs in groups.items():
+            resolved: set[int] = set()
+            try:
+                fresh, comments = fetch_mr_review_comments(
+                    project, mrs,
+                    self_username=self._get_self_username(hostname=host),
+                    seen_note_ids=watch.get("seen_note_ids") or [],
+                    config=self.config, hostname=host, resolved_note_ids_out=resolved,
+                )
+            except (MrWatchError, OSError, subprocess.SubprocessError) as exc:
+                # 单仓查询未完成时，保留该仓上次完整快照，其他仓继续处理。
+                errors.append(f"{project} 拉取失败：{exc}")
+                updated_mrs.extend(mrs)
+                continue
+            updated_mrs.extend(fresh)
+            new_comments.extend(comments)
+            resolved_nids.update(resolved)
 
-        # 检查是否所有 MR 都已合并或关闭
-        open_mrs = [m for m in updated_mrs if m.get("state") == "opened"]
-        open_iids = {int(m["iid"]) for m in open_mrs if m.get("iid") is not None}
-        if not open_mrs:
+        new_comments.sort(key=lambda c: (c.get("created_at") or "", c["note_id"]))
+        watch["mrs"] = updated_mrs
+        watch["error_message"] = "；".join(errors)
+
+        if not errors and updated_mrs and all(m.get("state") in ("merged", "closed") for m in updated_mrs):
             was_enabled = bool(watch.get("enabled"))
             watch["enabled"] = False
             watch["waiting_quiet_sec"] = 0
@@ -939,7 +1025,7 @@ class MrReviewPoller:
                     update_kw["current_stage"] = "release"
             self.db.update_task(task_id, **update_kw)
 
-            states = ", ".join(f"!{m['iid']}({m['state']})" for m in updated_mrs)
+            states = ", ".join(f"{m.get('project_path', '')}!{m['iid']}({m['state']})" for m in updated_mrs)
             orig_slot = str(task.get("repo_slot") or "").strip()
             auto_rel = False
             rel_msg = ""
@@ -997,7 +1083,7 @@ class MrReviewPoller:
         seen = list(watch.get("seen_note_ids") or [])
         pending = filter_resolvable_review_comments(
             list(watch.get("pending_comments") or []),
-            open_mr_iids=open_iids,
+            watch=watch,
             resolved_note_ids=resolved_nids,
         )
         for c in new_comments:
@@ -1052,7 +1138,7 @@ class MrReviewPoller:
             return {"new_count": len(new_comments), "mr_watch": watch, "auto_triggered": False}
 
         # 未命中熔断：半自动模式打包发汇总提醒；自动模式等静默窗口满后一次性打包触发
-        if self.config.mr_watch.auto_fix and actionable_pending and not is_busy and task.get("status") == "DELIVERED":
+        if not errors and self.config.mr_watch.auto_fix and actionable_pending and not is_busy and task.get("status") == "DELIVERED":
             in_quiet, remain = is_within_quiet_window(
                 actionable_pending, self.config.mr_watch.quiet_window_sec
             )
@@ -1216,7 +1302,8 @@ class MrReviewPoller:
 
             api_res = {"replied": False, "reply_note_id": None, "resolved": False, "resolve_warn": ""}
             if reply_body or do_resolve:
-                if not project_path or not comment.get("mr_iid"):
+                target_project = comment.get("project_path") or project_path
+                if not target_project or not comment.get("mr_iid"):
                     results.append(
                         {
                             "note_id": nid,
@@ -1227,13 +1314,13 @@ class MrReviewPoller:
                     continue
                 try:
                     api_res = reply_mr_discussion(
-                        project_path,
+                        target_project,
                         int(comment["mr_iid"]),
                         str(comment.get("discussion_id") or ""),
                         reply_body,
                         resolve=do_resolve,
                         config=self.config,
-                        hostname=hostname,
+                        hostname=comment.get("hostname") or hostname,
                     )
                 except MrWatchError as exc:
                     results.append({"note_id": nid, "ok": False, "error": str(exc)})
@@ -1320,6 +1407,7 @@ class MrReviewPoller:
         task_id: int,
         *,
         commit_sha: str = "",
+        commits_by_slot: Optional[Dict[str, str]] = None,
         draft_replies: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """闸门 B 勾选授权后，在推送成功后自动将本轮已修评论与『建议不改』评论回复 GitLab 并标记 Resolved。"""
@@ -1335,22 +1423,29 @@ class MrReviewPoller:
             for k, v in (draft_replies or {}).items()
             if v is not None
         }
-        sha_part = f"在提交 `{commit_sha}` 中" if commit_sha else ""
         items: List[Dict[str, Any]] = []
 
         for c in watch.get("handled_comments") or []:
             if c.get("resolution_status") != "fixed_pending_reply" or c.get("note_id") is None:
                 continue
+            if commits_by_slot is not None and c.get("repo_slot") not in commits_by_slot:
+                continue
+            sha = c.get("fix_commit_sha") or (
+                commits_by_slot[c["repo_slot"]] if commits_by_slot is not None else commit_sha
+            )
+            sha_part = f"在提交 `{sha}` 中" if sha else ""
             nid = int(c["note_id"])
             key = str(nid)
             if key in replies_map:
                 raw = replies_map[key]
                 if not raw:
                     continue  # 用户在闸门 B 清空了该条文本则跳过不发
-                body = raw if (not commit_sha or commit_sha in raw) else f"已{sha_part}修复：{raw}"
+                body = raw
             else:
                 body = str(c.get("reply_draft") or f"已{sha_part}按评审意见修复，请复核。").strip()
             if body:
+                if sha and sha not in body:
+                    body = f"已{sha_part}修复：{body}"
                 items.append(
                     {
                         "note_id": nid,
@@ -1362,6 +1457,8 @@ class MrReviewPoller:
 
         for c in watch.get("pending_comments") or []:
             if c.get("note_id") is None:
+                continue
+            if commits_by_slot is not None and c.get("repo_slot") not in commits_by_slot:
                 continue
             tr = c.get("triage") if isinstance(c.get("triage"), dict) else {}
             if str(tr.get("decision") or "") != "wontfix":
