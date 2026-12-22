@@ -84,7 +84,8 @@ flowchart LR
   GA -.->|"并行协线程阶段 A (正常业务流程预造)"| SP["PREP_TEST_DATA\ndocs/selftest-data.md"]
   S3 -.->|"TEST_DATA_DELTA 非空则阶段 B 增量补造"| SP
 
-  S3 --> S4["5. BUILD_TEST\n全局 BUILD 锁编译与单测\n(EXIT=3 锁冲突 0 额度保护)"]
+  S3 -->|"PARTIAL 最多续做 2 轮"| S3
+  S3 -->|"COMPLETE"| S4["5. BUILD_TEST\n全局 BUILD 锁编译与单测\n(EXIT=3 锁冲突 0 额度保护)"]
   S4 -->|"真实编译单测失败自动修 ≤2 轮"| S3
   S4 --> S5["6. SELFTEST\nunit_only / auto_local(绿框高亮截图) / manual_local"]
   SP -.->|"限时汇合注入单号 (Soft-fail)"| S5
@@ -93,12 +94,12 @@ flowchart LR
   GM -->|"打回修复 (Fresh Context)"| S3
   GM -->|"确认通过"| S6
 
-  S5 -->|"unit_only / auto_local 通过"| S6["7. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
-  S6 -->|"命中 P0 / 需求缺失 / 越界阻断"| GR{{"🔍 审查决策\nWAIT_REVIEW_DECISION"}}
+  S5 -->|"unit_only / 自动自测有业务通过且打卡完毕"| S6["7. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
+  S6 -->|"结论不明 / NEEDS_FIX / 硬性阻断"| GR{{"🔍 审查决策\nWAIT_REVIEW_DECISION"}}
   GR -->|"按审查修复 (Fresh Context)"| S3
   GR -->|"确认忽略"| S7
 
-  S6 -->|"审查通过 (PASS)"| S7["8. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
+  S6 -->|"PASS / PASS_WITH_NOTES"| S7["8. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
   S7 --> GB{{"🛑 闸门 B\nWAIT_MR_APPROVAL\n交付证明 PoW + 逐文件勾选"}}
 
   GB -->|"批准交付"| S8["9. DELIVER\n执行 mr-create.sh\npush + 建 dev/master MR + 写禅道"]
@@ -111,6 +112,20 @@ flowchart LR
 ```
 
 ---
+
+### 2.1 完成度与返工
+
+- 方案和讨论提示覆盖撤销、并发与缓存、历史数据与模板、状态使用方。编码、定点修复、自测与审查最多内联 12,000 字方案。
+- 编码和修复报告在 `TEST_DATA_DELTA` 前写单行 `IMPL_STATUS: COMPLETE`、`IMPL_STATUS: PARTIAL | 缺项` 或 `IMPL_STATUS: BLOCKED | 原因`。
+  只有列明可继续实现的缺项才沿用分支和会话补齐，每轮仍检查预算。缺少标记、阻塞或两轮后仍未完成会停在编码阶段。
+- 方案审批可以确认测试库已就绪。自动自测发现 `sql/pending` 下的表结构变更时，要求先只读核对并打卡 `0.ddl`。人工自测会收到待核对清单。
+- 自动自测缺报告、缺打卡、打卡未结束或业务通过数为零时停在自测阶段。准备项 `0.x` 不计业务通过。
+  有业务通过且其余项已结束时可进入审查。交付证明对失败、跳过、缺失或过期的附件标黄，保留人工核对。
+- 断点续测保留通过项和明确排除项，预算、数据、环境等原因跳过的项目重新待测。
+  返工后重建打卡。仅当上轮通过且改动限于展示、文案或回填时，提示复测受影响场景并做一次主流程冒烟。
+  涉及库存、事务、状态流转、公共方法、表结构、SQL 或影响不明时完整回归。
+- 独立审查报告首行声明结论，末尾 `review-verdict` 代码块写入相同结论的 JSON。旧报告仍识别明确结论。
+  结论缺失、冲突、结构损坏或存在硬性阻断时，复用 `WAIT_REVIEW_DECISION` 等待人工处理。
 
 ## 3. 进程与线程运行模型（为什么重启 `./run.sh` 会中断运行中的任务？）
 
@@ -197,6 +212,7 @@ sequenceDiagram
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
 | `mt_pipeline/selftest_data_prep.py` | 后台测试数据并行准备协调器（与 `IMPLEMENT` + `BUILD_TEST` 并行）：阶段 A 按定稿方案走公共测试环境正常业务流程预造单据（数据库只读、不起本地 Java 服务、业务仓只读），阶段 B 在编码后 0 AI 额度解析 `TEST_DATA_DELTA` 按需增量补造，锁死外部三方 API 显式白名单门禁，进入 `SELFTEST` 前限时汇合软降级 |
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`，续测保护 `resuming` 防止 `init` 清空已通过项）与后台监控（失败/排查、超时未打卡控制群告警） |
+| `mt_pipeline/stage_results.py` | 解析编码完成度，识别待核对的表结构变更，核验自测打卡和本轮交付证据 |
 | `mt_pipeline/selftest_timeout.py` | 自测「按打卡续期」超时策略：连续 `selftest_idle_timeout_min` 分钟无打卡/报告落盘才终止（取代固定 1800s 硬顶），每满 `selftest_long_run_alert_min` 分钟控制群提醒一次 |
 | `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播、每轮提示词文件路径 |
 | `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |

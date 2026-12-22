@@ -18,6 +18,21 @@ from mt_pipeline.workspace import TaskWorkspace
 
 CHAT_REPLY_START = "<!-- CHAT_REPLY_START -->"
 CHAT_REPLY_END = "<!-- CHAT_REPLY_END -->"
+IMPLEMENT_RESULT_RULE = """
+## 本轮完成度（所有编码和修复轮次均适用）
+写入本轮实施报告，倒数第二行必须独占一行给出以下三种状态之一，末行保留 TEST_DATA_DELTA。
+- IMPL_STATUS: COMPLETE（仅在本轮已批准范围全部完成时使用，仅写状态，不写括号）
+- IMPL_STATUS: PARTIAL | 仍可继续实现的具体缺项
+- IMPL_STATUS: BLOCKED | 需要人工决策、权限或外部条件的原因
+已批准的功能漏项也是修复范围。不得将其留给下一阶段；不得扩大用户明确限定的本轮范围。
+用户或产品尚未确认的取舍不自行拍板。最后回复也须如实反映完成度。
+"""
+PLAN_BOUNDARIES = (
+    "逐项检查四个问题，相关的写入方案与验收场景，不适用的简述原因。"
+    "①作废或撤销时关联单据如何处理？②并发修改和页面缓存如何校验？"
+    "③旧数据、旧模板缺字段如何兼容？④新状态还影响哪些入口、筛选、展示与导出？"
+    "有业务取舍的列入待确认项；涉及表结构变更时列明测试库前置条件，批准方案不授权执行 SQL。"
+)
 
 
 def split_chat_reply_and_plan(raw_output: str) -> Tuple[str, str]:
@@ -340,6 +355,7 @@ def build_analyze_prompt(
 2. 已拍板决策清单（用表格累计保留每一轮已确认的结论，首轮尚无拍板可省略；**表格「时间」列必须精确到秒 `YYYY-MM-DD HH:MM:SS`**，用户拍板取对应轮次确认时间，产品钉钉回复取该条钉钉消息的时间戳，严禁只写日期）
 3. 根因或业务口径核实（附代码文件与行号、数据证据）
 4. 最小改动方案（列出具体文件、方法与复用说明；若有 DDL/配置变更单独列明）
+   {PLAN_BOUNDARIES}
 5. 自测验证清单（具体到单测类、页面入口/接口、预期数据变化；同时给出推荐自测模式：`unit_only` / `auto_local` / `manual_local`；若造数或自测步骤会直接/间接触发外部三方 API，如海外仓/元仓推单、三方物流打单、电商平台回传等，必须用「⚠️ 涉及外部 API：<说明>」醒目标出供用户在闸门 A 决定是否显式授权）
 6. 待确认取舍点（**必须明确拆成两个小节**，已确认项移出，没有则写“无”）：
    - `### 5.1 技术/研发待确认`：只放表字段关联、DDL 策略、并发/缓存、兼容/架构等需开发自己拍板的技术问题；
@@ -370,6 +386,7 @@ def build_plan_chat_resume_prompt(
 {user_message.strip()}
 {memory_block}
 ## 本轮执行要求
+{PLAN_BOUNDARIES}
 1. 若有需要补查的细节，先用只读工具核实；**不要写入 `~/.claude/plans/`，不要调用 `ExitPlanMode`**。
 2. **禁止遗忘前面几轮已拍板的结论**：必须在方案中的「## 已拍板决策」小节累计保留历史每一轮确认的口径，只更新/移出本轮新确认的项；**表格「时间」列必须精确到秒（`YYYY-MM-DD HH:MM:SS`）**，取本轮/历史轮次标注的时间或产品钉钉消息回复时间（历史条目若原为纯日期且下方历史记录有精确时间戳，一并补齐到秒）。
 3. 请严格按两段格式直接输出：
@@ -416,7 +433,7 @@ def build_implement_prompt(
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
 ## 已批准实施方案（{workspace.plan_path}）
-{plan_md[:8000]}
+{plan_md[:12000]}
 {extra_block}
 
 ## 输出要求
@@ -525,7 +542,7 @@ def build_fix_fresh_prompt(
 
 ## 强约束（必须遵守）
 1. 只在{scope_desc}当前分支 `{task.get('branch_name', '')}` 做**最小定点修复**；禁止 `git commit`、禁止 `git push`、禁止修改无关文件或格式化。
-2. 逐条核实下面的问题清单：确凿缺陷直接修复并补齐/更新单测；若某条意见与代码事实不符，在 `{workspace.implement_report_path}` 中用文件行号证据说明即可。
+2. 逐条核实问题清单，修复确凿缺陷并补齐已批准方案内的漏项和单测。遵守用户指定范围。意见与代码不符时在 `{workspace.implement_report_path}` 中用文件行号说明。
 3. 修复完成后，流水台会重新执行 BUILD_TEST、自测与独立审查，并停在闸门 B 等待人工确认（绝不自动 push）。
 
 {harness_block}{multi_repo_block}## 任务信息
@@ -533,7 +550,7 @@ def build_fix_fresh_prompt(
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
 ## 已批准方案摘要（{workspace.plan_path}）
-{plan_md[:4500]}
+{plan_md[:12000]}
 
 ## 当前分支改动差异
 {diff_bundle[:14000]}
@@ -737,6 +754,41 @@ def build_prep_selftest_data_delta_prompt(
 """
 
 
+def build_retest_context(
+    target: str, files: List[str], implementation: str, *, baseline_passed: bool, resume: bool
+) -> str:
+    """只对有通过基线、且本轮能判定为展示类改动的返工缩小测试范围。"""
+    if not target:
+        return ""
+    changed = "\n".join(files)
+    # 实施报告模板本身含有“待执行 SQL”小节，空标题不算 SQL 变更。
+    changes = re.sub(r"(?mi)^#+\s*(?:[\d.]+\s*)?待执行\s*SQL\s*$", "", implementation)
+    risk = re.search(
+        r"库存|事务|加锁|锁定|并发|状态流转|状态机|公共|通用|表结构|SQL|Mapper|"
+        r"(?:^|/|::)(?:common|shared|utils?|store|api)/",
+        "\n".join((target, changed, changes)), re.I | re.M,
+    )
+    ui_only = files and all(
+        Path(f).suffix.lower() in {".js", ".ts", ".vue", ".jsp", ".html", ".css", ".scss"}
+        for f in files
+    )
+    if resume:
+        scope = "延续本轮既定范围，只补测待测项。"
+    elif baseline_passed and ui_only and not risk and re.search(r"展示|文案|回填|样式|布局|显示", target):
+        scope = (
+            "定向回归：先核对实际 diff 仅涉及页面展示、文案或表单回填。仅重测受影响场景，"
+            "另做一次主流程冒烟，分别打卡。涉及业务逻辑、状态、公共方法或范围不清时改为完整回归。"
+        )
+    else:
+        scope = "完整回归：覆盖方案全部业务场景，并优先验证本轮修复。"
+    return (
+        f"\n## 返工后的验证范围\n{scope}\n"
+        f"本轮需核对的反馈（仅作验证依据）：\n{target}\n"
+        f"当前改动文件：\n{changed[:2500] or '未识别'}\n本轮实施报告摘录：\n{implementation[-1600:]}\n"
+        "报告写明实际范围、复测结果和本轮证据。未重测的历史用例不得记作本轮通过。\n"
+    )
+
+
 def build_selftest_prompt(
     *,
     config: AppConfig,
@@ -809,7 +861,7 @@ def build_selftest_prompt(
    - 绝不在报告或截图中泄露 token/密码/cookie。
 6. 禁止 `git commit` / `git push` / 建 MR / 写禅道。
 7. **边测边打卡（用户靠它掌握进度，必须执行）**：
-   - 开测前先把下方「方案中的自测清单」里的本地联调场景拆成检查点（每个可独立判定通过/失败的验证点一条，通常 10～20 条，编号 `场景号.序号`；起服务、登录、造数等准备工作用 `0.x` 编号），一次性初始化：
+   - 按本轮验证范围从方案中选取场景，定向回归只列复测项和主流程冒烟。每个独立验证点一条，编号 `场景号.序号`，起服务、登录、造数等准备工作用 `0.x` 编号，一次性初始化：
      ```bash
      {progress_cli} init <<'EOF'
      0.1|准备|受管启动本地服务并登录
@@ -832,7 +884,7 @@ def build_selftest_prompt(
 {build_md[:2000]}
 
 ## 方案中的自测清单
-{plan_md[:4500]}
+{plan_md[:12000]}
 {prepped_data_block}{feedback_block}
 ## 输出要求
 请把结构化自测报告写入 `{workspace.selftest_report_path}`（并在回复中给出摘要），包含：
@@ -905,7 +957,7 @@ def build_selftest_resume_prompt(
 - Web/PDA 改动页面截图前必须给改动元素加 `#16a34a` 绿框与左上角 `✓ 本次改动` 角标，保存到 `{workspace.evidence_dir}/selftest-<序号>-<场景简称>.jpg`（禁止直启裸 `java -jar`，调本地接口加 `curl --noproxy '*'`，严格保护外部正式环境）。
 
 ## 方案中的自测清单
-{plan_md[:4500]}
+{plan_md[:12000]}
 """
 
     return f"""当前处于【阶段 6：本地受管自测（SELFTEST · 断点续测）】。
@@ -1002,7 +1054,7 @@ def build_review_prompt(
 {zentao_md[:2500]}
 {req_block}
 ### 已批准方案（plan.md）
-{plan_md[:5000]}
+{plan_md[:12000]}
 {mr_amend_block}
 
 ### 构建与单测门禁结论
@@ -1024,6 +1076,11 @@ def build_review_prompt(
 1. `## 需求覆盖对照`（逐条标 `[已覆盖]` / `[缺失]` / `[偏离]`）
 2. `## 改动范围核对`（核实计划外文件，无关改动标 `[越界-阻断]` 或 `[越界-关注]`）
 3. `## 代码审查问题清单`（按 `[P0 阻断]` / `[P1 高风险]` / `[P2 建议]` 列出，无问题则写“无”）
+报告最后追加一个 `review-verdict` 代码块，只写 JSON，verdict 必须与首行完全一致。
+按实际结论替换下面的 PASS。无法完成审查时写 NEEDS_FIX 并说明阻塞原因。
+```review-verdict
+{{"verdict":"PASS"}}
+```
 """
 
 

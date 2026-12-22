@@ -1769,6 +1769,10 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
             <input type="text" id="gateATestCmd" value="${esc(t.test_command || '')}" placeholder="例：mvn -pl trade-module/trade-logistics -am test -Dtest=LogisticMappingTest" />
           </div>
         </div>
+        <label style="display:block;margin-bottom:8px;font-size:12px;">
+          <input type="checkbox" id="gateATestSchemaReady" />
+          已确认方案涉及的测试库表结构已就绪（可选，自动自测前仍会只读核对，不授权执行变更）
+        </label>
         <div style="margin-bottom:8px;padding:7px 10px;border:1px dashed var(--border);border-radius:6px;background:rgba(245,158,11,0.06);">
           <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;">
             <input type="checkbox" id="gateAAllowExtApi" ${(t.extra_context?.allow_external_api && t.extra_context?.external_api_whitelist) ? 'checked' : ''} onchange="const box=document.getElementById('gateAExtApiBox');if(box)box.style.display=this.checked?'block':'none';" />
@@ -4647,6 +4651,7 @@ async function approvePlan(taskId) {
     return;
   }
   const allow_external_api = Boolean(document.getElementById('gateAAllowExtApi')?.checked);
+  const test_schema_ready = Boolean(document.getElementById('gateATestSchemaReady')?.checked);
   const external_api_whitelist = (document.getElementById('gateAExtApiWhitelist')?.value || '').trim();
   if (allow_external_api && !external_api_whitelist) {
     alert('开启外部三方 API 授权时，必须填写具体允许的外部接口/动作白名单范围');
@@ -4664,6 +4669,7 @@ async function approvePlan(taskId) {
         implement_engine,
         implement_model,
         target_projects,
+        test_schema_ready,
         allow_external_api,
         external_api_whitelist: allow_external_api ? external_api_whitelist : '',
       }),

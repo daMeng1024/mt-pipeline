@@ -793,6 +793,7 @@ def _run_mock_stage(
             f"- 分支：`{branch}`\n"
             f"- 修改文件：`{marker_label}`（共 {len(written_markers)} 仓）\n"
             f"- 会话：`{mock_sid}`\n"
+            "IMPL_STATUS: COMPLETE\n"
             f"TEST_DATA_DELTA: {delta_line}\n"
         )
         workspace.write_text(workspace.implement_report_path, report)
@@ -832,6 +833,10 @@ def _run_mock_stage(
         workspace.write_text(workspace.selftest_data_path, data_doc)
 
     elif stage == "selftest":
+        from mt_pipeline.selftest_progress import init_progress, set_item
+
+        init_progress(workspace.selftest_progress_path, [{"id": "1.1", "title": "主流程"}])
+        set_item(workspace.selftest_progress_path, "1.1", "pass", "traceUUID=MOCK-TRACE-001")
         report = (
             f"# 自测报告（#{zentao_id}）\n\n"
             f"- 环境：本地受管服务（`http://localhost:18051/lms/login.html`）\n"
@@ -848,6 +853,7 @@ def _run_mock_stage(
             "- 审查引擎：`mock`\n"
             "- 结论：`PASS`（未发现阻断性缺陷 P0/P1）\n"
             "- 检查项：事务边界、并发锁、SQL 规范、空指针与最小改动均符合要求。\n"
+            '```review-verdict\n{"verdict":"PASS"}\n```\n'
         )
         workspace.write_text(workspace.review_report_path, report)
         out = "[mock] 独立审查通过"

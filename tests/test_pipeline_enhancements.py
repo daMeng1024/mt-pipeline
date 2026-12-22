@@ -134,6 +134,9 @@ def test_project_harness_prompt_and_proof_of_work(tmp_path: Path) -> None:
 
     ws = TaskWorkspace.ensure(tmp_path / "ws", zentao_id="9001", title="测试PoW", project="trade_cloud")
     ws.write_text(ws.build_test_report_path, "# 报告\n- 结论：**PASS 通过**\n")
+    from mt_pipeline.selftest_progress import set_item
+
+    set_item(ws.selftest_progress_path, "1.1", "pass", "traceUUID=ABC-123")
     ws.write_text(ws.selftest_report_path, "# 自测\n- 验证通过 traceUUID=ABC-123\n")
     ws.write_text(ws.review_report_path, "PASS\n\n无阻断问题\n")
     ws.write_text(

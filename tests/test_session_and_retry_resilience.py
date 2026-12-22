@@ -371,7 +371,7 @@ def test_mr_fix_failure_preserves_fix_prompt_on_stage_retry_and_clears_after_suc
                 log_path="",
                 error_summary='error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF',
             )
-        ws.write_text(ws.implement_report_path, "# 修复报告\n\n- 已修复 MR 评审意见 #101\n")
+        ws.write_text(ws.implement_report_path, "# 修复报告\n\n- 已修复 MR 评审意见 #101\nIMPL_STATUS: COMPLETE\n")
         return EngineResult(
             exit_code=0,
             output_text="已修复 MR 评审意见 #101",
@@ -487,7 +487,7 @@ def test_retry_implement_after_build_test_failure_auto_attaches_build_error_tail
 
     def fake_impl_run(*args: Any, **kwargs: Any) -> EngineResult:
         seen_calls.append((kwargs.get("resume_session_id"), str(kwargs.get("prompt") or "")))
-        ws.write_text(ws.implement_report_path, "# 编码修复报告\n- 已加 L 后缀修复 Long 类型\n")
+        ws.write_text(ws.implement_report_path, "# 编码修复报告\n- 已加 L 后缀修复 Long 类型\nIMPL_STATUS: COMPLETE\n")
         return EngineResult(
             exit_code=0,
             output_text="已修复",
@@ -515,3 +515,115 @@ def test_retry_implement_after_build_test_failure_auto_attaches_build_error_tail
     assert len(seen_calls) == 2
     assert seen_calls[1][0] == "claude-sid-1"
     assert err_line in seen_calls[1][1]
+
+
+@pytest.fixture
+def rework_runner(tmp_path, monkeypatch):
+    db, runner, ws, task = _make_runner(tmp_path, tmp_path / "repo")
+    for cfg in runner.config.engines.values():
+        cfg.engine = "mock"
+    runner.config.pipeline.parallel_prep_test_data = False
+    monkeypatch.setattr(runner_mod, "stop_task_local_services", lambda *a, **kw: [])
+    monkeypatch.setattr(runner, "_stage_build_test_with_autofix", lambda tid: None)
+    return db, runner, ws, task["id"]
+
+
+def _mock_result(text):
+    return EngineResult(exit_code=0, output_text=text, command_display="mock", log_path="", session_id="mock-op")
+
+
+@pytest.mark.parametrize(("marker", "rounds"), [
+    ("IMPL_STATUS: PARTIAL | 尚缺导出", 3),
+    ("IMPL_STATUS: BLOCKED | 等待业务确认", 1),
+    ("只有摘要，没有完成度", 1),
+])
+def test_incomplete_implementation_never_enters_build(rework_runner, monkeypatch, marker, rounds):
+    db, runner, ws, tid = rework_runner
+    ws.write_text(ws.implement_report_path, "IMPL_STATUS: COMPLETE")
+    calls = []
+
+    def engine(cfg, **kw):
+        calls.append((kw["stage"], kw["resume_session_id"]))
+        return _mock_result(marker + "\nTEST_DATA_DELTA: NONE")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    runner._run_mr_comments_fix(tid, comments_text="修复导出", note_ids=[11], extra_note="", fresh_session=True)
+    task = db.get_task(tid)
+    assert task["status"] == "FAILED" and task["current_stage"] == "implement"
+    assert calls == [("implement", None)] + [("implement", "mock-op")] * (rounds - 1)
+    assert all(r["status"] == "FAILED" for r in db.list_step_runs(tid))
+
+
+def test_partial_completion_then_ui_retest_and_missing_verdict(rework_runner, monkeypatch):
+    from mt_pipeline.selftest_progress import load_progress, set_item
+
+    db, runner, ws, tid = rework_runner
+    ws.write_text(ws.plan_path, "方案" * 4700 + "后段验收场景")
+    ws.write_text(ws.selftest_report_path, "上轮主流程 traceUUID=baseline")
+    set_item(ws.selftest_progress_path, "1.1", "pass")
+    calls = []
+
+    def engine(cfg, **kw):
+        stage = kw["stage"]
+        calls.append(stage)
+        if stage == "implement":
+            assert "IMPL_STATUS" in kw["prompt"]
+            if len(calls) == 1:
+                assert "后段验收场景" in kw["prompt"]
+                return _mock_result("IMPL_STATUS: PARTIAL | 还有一处提示")
+            assert kw["resume_session_id"] == "mock-op"
+            assert "还有一处提示" in kw["prompt"]
+            (kw["cwd"] / "order.js").write_text("const title = '确认';\n")
+            return _mock_result("已修改提示\nIMPL_STATUS: COMPLETE\nTEST_DATA_DELTA: NONE")
+        if stage == "selftest":
+            assert "修复表单回填文案" in kw["prompt"] and "定向回归：" in kw["prompt"]
+            assert "一次主流程冒烟" in kw["prompt"] and "后段验收场景" in kw["prompt"]
+            assert load_progress(ws.selftest_progress_path) is None
+            set_item(ws.selftest_progress_path, "1.1", "pass", "表单已回填")
+            set_item(ws.selftest_progress_path, "2.1", "pass", "主流程冒烟")
+            return _mock_result("复测通过 traceUUID=ui-test")
+        assert stage == "review" and "review-verdict" in kw["prompt"] and "后段验收场景" in kw["prompt"]
+        return _mock_result("工具受限，未完成审查")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    runner._run_mr_comments_fix(tid, comments_text="修复表单回填文案", note_ids=[5], extra_note="", fresh_session=True)
+    assert db.get_task(tid)["status"] == "WAIT_REVIEW_DECISION", db.get_task(tid)["error_message"]
+    assert calls == ["implement", "implement", "selftest", "review"]
+
+
+def test_no_review_when_all_business_checks_skipped(rework_runner, monkeypatch):
+    from mt_pipeline.selftest_progress import set_item
+
+    db, runner, ws, tid = rework_runner
+    calls = []
+
+    def engine(cfg, **kw):
+        calls.append(kw["stage"])
+        set_item(ws.selftest_progress_path, "0.1", "pass", "登录成功")
+        set_item(ws.selftest_progress_path, "1.1", "skip", "预算不足")
+        return _mock_result("登录 HTTP 200，其余跳过")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    runner.retry_from_stage(tid, stage="selftest", sync=True)
+    assert calls == ["selftest"]
+    assert db.get_task(tid)["status"] == "FAILED"
+    assert db.get_task(tid)["current_stage"] == "selftest"
+    assert db.list_step_runs(tid)[0]["status"] == "FAILED"
+
+
+def test_schema_acknowledgement_does_not_bypass_readonly_check(rework_runner, monkeypatch):
+    from mt_pipeline.selftest_progress import set_item
+
+    db, runner, ws, tid = rework_runner
+    db.mutate_extra_context(tid, lambda extra: extra.update(test_schema_ready=True))
+    (ws.sql_pending_dir / "feature.sql").write_text("ALTER TABLE t ADD code VARCHAR(16);")
+
+    def engine(cfg, **kw):
+        assert "审批时已确认" in kw["prompt"] and "feature.sql" in kw["prompt"]
+        assert "0.ddl" in kw["prompt"] and "不执行变更" in kw["prompt"]
+        set_item(ws.selftest_progress_path, "1.1", "pass")
+        return _mock_result("HTTP 200")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    with pytest.raises(RuntimeError, match="测试库表结构尚未核实"):
+        runner._stage_selftest(tid)

@@ -53,6 +53,8 @@ def load_progress(path: Path | str) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return None
+    if any(not isinstance(it, dict) or not it.get("id") for it in data["items"]):
+        return None
     return data
 
 
@@ -152,21 +154,45 @@ def init_progress(
     return data
 
 
-def prepare_resume_progress(path: Path | str) -> Optional[Dict[str, Any]]:
-    """为续聊重跑准备进度文件：保留 `pass`/`skip` 项，将未完成/失败项重置为 `todo` 并加续测保护标记。
+def _keep_on_resume(item: Dict[str, Any]) -> bool:
+    if item.get("id") == "0.ddl":
+        return False
+    if item.get("status") == "pass":
+        return True
+    if item.get("status") != "skip":
+        return False
+    # 仅保留明确不适用或超出授权范围的场景。预算、环境、数据不足均应重新验证。
+    reason = str(item.get("note") or "")
+    return any(tag in reason for tag in ("不适用", "超出范围", "未授权", "三方边界", "白名单外", "明确排除"))
 
-    若文件不存在或没有任何已通过/跳过的检查点，返回 None（按全新自测处理）。
+
+def prepare_resume_progress(
+    path: Path | str, *, implementation: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """保留已通过和明确排除项，把可重试的跳过项、未完成项和失败项恢复为待测。
+
+    若文件不存在或没有任何已结束的检查点，返回 None（按全新自测处理）。
     """
     data = load_progress(path)
     if not data or not data.get("items"):
         return None
-    kept_cnt = sum(1 for it in data["items"] if it.get("status") in ("pass", "skip"))
-    if kept_cnt == 0:
+    # 只核对了环境就被阻断时还没有业务清单，下一轮需重新规划。
+    if not any(not str(it["id"]).startswith("0.") for it in data["items"]):
+        return None
+    if implementation and implementation.exists():
+        try:
+            started = datetime.strptime(data["started_at"], TS_FMT).timestamp()
+        except (TypeError, KeyError, ValueError):
+            return None
+        if implementation.stat().st_mtime >= started + 1:
+            return None
+    if not any(it.get("status") in ("pass", "skip", "fail") for it in data["items"]):
         return None
     now = _now_str()
     for it in data["items"]:
-        if it.get("status") not in ("pass", "skip"):
+        if not _keep_on_resume(it):
             it["status"] = "todo"
+            it["evidence"] = []
             it["started_at"] = ""
             it["updated_at"] = now
     data["resuming"] = True
