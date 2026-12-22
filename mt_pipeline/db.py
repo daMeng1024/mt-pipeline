@@ -494,6 +494,15 @@ class Database:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._hydrate_task(row) if row else None
 
+    def latest_task_for_release(self, zentao_id: str) -> Optional[Dict[str, Any]]:
+        # 不受控制台列表分页限制，旧任务按单号上线时也要检查验收。
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE zentao_id = ? AND status != 'CANCELLED' ORDER BY id DESC LIMIT 1",
+                (zentao_id,),
+            ).fetchone()
+            return self._hydrate_task(row) if row else None
+
     def list_tasks(self, limit: int = 100) -> List[Dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -695,6 +704,14 @@ class Database:
                     now,
                 ),
             )
+
+    def latest_acceptance_note(self, task_id: int) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM task_events WHERE task_id = ? AND event_type = 'ACCEPTANCE_NOTE' "
+                "ORDER BY id DESC LIMIT 1", (task_id,),
+            ).fetchone()
+            return json.loads(row["payload_json"]) if row else None
 
     def list_events(self, task_id: int, limit: int = 100) -> List[Dict[str, Any]]:
         with self.connect() as conn:

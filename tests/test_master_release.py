@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import pytest
 from fastapi.testclient import TestClient
 
 from mt_pipeline.app import create_app
@@ -602,7 +603,7 @@ def test_release_skips_odc_submission_when_sql_already_executed_in_prod(
 def test_task_10th_release_stage_artifacts_step_runs_and_status_labels(
     tmp_path: Path,
 ) -> None:
-    """验证第 10 阶段(10.上线 / release)的状态细分推导、master-release.md 落盘、step_runs 轨迹与全文阅读页。"""
+    """验证第 11 阶段(11.上线 / release)的状态细分推导、master-release.md 落盘、step_runs 轨迹与全文阅读页。"""
     from mt_pipeline.master_release import derive_task_release_status
     from mt_pipeline.workspace import TaskWorkspace
 
@@ -661,7 +662,7 @@ def test_task_10th_release_stage_artifacts_step_runs_and_status_labels(
         "已交付·待修1条评论",
     )
 
-    # 3. 通过 API 先只读预检、再正式执行 10.上线
+    # 3. 通过 API 先只读预检、再正式执行 11.上线
     app = create_app(cfg)
     fake_gl = _FakeGitLab(
         cfg,
@@ -709,7 +710,7 @@ def test_task_10th_release_stage_artifacts_step_runs_and_status_labels(
     # 全文阅读页 /api/tasks/{tid}/docs/master_release 可直接打开
     doc_resp = client.get(f"/api/tasks/{tid}/docs/master_release")
     assert doc_resp.status_code == 200
-    assert "10.上线与 ODC 工单报告" in doc_resp.text
+    assert "11.上线与 ODC 工单报告" in doc_resp.text
 
     # 4. 当 Master MR 合并后，状态自动推导为 已上线
     extra_merged = dict(db.get_task(tid)["extra_context"])  # type: ignore[index]
@@ -719,3 +720,102 @@ def test_task_10th_release_stage_artifacts_step_runs_and_status_labels(
     matched = next(x for x in tasks_list if x["id"] == tid)
     assert matched["release_phase"] == "merged"
     assert matched["release_label"] == "已上线"
+
+
+@pytest.mark.parametrize("odc_blocked", [False, True])
+def test_confirm_acceptance_note_before_odc_and_mr(tmp_path, monkeypatch, odc_blocked):
+    from mt_pipeline import acceptance_confirmation as confirm
+    from mt_pipeline.workspace import TaskWorkspace
+    import hashlib
+
+    cfg, _, _ = _make_test_env(tmp_path)
+    cfg.product_qa.enabled = False
+    cfg.notifications.enabled = False
+    cfg.paths.zentao_api_script = str(tmp_path / "zentao_api.py")
+    Path(cfg.paths.zentao_api_script).touch()
+    cfg.master_release.project_assignees = {}
+    cfg.odc.enabled = not odc_blocked
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    client = TestClient(app)
+    task = ctx.db.create_task(zentao_id="19053", item_type="task", zentao_url="", title="确认验收", project="trade")
+    tid = task["id"]
+    ws = TaskWorkspace(tmp_path, tmp_path / "task")
+    ctx.db.update_task(tid, status="DELIVERED", current_stage="deliver", workspace_dir=str(ws.dir))
+    rid = ctx.db.create_step_run(task_id=tid, stage="acceptance", engine="claude")
+    ctx.db.finish_step_run(rid, status="SUCCESS", exit_code=0)
+    ws.write_text(ws.acceptance_path, f"# 测试环境验收 · 第 {rid} 次执行\n\n验收结论：通过\n核对通过\n【相关SQL】\n{{{{file:/etc/hosts}}}}\n")
+    actions = [{"action": "commented", "comment": "【相关SQL】\n用途：角色配置\nINSERT INTO sys_role (name) VALUES ('视频专员');\n"}]
+    order = []
+    fake_gl = _FakeGitLab(cfg, mr_data={
+        "iid": 44, "state": "opened", "title": "Draft: feat(#19053): 验收", "draft": True,
+        "source_branch": "feature/dev/task-19053", "web_url": "https://example.invalid/44",
+        "has_conflicts": False, "merge_status": "can_be_merged", "assignees": [],
+    })
+    fake_odc = _FakeOdc()
+    update = fake_gl.update_mr
+    submit = fake_odc.submit_sql_plan
+
+    def update_mr(*args, **kwargs):
+        order.append("mr")
+        return update(*args, **kwargs)
+
+    def submit_odc(*args, **kwargs):
+        order.append("odc")
+        return submit(*args, **kwargs)
+
+    def send(config, env, mode, **payload):
+        if mode == "verify":
+            assert payload == {"file_id": "42", "digest": view["attachment"]["sha256"]}
+            order.append("download")
+            return True
+        assert mode == "send" and payload["target"] == "task-19053"
+        path = Path(payload["path"])
+        assert path.name == f"acceptance-{rid}.md"
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == view["attachment"]["sha256"]
+        assert path.read_text() == view["attachment"]["content"] and "/etc/hosts" not in path.read_text()
+        assert view["attachment"]["redacted"]
+        note = confirm.summary_html(payload["note"])
+        assert note == view["note_html"] and "<li>核对通过</li>" in note and "{{file:" not in note
+        order.append("note")
+        actions.append({"action": "commented", "comment": note +
+                        f'<p>完整验收报告：<a href="/zentao/file-download-42.html">{path.name}</a></p>'})
+        return True
+
+    fake_gl.update_mr = update_mr
+    fake_odc.submit_sql_plan = submit_odc
+    ctx.master_release.gitlab = fake_gl
+    ctx.master_release._odc_client_factory = lambda: fake_odc
+    ctx.master_release._row_counter = lambda *a: 50
+    ctx.master_release._prod_query = None
+    ctx.master_release._zentao_fetcher = lambda *a, **k: {"actions": actions}
+    monkeypatch.setattr("mt_pipeline.master_release.acceptance_mode", lambda *_: "required")
+    monkeypatch.setattr(confirm, "_build_deliver_env", lambda _: {
+        "ZENTAO_URL": "https://example.invalid/zentao", "ZENTAO_ACCOUNT": "dummy", "ZENTAO_PASSWORD": "dummy"})
+    monkeypatch.setattr(confirm, "_zentao", send)
+    path = f"/api/tasks/{tid}/acceptance/confirm"
+    view = client.get(f"/api/tasks/{tid}").json()["acceptance_confirmation"]
+    assert view["status"] == "pending"
+    payload = {"run_id": rid, "confirmed": True, "report_hash": view["report_hash"]}
+    assert client.post(path, json=payload).status_code == 409
+    assert client.post(path, json={**payload, "attachment_hash": "0"*64}).status_code == 409
+    payload["attachment_hash"] = view["attachment"]["sha256"]
+    assert client.post(path, json={**payload, "confirmed": False}).status_code == 409
+    assert client.post(path, json={**payload, "report_hash": "0"*64}).status_code == 409
+    assert client.post(path, json={**payload, "run_id": rid+1}).status_code == 409
+    assert not ctx.master_release.execute_release(zentao_id="19053", trigger_source="通知群").ok
+    assert order == []
+    assert client.post(path, json=payload).status_code == 202
+    ctx.runner.wait_for_idle(tid, 5)
+    if odc_blocked:
+        assert order == ["note", "download"] and fake_gl.mr_data["draft"]
+        assert client.post(path, json=payload).status_code == 409
+        cfg.odc.enabled = True
+        assert ctx.master_release.execute_release(zentao_id="19053").ok
+    assert order == ["note", "download", "odc", "mr"]
+    assert fake_gl.update_calls == [{"title": "feat(#19053): 验收", "assignee_ids": [16]}]
+    assert client.get(f"/api/tasks/{tid}").json()["acceptance_confirmation"]["status"] == "sent"
+    assert client.post(path, json=payload).status_code == 409
+    assert ctx.master_release.execute_release(zentao_id="19053").ok
+    assert order.count("note") == 1
+    assert order.count("odc") == 1

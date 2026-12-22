@@ -30,6 +30,10 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from mt_pipeline.acceptance import AcceptanceRequest
+from mt_pipeline.acceptance_confirmation import (
+    ConfirmAcceptanceRequest, confirmation_view, current_confirmation, validate_confirmation,
+)
+from mt_pipeline.acceptance_policy import acceptance_mode, acceptance_passed
 from mt_pipeline.config import AppConfig, load_config
 from mt_pipeline.cron_admin import CronAdmin, build_cron_router
 from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
@@ -295,6 +299,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 "cron_admin": ctx.config.cron_admin.enabled,
                 "memory_web": ctx.config.memory_web.enabled,
                 "master_release": True,
+                "acceptance_preview": True,
             },
         }
 
@@ -806,6 +811,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "plan_chat_fresh_hint": plan_chat_session["fresh_hint"],
             "changed_files": changed_files,
             "step_runs": step_runs,
+            "acceptance_passed": acceptance_passed(step_runs),
+            "acceptance_confirmation": confirmation_view(
+                ctx.db, task, step_runs, artifacts.get("acceptance_md") or ""
+            ),
             "events": ctx.db.list_events(task_id, limit=80),
             "messages": messages,
             "takeover_commands": takeover_commands,
@@ -1492,7 +1501,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "implement": (ws.implement_report_path, "编码实现报告 (implement-report.md)"),
             "mr_draft": (ws.mr_draft_md_path, "MR 交付草稿 (mr-draft.md)"),
             "mr_triage": (ws.mr_triage_path, "MR 评审核实报告 (mr-triage.md)"),
-            "master_release": (ws.master_release_md_path, "10.上线与 ODC 工单报告 (master-release.md)"),
+            "master_release": (ws.master_release_md_path, "11.上线与 ODC 工单报告 (master-release.md)"),
             "zentao": (ws.zentao_md_path, "禅道原文 (zentao.md)"),
         }
         entry = doc_map.get(kind)
@@ -2232,6 +2241,43 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         except MasterReleaseError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    @app.get("/api/tasks/{task_id}/acceptance/policy")
+    def get_acceptance_policy(task_id: int) -> Dict[str, str]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if derive_task_release_status(task)[0] == "merged":
+            return {"mode": "completed"}
+        if task["status"] != TaskStatus.DELIVERED.value:
+            return {"mode": "pending"}
+        return {"mode": acceptance_mode(ctx.config, str(task["zentao_id"]))}
+
+    @app.get("/api/tasks/{task_id}/acceptance/{run_id}/preview")
+    def acceptance_preview(task_id: int, run_id: int) -> Response:
+        frame = ctx.runner.acceptance_previews.get((task_id, run_id))
+        if frame is None:
+            raise HTTPException(status_code=404, detail="当前验收没有实时画面")
+        headers = {"Cache-Control": "private, no-store", "Cross-Origin-Resource-Policy": "same-origin"}
+        try:
+            data = frame.read_bytes()
+        except FileNotFoundError:
+            return Response(status_code=204, headers=headers)
+        return Response(data, media_type="image/jpeg", headers=headers)
+
+    @app.post("/api/tasks/{task_id}/acceptance/confirm", status_code=202)
+    def confirm_acceptance(task_id: int, req: ConfirmAcceptanceRequest) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if derive_task_release_status(task)[0] == "merged":
+            raise HTTPException(status_code=409, detail="任务已上线完结")
+        try:
+            validate_confirmation(current_confirmation(ctx.db, task), req)
+            ctx.runner.start_acceptance_confirmation(task_id, ctx.master_release, req)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"ok": True, "stage": "acceptance_confirm"}
+
     @app.post("/api/tasks/{task_id}/acceptance", status_code=202)
     def start_acceptance(task_id: int, req: AcceptanceRequest) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
@@ -2239,6 +2285,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="任务不存在")
         if task["status"] != TaskStatus.DELIVERED.value:
             raise HTTPException(status_code=409, detail="仅已交付任务可以进行测试环境验收")
+        if derive_task_release_status(task)[0] == "merged":
+            raise HTTPException(status_code=409, detail="任务已上线完结，无需补验收")
         if not req.deployed:
             raise HTTPException(status_code=400, detail="请先确认当前版本已部署到公共测试环境")
         if not task.get("workspace_dir") or not Path(task["workspace_dir"]).is_dir():

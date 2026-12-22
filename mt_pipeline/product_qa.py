@@ -424,6 +424,18 @@ def _lookup_zentao_realname(config: AppConfig, account: str) -> str:
     return acct
 
 
+def find_project_records(config: AppConfig, zentao_id: str) -> List[Dict[str, Any]]:
+    """项目进度表全文查询。调用方根据使用场景校验任务号。"""
+    qa = config.product_qa
+    tbl = _run_dws(
+        config,
+        ["aitable", "+find-record", "--base", qa.dingtalk_base_id,
+         "--table", qa.dingtalk_table_id, "--query", zentao_id],
+        timeout=25,
+    )
+    return (tbl.get("data") or {}).get("records") or []
+
+
 def resolve_product_and_tester(
     config: AppConfig, *, task: Dict[str, Any]
 ) -> Dict[str, str]:
@@ -445,21 +457,7 @@ def resolve_product_and_tester(
 
     # 1. 优先查钉钉项目进度管理表
     try:
-        tbl = _run_dws(
-            config,
-            [
-                "aitable",
-                "+find-record",
-                "--base",
-                qa_cfg.dingtalk_base_id,
-                "--table",
-                qa_cfg.dingtalk_table_id,
-                "--query",
-                zentao_id,
-            ],
-            timeout=25,
-        )
-        records = (tbl.get("data") or {}).get("records") or []
+        records = find_project_records(config, zentao_id)
         matched_rec = None
         for rec in records:
             cells = rec.get("cells") or {}

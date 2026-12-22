@@ -508,7 +508,26 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .empty-state { text-align: center; padding: 70px 20px; color: var(--muted); }
 .empty-title { font-size: 15px; font-weight: 600; margin-bottom: 8px; color: var(--text); }
 
-/* 10-step Interactive Stepper + Global Trace Toggle */
+/* 交付后验收 */
+.acceptance-head { justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.acceptance-head h4 { margin: 0 0 5px; }
+.acceptance-live { display: flex; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0 10px; }
+.acceptance-live strong { color: var(--primary); white-space: nowrap; }
+.acceptance-live #liveSummaryText { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.acceptance-frame { display: grid; place-items: center; margin: 0 0 12px; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.acceptance-frame > span { padding: 56px 12px; }
+.acceptance-frame img { width: 100%; max-height: 65vh; object-fit: contain; }
+.acceptance-frame figcaption { justify-self: start; padding: 8px 12px; color: var(--muted); font-size: 12px; }
+
+.acceptance-card { container-type: inline-size; }
+.acceptance-result { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 12px; }
+.acceptance-result .details-box { margin-top: 0; min-width: 0; overflow: auto; }
+.acceptance-card figure img { cursor: zoom-in; }
+@container (max-width: 800px) {
+  .acceptance-result { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
+
+/* Interactive Stepper + Global Trace Toggle */
 .stepper-wrap {
   position: sticky;
   top: -12px;
@@ -525,7 +544,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   flex: 1;
   min-width: 0;
   display: grid;
-  grid-template-columns: repeat(10, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--step-count, 11), minmax(0, 1fr));
   gap: 4px;
   margin: 0;
 }

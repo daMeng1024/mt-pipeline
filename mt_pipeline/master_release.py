@@ -34,6 +34,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from mt_pipeline.acceptance_confirmation import (
+    ConfirmationError, ConfirmAcceptanceRequest, current_confirmation, send_verified_note,
+)
+from mt_pipeline.acceptance_policy import acceptance_mode
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
 from mt_pipeline.engines import run_engine
@@ -515,7 +519,7 @@ def derive_task_release_status(
     task: Dict[str, Any],
     promoted_zentao_ids: Optional[Sequence[str]] = None,
 ) -> Tuple[str, str]:
-    """为 DELIVERED 状态任务推导第 10 阶段(上线)的细分阶段与展示文案。
+    """为 DELIVERED 状态任务推导第 11 阶段(上线)的细分阶段与展示文案。
 
     返回 (release_phase, release_label)：
     - 非 DELIVERED -> ("", "")
@@ -700,16 +704,7 @@ class MasterReleaseCoordinator:
     def _find_local_task_and_workspace(
         self, zentao_id: str
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
-        tasks = self.db.list_tasks(limit=200)
-        matched_task = next(
-            (
-                t
-                for t in tasks
-                if str(t.get("zentao_id") or "") == str(zentao_id)
-                and t.get("status") != "CANCELLED"
-            ),
-            None,
-        )
+        matched_task = self.db.latest_task_for_release(str(zentao_id))
         ws_dir: Optional[Path] = None
         if matched_task and matched_task.get("workspace_dir"):
             cand = Path(str(matched_task["workspace_dir"])).expanduser()
@@ -752,7 +747,7 @@ class MasterReleaseCoordinator:
                     if not isinstance(act, dict):
                         continue
                     comment = _strip_html(str(act.get("comment") or "")).strip()
-                    if not comment:
+                    if not comment or "【测试环境验收】" in comment:
                         continue
                     actor = str(act.get("actor") or "").strip().lower()
                     has_delivery_markers = any(
@@ -1315,6 +1310,7 @@ class MasterReleaseCoordinator:
         trigger_message: str = "",
         dry_run: bool = False,
         strategy_override: str = "",  # "" | "AUTO" | "TIMER"
+        acceptance: Optional[Tuple[int, ConfirmAcceptanceRequest]] = None,
     ) -> MasterReleaseReport:
         """执行完整的『冲突自愈 -> SQL 分级与 ODC 提单 -> Master MR 去 Draft 指派组长 -> 控制群汇报』流程。"""
         with self._exec_lock:
@@ -1326,6 +1322,7 @@ class MasterReleaseCoordinator:
                 trigger_message=trigger_message,
                 dry_run=dry_run,
                 strategy_override=strategy_override.strip().upper(),
+                acceptance=acceptance,
             )
             duration_ms = int((time.monotonic() - t0) * 1000)
             self._sync_local_task_release_stage(
@@ -1342,7 +1339,7 @@ class MasterReleaseCoordinator:
         dry_run: bool,
         duration_ms: int = 0,
     ) -> None:
-        """将第 10 阶段（10.上线）预检/执行产物、extra_context 与 step_runs 轨迹同步写回本地任务。"""
+        """将第 11 阶段（11.上线）预检/执行产物、extra_context 与 step_runs 轨迹同步写回本地任务。"""
         local_task, ws_dir = self._find_local_task_and_workspace(report.zentao_id)
         md = format_master_release_markdown(report)
         if ws_dir:
@@ -1435,7 +1432,7 @@ class MasterReleaseCoordinator:
             self.repo_pool.auto_release_completed_task_slot(
                 tid,
                 is_task_running=is_busy,
-                reason="10.上线核验确认 Master MR 已全部合并，自动释放仓库槽位",
+                reason="11.上线核验确认 Master MR 已全部合并，自动释放仓库槽位",
             )
 
         if not dry_run:
@@ -1624,10 +1621,28 @@ class MasterReleaseCoordinator:
         trigger_message: str,
         dry_run: bool,
         strategy_override: str,
+        acceptance: Optional[Tuple[int, ConfirmAcceptanceRequest]] = None,
     ) -> MasterReleaseReport:
         local_task, ws_dir = self._find_local_task_and_workspace(zentao_id)
         if local_task and local_task.get("item_type"):
             item_type = str(local_task["item_type"]).lower()
+
+        # 备注与正式上线共用执行锁。所有入口在产生外部副作用之前重新查表。
+        required = bool(local_task and derive_task_release_status(local_task)[0] != "merged"
+                        and acceptance_mode(self.config, zentao_id) == "required")
+        if acceptance:
+            tid, request = acceptance
+            if dry_run or not required or local_task["id"] != tid:
+                raise ConfirmationError("未核实当前任务由本人负责测试，未写禅道或执行上线，请刷新测试人")
+            send_verified_note(self.config, self.db, local_task, request, self._zentao_fetcher)
+        elif required and not dry_run:
+            view = current_confirmation(self.db, local_task)
+            if not view or view["status"] != "sent":
+                return MasterReleaseReport(
+                    zentao_id=zentao_id, item_type=item_type, title=local_task.get("title") or f"#{zentao_id}",
+                    dry_run=False, trigger_source=trigger_source, sql_plan=SqlReleasePlan(),
+                    blocked_reason="本单由你负责测试，请在「10.验收」通过验收并确认报告，禅道备注回读成功后才能上线。",
+                )
 
         self_gl_user = self.gitlab.get_current_username()
         author_candidates = [
@@ -1788,7 +1803,7 @@ class MasterReleaseCoordinator:
         if dry_run:
             for proj, fresh_m, heal_outcome in checked_open_mrs:
                 old_t = str(fresh_m.get("title") or "")
-                target_asg = self.config.master_release.project_assignees.get(proj, "")
+                target_asg = "wupy" if required else self.config.master_release.project_assignees.get(proj, "")
                 report.mrs.append(
                     PromotedMrRecord(
                         project_path=proj,
@@ -1939,9 +1954,7 @@ class MasterReleaseCoordinator:
             old_title = str(fresh_m.get("title") or "")
             new_title = strip_draft_prefix(old_title)
             was_draft = bool(fresh_m.get("draft", fresh_m.get("work_in_progress")))
-            target_assignee = self.config.master_release.project_assignees.get(
-                proj, ""
-            ).strip()
+            target_assignee = "wupy" if required else self.config.master_release.project_assignees.get(proj, "").strip()
 
             assignee_ids: Optional[List[int]] = None
             final_assignee_name = target_assignee

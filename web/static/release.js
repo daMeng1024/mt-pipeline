@@ -208,7 +208,7 @@ function renderReleasePage() {
       </td>
       <td>
         <div>
-          <a href="javascript:void(0)" onclick="jumpToWorkbenchTask(${Number(t.id)})" title="点击跳转回任务工作台 10.上线 节点"><b>#${esc(t.zentao_id)}</b></a>
+          <a href="javascript:void(0)" onclick="jumpToWorkbenchTask(${Number(t.id)})" title="点击跳转回任务工作台 11.上线 节点"><b>#${esc(t.zentao_id)}</b></a>
           <span style="margin-left:6px;">${esc(t.title)}</span>
         </div>
         <div class="hint">
@@ -219,7 +219,7 @@ function renderReleasePage() {
       </td>
       <td class="hint">${esc(t.updated_at || '-')}</td>
       <td class="cron-ops">
-        <button class="mini-btn" onclick="jumpToWorkbenchTask(${Number(t.id)})">📋 10.上线</button>
+        <button class="mini-btn" onclick="jumpToWorkbenchTask(${Number(t.id)})">📋 11.上线</button>
         <button class="mini-btn" ${releaseState.runningAction ? 'disabled' : ''} onclick="runReleaseByInput(true, '${esc(t.zentao_id)}')">🔎 预检</button>
         <button class="mini-btn primary" ${releaseState.runningAction ? 'disabled' : ''} onclick="runReleaseByInput(false, '${esc(t.zentao_id)}')">🚀 提 Master & SQL</button>
       </td>
@@ -375,9 +375,9 @@ function renderTaskReleaseStageHtml(t, d) {
     const curStage = typeof defaultStageForTask === 'function' ? defaultStageForTask(t) : 'deliver';
     return `
       <div class="section-card">
-        <h4 style="margin-bottom:8px;">🚀 10. 生产上线与 ODC 工单控制台</h4>
+        <h4 style="margin-bottom:8px;">🚀 11. 生产上线与 ODC 工单控制台</h4>
         <div class="empty-state" style="padding:28px 16px;">
-          <div class="empty-title">尚未到达 10.上线 阶段</div>
+          <div class="empty-title">尚未到达 11.上线 阶段</div>
           <div style="margin-bottom:12px;">
             请先在「9.交付」完成代码提交与建 MR 送测。测试测完在「订单组代码提交通知群」@你提 master 时，本阶段会自动核验生产库 SQL、提 ODC 工单并将 Master MR 去 Draft 指派组长；你也可以届时在此手动预检或一键执行。
           </div>
@@ -493,16 +493,26 @@ function renderTaskReleaseStageHtml(t, d) {
     ? `<button class="mini-btn" style="border-color:#16a34a;color:#15803d;" onclick="releaseSlot('${esc(t.repo_slot)}')" title="Master MR 已合并上线，可安全释放独立仓库槽位">🔓 释放仓库锁 (${esc(t.repo_slot)})</button>`
     : '';
 
+  const mode = acceptanceMode(t);
+  const needsAcceptance = mode === 'required' && d.acceptance_confirmation?.status !== 'sent';
+  const acceptanceNotice = mode === 'required'
+    ? needsAcceptance
+      ? `<div class="gate-jump-bar"><span>本人必测 · ${d.acceptance_passed ? '等待确认报告并回读禅道备注' : '本次交付尚未通过验收'}，手动和自动上线均已拦截。仍可只读预检。</span>
+         <button class="mini-btn" onclick="switchTab('acceptance')">前往验收</button></div>`
+      : '<div class="hint">本人必测 · 报告已确认，禅道备注已回读</div>'
+    : mode === 'unknown' ? '<div class="hint">测试人待确认 · 可从「更多」选测，不阻断上线。</div>'
+      : mode === 'loading' ? '<div class="hint">正在核对测试人…</div>' : '';
+
   const execBtnHtml = phase === 'merged'
-    ? `<button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)" title="Master MR 已合并，若仍有补充 SQL 需补提工单可再次执行">↻ 重新执行上线核验</button>`
-    : `<button class="primary mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">🚀 提 ODC 工单 &amp; 转正 Master MR</button>`;
+    ? `<button class="mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)" title="Master MR 已合并，若仍有补充 SQL 需补提工单可再次执行">↻ 重新执行上线核验</button>`
+    : `<button class="primary mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">🚀 提 ODC 工单 &amp; 转正 Master MR</button>`;
 
   const reportDocUrl = `/api/tasks/${t.id}/docs/master_release`;
   const reportCardHtml = art.master_release_md ? `
     <div class="section-card">
       <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
         <h4 style="margin:0;">
-          📄 10.上线核验与执行报告（docs/master-release.md）
+          📄 11.上线核验与执行报告（docs/master-release.md）
           ${mrRel?.dry_run ? '<span class="cron-badge off" style="margin-left:6px;">最近为只读预检</span>' : '<span class="cron-badge on" style="margin-left:6px;">正式执行记录</span>'}
         </h4>
         <div class="row" style="gap:8px;align-items:center;">
@@ -518,7 +528,7 @@ function renderTaskReleaseStageHtml(t, d) {
     <div class="section-card" style="border-color:${phase === 'blocked' ? '#dc2626' : (phase === 'merged' ? '#16a34a' : (phase === 'promoted' ? '#0f766e' : '#cbd5e1'))};">
       <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
         <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;">
-          <h4 style="margin:0;">🚀 10. 生产上线与 ODC 工单控制台</h4>
+          <h4 style="margin:0;">🚀 11. 生产上线与 ODC 工单控制台</h4>
           <span class="status-badge ${badgeCls}">${esc(badgeLbl)}</span>
         </div>
         <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center;">
@@ -538,6 +548,7 @@ function renderTaskReleaseStageHtml(t, d) {
         自动触发：常驻监听「订单组代码提交通知群」测试 <code>@你</code> 提 master 消息（0 AI 额度）；收到后自动执行冲突自愈 → 生产库 SQL 只读防重核验与 ODC 提单 → Master MR 去 Draft 指派组长。
       </div>
 
+      ${acceptanceNotice}
       ${reviewWarnHtml}
       ${blockedHtml}
 

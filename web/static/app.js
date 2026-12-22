@@ -131,8 +131,16 @@ const STEPS = [
     canRetry: false,
   },
   {
+    key: 'acceptance',
+    label: '10.验收',
+    short: '确认部署后，查看测试环境实时画面与验收报告',
+    mode: '本人必测 · 其他人选测 · 手动启动',
+    desc: '使用自测引擎在公共测试环境逐项核对，保留最终截图与报告，不自动触发上线。',
+    canRetry: false,
+  },
+  {
     key: 'release',
-    label: '10.上线',
+    label: '11.上线',
     short: '测试通过后 · 生产 SQL 核验提 ODC 工单 + Master MR 去 Draft 指派组长',
     mode: '通知群 0 额度监听自动触发 · 支持只读预检与一键执行',
     desc: '常驻监听订单组代码提交通知群测试 @你 提 master 消息（也可手动触发）：自动检查/合入最新 master 消解冲突、只读核验生产库 SQL 是否已执行并按表行数风险提 ODC 工单（立即 vs 22:00 定时）、将 Master MR 去 Draft 指派组长。',
@@ -434,6 +442,7 @@ function openSSE(taskId) {
   es.addEventListener('trace', (ev) => {
     try {
       const entry = JSON.parse(ev.data);
+      if (document.getElementById('acceptanceFrame')) return;
       const box = document.getElementById('liveTraceList');
       if (!box) {
         // 竞态兜底：前端还没渲染出实时面板就收到轨迹，立刻拉一次详情补齐
@@ -955,13 +964,15 @@ function normalizeStageTab(tab) {
     zentao: 'intake',
     mr: 'draft_mr',
     verify: 'build_test',
+    acceptance_confirm: 'acceptance',
   };
   const mapped = legacyMap[tab] || tab;
   if (mapped === 'logs' || mapped === 'flow' || STEP_MAP[mapped]) return mapped;
   return 'analyze';
 }
 
-function defaultStageForTask(task) {
+function defaultStageForTask(task, liveStage) {
+  if (liveStage === 'acceptance' || liveStage === 'acceptance_confirm') return 'acceptance';
   if (!task) return 'analyze';
   const st = task.status;
   if (st === 'QUEUED' || st === 'INTAKE') return 'intake';
@@ -986,7 +997,9 @@ function defaultStageForTask(task) {
 async function reloadSelectedDetail(preserveTab = true) {
   if (!state.selectedTaskId) return;
   const detail = await api(`/api/tasks/${state.selectedTaskId}`);
+  if (state.selectedTaskId !== detail.task.id) return;
   state.selectedDetail = detail;
+  loadAcceptancePolicy(detail.task);
   if (detail.live_progress) {
     state.liveStartedMs = Date.now() - (detail.live_progress.elapsed_sec || 0) * 1000;
   } else if (detail.task?.is_running) {
@@ -1003,12 +1016,16 @@ async function reloadSelectedDetail(preserveTab = true) {
   }
   if (!preserveTab) {
     state.userPinnedTab = false;
-    state.activeTab = defaultStageForTask(detail.task);
+    state.activeTab = defaultStageForTask(detail.task, detail.live_progress?.stage);
   } else if (!state.userPinnedTab && state.activeTab !== 'logs' && state.activeTab !== 'flow') {
-    state.activeTab = defaultStageForTask(detail.task);
+    state.activeTab = defaultStageForTask(detail.task, detail.live_progress?.stage);
   } else {
     state.activeTab = normalizeStageTab(state.activeTab);
   }
+  if (state.activeTab === 'acceptance' && acceptanceMode(detail.task) === 'inactive') {
+    state.activeTab = defaultStageForTask(detail.task);
+  }
+  if (state.activeTab === 'acceptance') state.userPinnedTab = true;
   renderDetail();
   if (state.mainPage === 'flowmap') {
     renderFlowmapPage();
@@ -1068,7 +1085,11 @@ async function selectTask(taskId, preserveTab = false) {
   }
 }
 
-function stepClass(task, stepKey) {
+function stepClass(task, stepKey, runs) {
+  if (stepKey === 'acceptance') {
+    const run = runs.find(r => r.stage === 'acceptance');
+    return ({RUNNING: 'curr', SUCCESS: 'done', FAILED: 'fail'})[run?.status] || '';
+  }
   const order = STEPS.map(s => s.key);
   const curIdx = order.indexOf(task.current_stage);
   const idx = order.indexOf(stepKey);
@@ -1077,7 +1098,7 @@ function stepClass(task, stepKey) {
     const rp = task.release_phase || '';
     if (rp === 'merged' || rp === 'promoted') return 'done';
     if (rp === 'blocked') return 'fail';
-    if (rp === 'pending_test') return 'curr';
+    if (rp === 'pending_test' && !runs.some(r => r.stage === 'acceptance' && r.status === 'RUNNING')) return 'curr';
     return '';
   }
   if (task.status === 'FAILED' && idx === curIdx) return 'fail';
@@ -1123,15 +1144,18 @@ function renderDetail() {
   const canRetryStage = !t.is_running && t.status !== 'CANCELLED';
   const canReleaseSlot = !t.is_running && Boolean(t.repo_slot);
   const canCancelTask = !t.is_running && !['DELIVERED', 'CANCELLED'].includes(t.status);
+  const mode = acceptanceMode(t);
+  const showAcceptance = mode === 'required' || state.activeTab === 'acceptance' || d.live_progress?.stage === 'acceptance';
+  const visibleSteps = STEPS.filter(s => s.key !== 'acceptance' || showAcceptance);
   const keepMoreOpen = state.lastHeaderTaskId === t.id && Boolean(document.querySelector('#detailHeaderActions details.more-menu[open]'));
   state.lastHeaderTaskId = t.id;
   document.getElementById('detailHeaderActions').innerHTML = `
-    ${t.status === 'DELIVERED' && !t.is_running ? `<button type="button" class="primary mini-btn" onclick="openAcceptance(${t.id})">开始验收</button>` : ''}
     ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="直接对当前分支代码提修改意见，改完走构建/自测/审查停在闸门 B（绝不自动 push）" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
-    <button type="button" class="mini-btn icon-btn" title="刷新当前任务详情" onclick="reloadSelectedDetail(true)">⟳</button>
+    <button type="button" class="mini-btn icon-btn" title="刷新当前任务详情和测试人" onclick="acceptancePolicy = null; reloadSelectedDetail(true)">⟳</button>
     <details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
       <summary class="mini-btn">⋯ 更多</summary>
       <div class="more-menu-list">
+        ${mode !== 'inactive' && mode !== 'required' ? `<button type="button" onclick="this.closest('details').open=false; switchTab('acceptance')">测试环境验收 · ${esc(acceptanceLabel(mode))}</button>` : ''}
         <button type="button" onclick="openBudgetModal(${t.id})">引擎 / 预算</button>
         ${canRetryStage ? `<button type="button" onclick="retryPrompt(${t.id})">指定阶段重跑</button>` : ''}
         ${canReleaseSlot ? `<button type="button" onclick="releaseSlot('${esc(t.repo_slot)}')">释放仓库锁</button>` : ''}
@@ -1145,10 +1169,12 @@ function renderDetail() {
 
   const stepperHtml = `
     <div class="stepper-wrap">
-      <div class="stepper">${STEPS.map(s => {
-        const cls = stepClass(t, s.key);
+      <div class="stepper" style="--step-count:${visibleSteps.length}">${visibleSteps.map(s => {
+        let cls = stepClass(t, s.key, runs);
+        if (s.key === 'acceptance' && d.acceptance_confirmation?.status !== 'sent' && mode === 'required' && (!cls || cls === 'done')) cls = 'wait';
         const selCls = activeStage === s.key ? ' selected' : '';
-        const stepLbl = cls === 'done' ? `✓${s.label}` : s.label;
+        const label = s.key === 'acceptance' && mode === 'required' ? '10.验收(必测)' : s.label;
+        const stepLbl = cls === 'done' ? `✓${label}` : label;
         return `<div class="step-box ${cls}${selCls}" onclick="switchTab('${esc(s.key)}')" title="${esc('点击查看「' + s.label + '」做了什么 · ' + s.short)}">
            <span class="step-label">${esc(stepLbl)}</span>
            <div class="step-tip">
@@ -1158,7 +1184,7 @@ function renderDetail() {
            </div>
          </div>`;
       }).join('')}</div>
-      <button type="button" class="step-logs-btn ${activeStage === 'flow' ? 'selected' : ''}" onclick="switchTab('flow')" title="查看本任务在 10 阶段双闸门全链路中的实时流转位置与回炉闭环图">
+      <button type="button" class="step-logs-btn ${activeStage === 'flow' ? 'selected' : ''}" onclick="switchTab('flow')" title="查看本任务在 11 阶段双闸门全链路中的实时流转位置与回炉闭环图">
         🗺️ 流转图
       </button>
       <button type="button" class="step-logs-btn ${activeStage === 'logs' ? 'selected' : ''}" onclick="switchTab('logs')" title="查看全流程阶段执行记录与审计事件流">
@@ -2055,7 +2081,6 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const deliveredBadge = isDelivered ? '<span class="status-badge st-DELIVERED">✓ 已交付</span>' : '';
 
     tabBody = `
-      ${acceptanceCard(t, art.acceptance_md, latestRunOf('acceptance'), renderModuleRunBar('acceptance', '测试环境验收', false))}
       ${mrWatchHtml}
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
@@ -2076,6 +2101,9 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         }
       </div>
     `;
+  } else if (activeStage === 'acceptance') {
+    tabBody = acceptanceCard(d, latestRunOf('acceptance'),
+      renderModuleRunBar('acceptance', '测试环境验收', false));
   } else if (activeStage === 'release') {
     tabBody = typeof renderTaskReleaseStageHtml === 'function'
       ? renderTaskReleaseStageHtml(t, d)
@@ -2129,8 +2157,10 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
   }
 
   const detailRoot = document.getElementById('detailBody');
-  detailRoot.innerHTML =
-    metaHtml + stepperHtml + conflictHtml + liveHtml + errHtml + gateJumpHtml + tabBody;
+  detailRoot.innerHTML = activeStage === 'acceptance'
+    ? stepperHtml + tabBody
+    : metaHtml + stepperHtml + conflictHtml + liveHtml + errHtml + gateJumpHtml + tabBody;
+  syncAcceptanceFeed();
   hydrateMermaidDiagrams(detailRoot);
   if (activeStage === 'flow') {
     mountPipelineFlowCanvas(detailRoot, d);
@@ -3597,19 +3627,21 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
     return `\\n[${parts.join(' · ')}]`;
   };
 
+  const showAcceptance = !t || acceptanceMode(t) === 'required' || d.live_progress?.stage === 'acceptance';
   const clsMap = {};
   const setCls = (nodeId, cls) => { clsMap[nodeId] = cls; };
   const allNodes = [
     'G_entry', 'S_intake', 'S_clarify', 'S_analyze', 'G_gateA', 'B_chat', 'B_pqa',
     'S_implement', 'S_build_test', 'S_selftest', 'G_manual_self', 'S_review', 'G_rev_dec',
-    'S_draft_mr', 'G_gateB', 'S_deliver', 'S_release', 'B_mr_watch', 'B_mr_triage', 'B_mr_pqa', 'B_mr_reply',
+    'S_draft_mr', 'G_gateB', 'S_deliver', 'S_acceptance', 'S_release', 'B_mr_watch', 'B_mr_triage', 'B_mr_pqa', 'B_mr_reply',
   ];
-  allNodes.forEach(n => setCls(n, 'stIdle'));
+  allNodes.filter(n => showAcceptance || n !== 'S_acceptance').forEach(n => setCls(n, 'stIdle'));
 
   if (t) {
     setCls('G_entry', 'stDone');
     STEPS.forEach(s => {
-      const sc = stepClass(t, s.key);
+      if (s.key === 'acceptance' && !showAcceptance) return;
+      const sc = stepClass(t, s.key, runs);
       const nid = `S_${s.key}`;
       if (sc === 'done') setCls(nid, 'stDone');
       else if (sc === 'curr') setCls(nid, 'stCurr');
@@ -3692,13 +3724,14 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
     '  G_gateB{"🛑 闸门 B：复核报告与草稿\\n逐个勾选文件 (绝不自动 push)"}',
     `  G_gateB -- "✓ 二次确认执行交付" --> S_deliver["9.交付 (deliver)\\nmr-create.sh 提交 + 建 dev/master MR + 写禅道${stageStats('deliver')}"]`,
     '',
+    showAcceptance ? `  S_deliver -. "已部署后手动启动" .-> S_acceptance["10.验收 (acceptance)\\n测试环境实时画面与验收报告${stageStats('acceptance')}"]` : '',
     '  S_deliver --> B_mr_watch["GitLab MR 评审意见监听\\n5分钟0额度轮询新评论"]',
     '  B_mr_watch -- "收到评审意见" --> B_mr_triage["AI 只读核实分流 (mr-triage.md)\\n建议改 | 不改 | 需问产品"]',
     '  B_mr_triage -- "不改项" --> B_mr_reply["一键礼貌回复并 Resolve"]',
     '  B_mr_triage -- "需问产品项" --> B_mr_pqa["钉钉问产品确认口径"]',
     '  B_mr_pqa --> B_mr_triage',
     '  B_mr_triage -- "合并修复待改项 (Fresh Context, 停闸门B)" --> S_implement',
-    `  S_deliver -- "测试通过 (@提master / 手动触发)" --> S_release["10.上线 (release)\\n生产SQL核验提ODC · Master去Draft指组长${stageStats('release')}"]`,
+    `  S_deliver -- "测试通过 (@提master / 手动触发)" --> S_release["11.上线 (release)\\n生产SQL核验提ODC · Master去Draft指组长${stageStats('release')}"]`,
     '',
     classLines,
   ].join('\n');
@@ -3739,7 +3772,7 @@ function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
     <div class="${isFullPage ? 'flowmap-shell' : 'section-card'}">
       <div class="flowmap-toolbar">
         <div class="row" style="gap:8px;">
-          <strong style="font-size:14.5px;">🗺️ mt-pipeline 研发任务全生命周期流转图（10 阶段 · 双人工闸门 · 5 大自动闭环）</strong>
+          <strong style="font-size:14.5px;">🗺️ mt-pipeline 研发任务全生命周期流转图（11 阶段 · 双人工闸门 · 5 大自动闭环）</strong>
           ${t ? `<span class="status-badge ${taskStatusBadgeClass(t)}">当前叠加：#${esc(t.zentao_id)} · ${esc(taskStatusLabel(t))}</span>` : '<span class="muted-sm">标准流程蓝图</span>'}
         </div>
         <div class="row" style="gap:6px;">
@@ -3761,7 +3794,7 @@ function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
         <span><i class="flow-dot wait"></i>人工闸门 / 待你决策</span>
         <span><i class="flow-dot fail"></i>中断阻塞</span>
         <span><i class="flow-dot idle"></i>尚未到达</span>
-        ${t ? '<span style="margin-left:auto;color:var(--primary);font-weight:500;">💡 点击图中任意「1.接单 ～ 10.上线」框可直接跳到该节点详情</span>' : ''}
+        ${t ? '<span style="margin-left:auto;color:var(--primary);font-weight:500;">💡 点击图中任意「1.接单 ～ 11.上线」框可直接跳到该节点详情</span>' : ''}
       </div>
 
       <div class="flowmap-canvas">
@@ -3819,7 +3852,7 @@ function mountPipelineFlowCanvas(rootEl, detail) {
   const bindStageClicks = (container) => {
     container.querySelectorAll('g.node').forEach(g => {
       const idAttr = g.id || '';
-      const m = idAttr.match(/S_(intake|clarify|analyze|implement|build_test|selftest|review|draft_mr|deliver|release)\b/);
+      const m = idAttr.match(/S_(intake|clarify|analyze|implement|build_test|selftest|review|draft_mr|deliver|acceptance|release)\b/);
       if (m && m[1]) {
         const stKey = m[1];
         g.classList.add('clickable-stage');
@@ -4698,7 +4731,7 @@ async function triggerMasterRelease(taskId, dryRun) {
       : strategyOverride === 'TIMER'
         ? '【强制晚上 22:00 定时执行 SQL】'
         : '【自动按生产库核验与表行数判定立即 / 22:00 定时】';
-    if (!confirm(`确认执行 10.上线 自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• 生产 SQL & ODC 工单：${stratTip}\n• GitLab Master MR：去掉 Draft 并指派组长 wupy`)) {
+    if (!confirm(`确认执行 11.上线 自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• 生产 SQL & ODC 工单：${stratTip}\n• GitLab Master MR：去掉 Draft 并指派组长 wupy`)) {
       return;
     }
   }
@@ -4717,7 +4750,7 @@ async function triggerMasterRelease(taskId, dryRun) {
         notify_control_group: !dryRun,
       }),
     });
-    toast(res.ok ? (dryRun ? '10.上线 只读预检完成' : '10.上线 自动化执行完成') : '需人工介入，请查看上线报告');
+    toast(res.ok ? (dryRun ? '11.上线 只读预检完成' : '11.上线 自动化执行完成') : '需人工介入，请查看上线报告');
     await Promise.all([reloadSelectedDetail(true), loadTasks()]);
   } catch (e) {
     if (box) {
@@ -4725,7 +4758,7 @@ async function triggerMasterRelease(taskId, dryRun) {
       box.style.borderColor = '#dc2626';
       box.innerHTML = `<div class="hint" style="color:var(--danger);">执行异常：${esc(e.message)}</div>`;
     }
-    alert('10.上线 操作失败：' + e.message);
+    alert('11.上线 操作失败：' + e.message);
   }
 }
 
@@ -5427,7 +5460,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
           ${triageNeedsSync ? `<button class="mini-btn" onclick="syncMrWatchTriage(${t.id})">同步解析核实结论</button>` : ''}
           <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="pollMrWatch(${t.id})">立即拉取评审评论</button>
           <button class="mini-btn" onclick="toggleMrWatch(${t.id}, ${mw?.enabled ? 'false' : 'true'})">${mw?.enabled ? '暂停监听' : '开启监听'}</button>
-          <button class="mini-btn" onclick="switchTab('release')" title="前往 10.上线 阶段核验生产 SQL、提 ODC 工单并转正 Master MR">前往 10.上线 →</button>
+          <button class="mini-btn" onclick="switchTab('release')" title="前往 11.上线 阶段核验生产 SQL、提 ODC 工单并转正 Master MR">前往 11.上线 →</button>
         </div>
       </h4>
       <div class="hint" style="margin-bottom:8px;">

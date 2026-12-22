@@ -36,6 +36,7 @@ def setup(tmp_path):
 def test_acceptance_gate_and_mock(setup, monkeypatch):
     client, ctx, ws, tid, url = setup
     monkeypatch.setattr(acceptance, "open_browser", lambda *_: pytest.fail("mock 禁止打开浏览器"))
+    assert client.get("/api/health").json()["features"]["acceptance_preview"] is True
     assert client.post(url, json={}).status_code == 422
     assert client.post(url, json={"deployed": "yes"}).status_code == 422
     assert client.post(url, json={"deployed": False}).status_code == 400
@@ -55,29 +56,30 @@ def test_acceptance_gate_and_mock(setup, monkeypatch):
     assert client.get(f"/api/tasks/{tid}/docs/acceptance?raw=true").status_code == 200
 
 
-def test_heading_and_display(monkeypatch):
+def test_embedded_browser_without_display(monkeypatch, tmp_path):
     calls = []
     def fake(cmd, **kw):
         calls.append(cmd)
-        assert kw["env"]["DISPLAY"] == ":0"
+        assert kw["env"]["MT_ACCEPT_PREVIEW"] == str(tmp_path / "frame.jpg")
         config = json.loads(Path(cmd[-1].split("=", 1)[1]).read_text())
-        assert not config["browser"]["launchOptions"]["headless"]
+        assert config["browser"]["launchOptions"]["headless"]
+        assert config["browser"]["initPage"][-1].endswith("acceptance_preview.cjs")
         return SimpleNamespace(returncode=0, stdout="Page URL: https://test.epean.cn/lms/index.html")
     monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.setattr(Path, "is_socket", lambda _: True)
     monkeypatch.setattr(acceptance, "CLI", Path(__file__))
     monkeypatch.setattr(acceptance.subprocess, "run", fake)
-    acceptance.open_browser("test")
-    assert calls[0][1:5] == ["-s=test", "open", "https://test.epean.cn/lms/index.html", "--headed"]
+    acceptance.open_browser("test", False, tmp_path / "frame.jpg")
+    assert calls[0][1:4] == ["-s=test", "open", "https://test.epean.cn/lms/index.html"]
+    assert "--headed" not in calls[0]
 
 
 def test_acceptance_browser_run_and_retry(setup, monkeypatch):
     client, ctx, ws, tid, url = setup
     ctx.config.engines["selftest"] = StageEngineConfig(engine="claude")
     calls = []
-    def browser(session, *args, allow_scan=False):
+    def browser(session, *args, allow_scan=False, preview=None):
         if args[0] == "open":
-            assert allow_scan
+            assert allow_scan and preview.name == "frame.jpg"
         calls.append((session, args[0]))
         if args[0] == "screenshot":
             Path(args[1].split("=", 1)[1]).write_bytes(b"test")
@@ -94,17 +96,17 @@ def test_acceptance_browser_run_and_retry(setup, monkeypatch):
     run = ctx.db.list_step_runs(tid)[0]
     assert run["status"] == "SUCCESS" and run["stage"] == "acceptance"
     assert len({s for s, _ in calls}) == 1
-    assert [a for _, a in calls] == ["open", "eval", "screenshot"]
+    assert [a for _, a in calls] == ["open", "eval", "screenshot", "close"]
     assert (ws.evidence_dir / f"acceptance-{run['id']}.png").exists()
     previous = ws.read_text(ws.acceptance_path)
     assert "验收结论：通过" in previous
     def failed(*args):
-        raise RuntimeError("缺少显示器")
+        raise RuntimeError("无法连接测试环境")
     monkeypatch.setattr(acceptance, "open_browser", failed)
     client.post(url, json={"deployed": True})
     ctx.runner.wait_for_idle(tid, 5)
     latest = ctx.db.list_step_runs(tid)[0]
-    assert latest["status"] == "FAILED" and "缺少显示器" in latest["summary"]
+    assert latest["status"] == "FAILED" and "无法连接测试环境" in latest["summary"]
     assert ctx.db.get_task(tid)["status"] == "DELIVERED"
     assert ws.read_text(ws.acceptance_path) == previous
 
@@ -113,15 +115,29 @@ def test_acceptance_prevents_duplicate_and_honors_stop(setup, monkeypatch):
     client, ctx, ws, tid, url = setup
     ctx.config.engines["selftest"] = StageEngineConfig(engine="claude")
     ready, release = threading.Event(), threading.Event()
-    def opening(session, allow_scan):
+    def opening(session, allow_scan, preview):
         assert not allow_scan
         ready.set()
         release.wait(5)
     monkeypatch.setattr(acceptance, "open_browser", opening)
+    closed = []
+    monkeypatch.setattr(acceptance, "browser", lambda session, action: closed.append(action))
     monkeypatch.setattr(ctx.runner, "_execute_ai_step", lambda **kw: pytest.fail("中止后不能调用 AI"))
     assert client.post(url, json={"deployed": True}).status_code == 202
     try:
         assert ready.wait(3)
+        run_id = ctx.db.list_step_runs(tid)[0]["id"]
+        preview_url = f"{url}/{run_id}/preview"
+        assert client.get(preview_url).status_code == 204
+        frame = ctx.runner.acceptance_previews[(tid, run_id)]
+        frame.write_bytes(b"frame1")
+        response = client.get(preview_url)
+        assert response.content == b"frame1" and response.headers["content-type"] == "image/jpeg"
+        assert "no-store" in response.headers["cache-control"]
+        frame.write_bytes(b"frame2")
+        assert client.get(preview_url).content == b"frame2"
+        assert client.get(f"/api/tasks/{tid+1}/acceptance/{run_id}/preview").status_code == 404
+        assert client.get(f"{url}/{run_id+1}/preview").status_code == 404
         assert client.post(url, json={"deployed": True}).status_code == 409
         assert ctx.runner.stop_task(tid)
     finally:
@@ -129,3 +145,31 @@ def test_acceptance_prevents_duplicate_and_honors_stop(setup, monkeypatch):
     ctx.runner.wait_for_idle(tid, 5)
     assert "中止" in ctx.db.list_step_runs(tid)[0]["summary"]
     assert ctx.db.get_task(tid)["status"] == "DELIVERED"
+
+    assert closed == ["close"]
+    assert client.get(preview_url).status_code == 404
+    assert not frame.parent.exists()
+
+
+def test_permission_denied_keeps_evidence_but_blocks_pass(setup, monkeypatch):
+    client, ctx, ws, tid, url = setup
+    ctx.config.engines["selftest"] = StageEngineConfig(engine="claude")
+
+    def browser(session, action, *args, **kwargs):
+        if action == "screenshot":
+            Path(args[0].split("=", 1)[1]).write_bytes(b"final")
+        return "Page URL: https://test.epean.cn/lms/index.html#/warehouse"
+
+    monkeypatch.setattr(acceptance, "browser", browser)
+    monkeypatch.setattr("mt_pipeline.runner.run_engine", lambda cfg, **kw: EngineResult(
+        0, "验收结论：通过\n已核对列表。", "fake", "", tool_calls=2, permission_denials=["Bash"]))
+    assert client.post(url, json={"deployed": True}).status_code == 202
+    ctx.runner.wait_for_idle(tid, 5)
+    detail = client.get(f"/api/tasks/{tid}").json()
+    run = detail["step_runs"][0]
+    assert run["status"] == "FAILED" and "1 次工具调用被拒" in run["summary"]
+    report = detail["artifacts"]["acceptance_md"]
+    assert "验收结论：阻塞" in report and "已核对列表" in report and "验收结论：通过" not in report
+    assert f"acceptance-{run['id']}.png" in detail["artifacts"]["evidence_files"]
+    assert detail["task"]["status"] == "DELIVERED"
+    assert not ctx.runner.acceptance_previews

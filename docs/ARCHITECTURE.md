@@ -68,9 +68,9 @@ flowchart TB
 
 ---
 
-## 2. 十阶段状态机与双人工闸门
+## 2. 十一阶段状态机与双人工闸门
 
-系统围绕 **10 个阶段** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道、提生产 ODC 工单与转正 Master MR）严格受门禁或测试通过信号把关。
+系统围绕 **11 个阶段（按测试人显示验收）** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道、提生产 ODC 工单与转正 Master MR）严格受门禁或测试通过信号把关。
 
 ```mermaid
 flowchart LR
@@ -102,7 +102,9 @@ flowchart LR
   S7 --> GB{{"🛑 闸门 B\nWAIT_MR_APPROVAL\n交付证明 PoW + 逐文件勾选"}}
 
   GB -->|"批准交付"| S8["9. DELIVER\n执行 mr-create.sh\npush + 建 dev/master MR + 写禅道"]
-  S8 -->|"测试通过 (@提master / 手动触发)"| S9["10. RELEASE\n生产库只读核验提 ODC 工单\nMaster MR 去 Draft 指派组长"]
+  S8 -.->|"已部署后手动启动"| SA["10. ACCEPTANCE\n内嵌实时画面 · 截图与报告"]
+  S8 -->|"通知或手动触发，本人必测须确认报告并核实禅道备注"| S9["11. RELEASE\n生产库只读核验提 ODC 工单\nMaster MR 去 Draft 指派组长"]
+  SA -.->|"仅本人必测，人工确认报告并回读禅道备注"| S9
   S9 --> DONE(["DELIVERED 已上线"])
 
   S8 -.->|"MR Watch 0 额度轮询\n只读核实分流 / 问产品 / 一键回复 Resolve / 合并修复"| S3
@@ -167,7 +169,7 @@ sequenceDiagram
 | 模块 | 职责 |
 |---|---|
 | `mt_pipeline/app.py` | FastAPI 应用入口、生命周期管理、全部 REST/SSE API、图片附件上传/读取、极简全文阅读页 `GET /api/tasks/{id}/docs/{kind}`、会话轮次统计 |
-| `mt_pipeline/runner.py` | 10 阶段流水线核心状态机编排器（1.接单 ～ 9.交付主干 + 10.上线协同）、需求解读自动衔接、跨阶段 Fresh Context 切换、构建锁排队等待与失败带错回炉、离开自测自动停本槽位服务、交付预检拦截安全回退闸门 B、预算熔断校验、节点摘要通知 |
+| `mt_pipeline/runner.py` | 11 阶段流水线核心状态机编排器（1.接单 ～ 9.交付主干 + 10.验收 + 11.上线协同）、需求解读自动衔接、跨阶段 Fresh Context 切换、构建锁排队等待与失败带错回炉、离开自测自动停本槽位服务、交付预检拦截安全回退闸门 B、预算熔断校验、节点摘要通知 |
 | `mt_pipeline/engines.py` | 多引擎（`claude` / `agy` / `codex` / `mock`）无头命令行构造、流式输出解析、偶发网络重试、`--resume` 增量费用水位去重、熔断与取消控制 |
 | `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁与状态探测（含 `EXIT=3` 资源锁冲突零额度识别）、按槽位隔离停止受管本地服务、Maven/Gradle 命令推断、Surefire/JUnit 解析、交付证明（PoW）、范围漂移预检（含 `.jsp` 与 `jsp/js` 简写展开）、跨单改同文件冲突预警 |
 | `mt_pipeline/db.py` | SQLite 持久化层与在线列迁移（`tasks`, `repo_slots`, `step_runs`, `task_events`, `task_messages`, `product_inquiries`） |
@@ -186,7 +188,10 @@ sequenceDiagram
 | `mt_pipeline/odc_client.py` | OceanBase Developer Center（ODC 4.4.x）纯标准库客户端：SPKI 公钥解析与 RSA PKCS#1 v1.5 密码加密、XSRF 会话管理、生产库自动发现、单库(`ASYNC`)/多库(`MULTIPLE_ASYNC`)工单提交与 `--check` CLI 只读自检 |
 | `mt_pipeline/master_release.py` | 「订单组代码提交通知群」0 额度轮询与上线编排：测试 `@本人` 提 master 信号识别、跨仓/外部手工 Master MR 检索、三级冲突自愈（自动合入 `origin/master` / 受限预算 AI 解轻量位置冲突 + 全局构建锁编译门禁 / 失败无损回滚告警）、ODC 指纹幂等提单、Master MR 去 Draft 指派组长回读校验与研发控制群汇总推送 |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
-| `mt_pipeline/acceptance.py`、`acceptance_login.cjs`、`web/static/acceptance.js` | 交付后可选验收。手动确认部署后，通过 `POST /api/tasks/{id}/acceptance` 在独立的有头 Playwright 会话登录公共测试环境。复用任务自测引擎、并发锁、预算和中止机制，保留浏览器窗口。执行记录使用 `acceptance`，不改变交付状态、不触发上线 |
+| `mt_pipeline/acceptance_confirmation.py` | `POST /api/tasks/{id}/acceptance/confirm` 校验最新真实通过的执行 ID、报告摘要和人工确认。只给本人必测任务提供确认入口。使用任务互斥和上线锁，`acceptance_confirm` 记录执行状态。发送前后用 `ACCEPTANCE_NOTE` 事件持久化 `unverified` / `sent`，保存报告与附件摘要，调用 `acceptance_zentao.py` 发送。结果不明时只核实已有备注和附件，兼容旧版纯文本回读。按现有策略处理 ODC 后才转正并指派 `wupy`，不合并 MR |
+| `mt_pipeline/acceptance_zentao.py` | 独立进程复用配置的禅道 API 脚本登录并上传本轮脱敏 Markdown 快照。仅模板生成富文本，报告文本转义。验收确认回读备注并按禅道文件编号下载，SHA-256 与预览一致才允许上线 |
+| `mt_pipeline/acceptance_policy.py` | `GET /api/tasks/{id}/acceptance/policy` 只读匹配项目表任务号和测试人员 ID。本人必测，其他人从「更多」选测，缺失或查询失败标记待确认。正式上线在 `MasterReleaseCoordinator` 统一重新核对，取最近编码、交付或验收记录，最新为真实引擎验收成功、人工确认且禅道已回读才满足必测条件。只读预检、已上线任务和无本地任务的外部单号不受影响 |
+| `mt_pipeline/acceptance.py`、`acceptance_login.cjs`、`acceptance_preview.cjs`、`web/static/acceptance.js` | 独立「10.验收」。确认部署后，`POST /api/tasks/{id}/acceptance` 使用自测引擎、预算、任务锁和中止机制启动无头 Chrome。Playwright 仅在临时目录保留最近一帧，`GET /api/tasks/{id}/acceptance/{run_id}/preview` 按任务和执行轮次展示画面。结束后关闭会话并清理预览，截图和报告在原处查看。验收保留交付状态，不触发上线 |
 | `mt_pipeline/codex_cli.py` | 解析 `codex exec --json` 的会话、工具、回复、失败与 token 事件。只在收到 `turn.completed` 后交付最终回复，按工具条目 ID 计次 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI / Codex 套餐额度只读缓存查询。Codex 通过本机 app-server 标准输入输出调用 `account/rateLimits/read`，不创建对话 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
@@ -197,8 +202,8 @@ sequenceDiagram
 | `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |
 | `mt_pipeline/cron_ai.py` | 定时任务单条 AI 助手：分析给建议（只读引擎 `cron_admin.ai`）→ 用户编辑计划与可改文件清单 → 后台执行（`cron_admin.ai_exec`，claude 工具白名单：只编辑已有文件 + 语法检查类命令）→ 校验 crontab 工作副本并经 `CronAdmin.apply` 安装 → 脚本/crontab diff、计划外变动提示、一键回滚；同一时间只允许一个执行任务；`/api/cron/ai*` 路由 |
 | `mt_pipeline/memory_web.py` | 本地记忆库看板页签（`memory_web.enabled` 控制显隐与路由挂载）：按需拉起本机 `mem web` 子进程并同源反代（`/api/memory/*`，自动改写 API 前缀与亮色嵌入样式，0 AI 额度），只读检测 Claude / AGY / Codex 记忆开关与 Hook 状态 |
-| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🚀 Master 上线 / 🗺️ 任务流程流转图 / ⏰ 定时任务 / 🧠 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；10 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
-| `web/static/release.js` | 任务工作台「10.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验/提单与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听与 ODC 连通状态巡检、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转 |
+| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🚀 Master 上线 / 🗺️ 任务流程流转图 / ⏰ 定时任务 / 🧠 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；11 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
+| `web/static/release.js` | 任务工作台「11.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验/提单与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听与 ODC 连通状态巡检、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转 |
 | `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |
 | `web/static/memory.js` | 「🧠 记忆库」页签前端：展示 Claude / AGY / Codex 记忆开关与本地 Hook 状态徽标，并同源内嵌完整 `mem web` 看板 |
 
@@ -237,7 +242,7 @@ mt/
     │   ├── mr-triage.md             # MR 评审意见只读核实与结构化分流报告
     │   ├── mr-draft.md              # MR 交付草稿汇总预览
     │   ├── mr-draft.json            # Commit/MR/禅道备注草稿与建议文件清单
-    │   └── master-release.md        # 10.上线核验与 ODC 工单/Master MR 转正报告
+    │   └── master-release.md        # 11.上线核验与 ODC 工单/Master MR 转正报告
     ├── sql/pending/                 # 待人工审核/执行的 DDL/DML 脚本
     └── evidence/                    # 真实自测截图（含绿框角标高亮，支持 dt40/dt50 子目录）
         └── .chat/                   # 聊天与钉钉讨论贴图（与自测证据图物理隔离）

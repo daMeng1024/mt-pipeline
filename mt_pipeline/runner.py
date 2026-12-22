@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from mt_pipeline.acceptance import AcceptanceRequest, run_acceptance
+from mt_pipeline.acceptance_confirmation import ConfirmAcceptanceRequest, run_confirmation
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database, utc_now_iso
 from mt_pipeline.dingtalk_bot import format_next_actions_menu
@@ -160,6 +161,7 @@ class PipelineRunner:
         self.mr_poller: Optional[Any] = None
         self._active_lock = threading.Lock()
         self._active_tasks: Dict[int, threading.Thread] = {}
+        self.acceptance_previews: Dict[tuple[int, int], Path] = {}
         self._cancel_events: Dict[int, threading.Event] = {}
         self._data_prep = SelftestDataPrepManager(
             config=self.config,
@@ -811,6 +813,9 @@ class PipelineRunner:
                 feedback=feedback,
                 fresh_session=fresh_session,
             )
+
+    def start_acceptance_confirmation(self, task_id: int, coordinator, req: ConfirmAcceptanceRequest) -> None:
+        self._spawn(task_id, run_confirmation, runner=self, coordinator=coordinator, request=req)
 
     def start_acceptance(self, task_id: int, req: AcceptanceRequest) -> None:
         self._spawn(task_id, run_acceptance, runner=self, req=req)
