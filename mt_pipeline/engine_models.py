@@ -17,7 +17,7 @@ CLAUDE_MODEL_ALIASES = [
 ]
 CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 AGY_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"]
-CODEX_DEFAULT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+CODEX_DEFAULT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 Runner = Callable[[List[str], int], str]
 
@@ -48,6 +48,8 @@ def parse_codex_models(text: str) -> Dict[str, Any]:
     models: List[Dict[str, Any]] = []
     efforts: List[str] = []
     for m in data.get("models") or []:
+        if m.get("visibility") == "hide":
+            continue
         slug = str(m.get("slug") or "").strip()
         if not slug:
             continue

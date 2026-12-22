@@ -111,6 +111,41 @@ class _FakePopen:
         self._done = True
 
 
+def test_codex_analyze_persists_session_and_preserves_plan_on_failure(tmp_path, monkeypatch):
+    db, runner, ws, task = _make_runner(tmp_path, tmp_path / "repo")
+    tid = task["id"]
+    db.update_task(tid, engine_overrides={"analyze": {"engine": "codex"}})
+    popen = subprocess.Popen
+    commands = []
+
+    def fake_codex(cmd, *args, **kwargs):
+        if cmd[0] != "codex":
+            return popen(cmd, *args, **kwargs)
+        commands.append(cmd)
+        assert "read-only" in cmd and "--add-dir" not in cmd
+        assert kwargs["stdin"].read()
+        events = [
+            {"type": "thread.started", "thread_id": "codex-1"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": f"# 方案第{len(commands)}轮"}},
+            {"type": "turn.completed"} if len(commands) < 3 else
+            {"type": "turn.failed", "error": {"message": "quota exceeded"}},
+        ]
+        return _FakePopen([json.dumps(e) for e in events], [], 0)
+
+    monkeypatch.setattr(engines_mod.subprocess, "Popen", fake_codex)
+    runner._stage_analyze(tid)
+    assert db.get_task(tid)["session_map"]["analyze"] == "codex-1"
+    runner._stage_analyze(tid, feedback="更新", resume=True)
+    assert "resume" not in commands[0] and commands[1][-2:] == ["codex-1", "-"]
+    assert "resume" in commands[1]
+    plan = ws.read_text(ws.plan_path)
+    assert "# 方案第2轮" in plan
+    with pytest.raises(RuntimeError, match="quota exceeded"):
+        runner._stage_analyze(tid, feedback="再更新", resume=True)
+    assert ws.read_text(ws.plan_path) == plan
+    assert all(r["status"] != "RUNNING" for r in db.list_step_runs(tid))
+
+
 def test_agy_transient_eof_uses_backoff_and_recovers_on_5th_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

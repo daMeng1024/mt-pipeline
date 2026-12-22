@@ -1,4 +1,4 @@
-"""AI 套餐额度只读查询与低频缓存（Claude OAuth / AGY CLI，0 AI 额度）。"""
+"""AI 套餐额度只读查询与低频缓存（Claude OAuth / AGY CLI / Codex CLI，0 AI 额度）。"""
 
 from __future__ import annotations
 
@@ -317,6 +317,94 @@ def fetch_agy_quota(
     return parse_agy_quota_payload(payload, now=now)
 
 
+def parse_codex_quota_payload(
+    payload: Dict[str, Any], *, now: Optional[datetime] = None
+) -> Dict[str, Any]:
+    """兼容 account/rateLimits/read 单额度池与多额度池，重置时间为 Unix 秒。"""
+    pools = dict(payload.get("rateLimitsByLimitId") or {})
+    main = payload.get("rateLimits") or {}
+    if main:
+        pools.setdefault(main.get("limitId") or "codex", main)
+    groups = []
+    plan = ""
+    for key, pool in pools.items():
+        buckets = []
+        for slot in ("primary", "secondary"):
+            item = pool.get(slot) or {}
+            if item.get("usedPercent") is None:
+                continue
+            used = _clamp_pct(item["usedPercent"])
+            remaining = _clamp_pct(100 - used)
+            mins = item.get("windowDurationMins")
+            label = "主窗口" if slot == "primary" else "次窗口"
+            if mins:
+                label = (f"{mins // 1440}d" if mins % 1440 == 0 else
+                         f"{mins // 60}h" if mins % 60 == 0 else f"{mins}m")
+            reset = item.get("resetsAt")
+            iso = datetime.fromtimestamp(reset, timezone.utc).isoformat() if reset else ""
+            local, countdown = format_reset_info(iso, now=now)
+            buckets.append({
+                "id": slot, "label": label, "window": label,
+                "used_pct": used, "remaining_pct": remaining,
+                "reset_at": iso, "reset_at_local": local, "reset_in_text": countdown,
+                "status": _severity_from_remaining(remaining),
+            })
+        if buckets:
+            plan = plan or pool.get("planType") or ""
+            groups.append({"name": pool.get("limitName") or ("订阅额度" if key == "codex" else key),
+                           "description": "", "buckets": buckets})
+    if not groups:
+        raise RuntimeError("Codex 未返回可用的额度窗口，请检查 CLI 登录和套餐")
+    return {"provider": "codex", "title": "Codex", "plan": plan, "groups": groups,
+            "ok": True, "error": "", "stale": False}
+
+
+def fetch_codex_quota(cfg: QuotaConfig) -> Dict[str, Any]:
+    """通过 CLI 的 stdio 协议只读查额度，不创建会话，不读取登录文件。"""
+    try:
+        proc = subprocess.Popen(
+            ["codex", "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8",
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("未找到 codex 命令") from exc
+
+    def send(message: Dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.flush()
+
+    def receive(request_id: int) -> Dict[str, Any]:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            response = json.loads(line)
+            if response.get("id") != request_id or "method" in response:
+                continue
+            if "error" in response:
+                raise RuntimeError("Codex 额度查询失败，请检查 CLI 版本、网络和 ChatGPT 登录状态")
+            return response["result"]
+        raise RuntimeError("Codex 额度查询超时或进程提前退出")
+
+    with proc:
+        timer = threading.Timer(cfg.timeout_sec, proc.kill)
+        timer.start()
+        try:
+            send({"id": 1, "method": "initialize", "params": {
+                "clientInfo": {"name": "mt_pipeline", "version": "0.4.0"}}})
+            receive(1)
+            send({"method": "initialized"})
+            send({"id": 2, "method": "account/rateLimits/read"})
+            return parse_codex_quota_payload(receive(2))
+        finally:
+            timer.cancel()
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 class QuotaService:
     """线程安全的多套餐额度只读缓存服务（默认 10 分钟缓存，支持手动刷新与动态调整缓存周期）。"""
 
@@ -338,6 +426,7 @@ class QuotaService:
         self._fetchers: Dict[str, Callable[[QuotaConfig], Dict[str, Any]]] = fetchers or {
             "claude": fetch_claude_quota,
             "agy": fetch_agy_quota,
+            "codex": fetch_codex_quota,
         }
 
     @property
@@ -392,7 +481,7 @@ class QuotaService:
                 p.strip().lower() for p in self._quota_cfg.providers if p.strip()
             ]
             if not providers_order:
-                providers_order = ["claude", "agy"]
+                providers_order = ["claude", "agy", "codex"]
 
             results = self._fetch_all(providers_order)
             fetched_at_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -413,9 +502,7 @@ class QuotaService:
                         stale_copy["error"] = err_msg
                         self._provider_snapshots[pname] = stale_copy
                     else:
-                        title = "Claude" if pname == "claude" else (
-                            "Antigravity (AGY)" if pname == "agy" else pname
-                        )
+                        title = {"claude": "Claude", "agy": "Antigravity (AGY)", "codex": "Codex"}.get(pname, pname)
                         self._provider_snapshots[pname] = {
                             "provider": pname,
                             "title": title,
@@ -470,7 +557,7 @@ class QuotaService:
         ]
         ordered = [
             self._provider_snapshots[p]
-            for p in providers_order
+            for p in (providers_order or self._provider_snapshots)
             if p in self._provider_snapshots
         ]
         return {

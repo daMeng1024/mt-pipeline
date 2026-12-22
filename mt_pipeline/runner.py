@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from mt_pipeline.acceptance import AcceptanceRequest, run_acceptance
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database, utc_now_iso
 from mt_pipeline.dingtalk_bot import format_next_actions_menu
@@ -810,6 +811,9 @@ class PipelineRunner:
                 feedback=feedback,
                 fresh_session=fresh_session,
             )
+
+    def start_acceptance(self, task_id: int, req: AcceptanceRequest) -> None:
+        self._spawn(task_id, run_acceptance, runner=self, req=req)
 
     def triage_mr_comments(
         self,
@@ -1839,6 +1843,7 @@ class PipelineRunner:
         workspace: TaskWorkspace,
         resume_session_id: Optional[str] = None,
         timeout_policy: Optional[Callable[[float], Optional[str]]] = None,
+        existing_run_id: Optional[int] = None,
         cwd_override: Optional[Path] = None,
         extra_dirs_override: Optional[List[Path]] = None,
         cancel_event_override: Optional[threading.Event] = None,
@@ -1867,7 +1872,7 @@ class PipelineRunner:
                 )
                 avail_models_for_log = list(m_res.get("available_models") or [])
 
-        run_id = self.db.create_step_run(
+        run_id = existing_run_id or self.db.create_step_run(
             task_id=task_id,
             stage=stage,
             engine=eng_cfg.engine,
@@ -1942,7 +1947,7 @@ class PipelineRunner:
             )
 
         def _save_session_if_engine_matches(sid: str) -> None:
-            if not sid:
+            if not sid or stage == "acceptance":
                 return
             latest = self.db.get_task(task_id)
             if not latest:
@@ -1960,9 +1965,13 @@ class PipelineRunner:
             task_id, resume_session_id
         )
         extra_dirs: List[Path] = []
-        if self.config.paths.agent_root_dir:
+        if eng_cfg.engine.strip().lower() == "codex":
+            # --add-dir 是写授权。公共脚本、只读参考仓、造数时的业务仓只需可读。
+            if not eng_cfg.readonly and stage in ("implement", "selftest") and not cwd_override:
+                extra_dirs = [Path(row["path"]) for row in self.db.list_task_locked_slots(task_id)]
+        elif stage != "acceptance" and self.config.paths.agent_root_dir:
             extra_dirs.append(Path(self.config.paths.agent_root_dir))
-        if extra_dirs_override:
+        if extra_dirs_override and eng_cfg.engine.strip().lower() != "codex":
             for p in extra_dirs_override:
                 if p and p not in extra_dirs:
                     extra_dirs.append(p)

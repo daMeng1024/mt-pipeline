@@ -43,7 +43,8 @@ from .cron_admin import (
     text_hash,
     validate_new_text,
 )
-from .engines import _clean_engine_env, _extract_engine_text, build_engine_command, parse_stream_line
+from .codex_cli import CodexStream
+from .engines import _clean_engine_env, _extract_engine_text, build_engine_command, engine_stdin, parse_stream_line
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 10
@@ -199,15 +200,18 @@ def default_analyze_runner(engine_cfg: StageEngineConfig, prompt: str, cwd: Path
         return "## 需求理解\nmock 引擎：不做改动。\n\n```files\n```\n"
     cmd_info = build_engine_command(engine_cfg, prompt=prompt, cwd=cwd, add_dirs=add_dirs)
     try:
-        r = subprocess.run(
-            cmd_info.cmd, cwd=str(cwd), env=_clean_engine_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=max(30, int(engine_cfg.timeout_sec or 240)),
-        )
+        with engine_stdin(cmd_info.engine, prompt) as stdin:
+            r = subprocess.run(
+                cmd_info.cmd, cwd=str(cwd), env=_clean_engine_env(), stdin=stdin, capture_output=True, text=True,
+                timeout=max(30, int(engine_cfg.timeout_sec or 240)),
+            )
     except FileNotFoundError as exc:
         raise CronAdminError(f"未找到引擎可执行文件: {cmd_info.cmd[0]}") from exc
     except subprocess.TimeoutExpired as exc:
         raise CronAdminError(f"AI 分析超时（{engine_cfg.timeout_sec}s）") from exc
     text = _extract_engine_text(cmd_info.engine, r.stdout)
+    if cmd_info.engine == "codex" and (r.returncode or not text):
+        raise CronAdminError("Codex 分析失败或未返回完整报告")
     if r.returncode != 0 and not text.strip():
         raise CronAdminError(f"AI 引擎退出码 {r.returncode}: {(r.stderr or '').strip()[-400:]}")
     return text
@@ -230,12 +234,14 @@ def default_exec_runner(
     max_tools = int(engine_cfg.max_tool_calls or 0)
     final_text = ""
     raw_out: List[str] = []
+    codex = CodexStream() if eng == "codex" else None
     tool_calls = 0
     try:
-        proc = subprocess.Popen(
-            cmd_info.cmd, cwd=str(cwd), env=_clean_engine_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, bufsize=1,
-        )
+        with engine_stdin(cmd_info.engine, prompt) as stdin:
+            proc = subprocess.Popen(
+                cmd_info.cmd, cwd=str(cwd), env=_clean_engine_env(), stdin=stdin, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, bufsize=1,
+            )
     except FileNotFoundError as exc:
         raise CronAdminError(f"未找到引擎可执行文件: {cmd_info.cmd[0]}") from exc
 
@@ -253,9 +259,13 @@ def default_exec_runner(
             lf.write(f"$ {cmd_info.display}\n")
             assert proc.stdout is not None
             for line in proc.stdout:
-                lf.write(line)
-                raw_out.append(line)
-                parsed = parse_stream_line(cmd_info.engine, line)
+                parsed = parse_stream_line(cmd_info.engine, line, codex)
+                if codex:
+                    if parsed.get("log_line"):
+                        lf.write(parsed["log_line"] + "\n")
+                else:
+                    lf.write(line)
+                    raw_out.append(line)
                 if parsed.get("final_text"):
                     final_text = str(parsed["final_text"])
                 if parsed.get("trace_kind") == "tool_use":
@@ -268,6 +278,8 @@ def default_exec_runner(
         rc = proc.wait()
     finally:
         timer.cancel()
+    if codex and not killed["reason"] and (rc or codex.failure(rc)):
+        return rc or 1, codex.failure(rc) or "Codex 执行失败"
     if not final_text:
         final_text = _extract_engine_text(cmd_info.engine, "".join(raw_out))
     if killed["reason"]:

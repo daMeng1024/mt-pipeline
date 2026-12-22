@@ -100,7 +100,7 @@ def test_build_engine_commands(tmp_path: Path) -> None:
     )
     assert c3.cmd[:2] == ["codex", "exec"]
     assert "workspace-write" in c3.cmd
-    assert c3.cmd[-1] == "fix bug"
+    assert c3.cmd[-1] == "-" and "fix bug" not in c3.cmd and "--json" in c3.cmd
 
 
 def test_parse_stream_line() -> None:
@@ -264,7 +264,7 @@ def test_resume_commands_and_takeover(tmp_path: Path) -> None:
         cwd=tmp_path,
         resume_session_id="cx-789",
     )
-    assert x_res.cmd[:3] == ["codex", "exec", "resume"]
+    assert x_res.cmd[:2] == ["codex", "exec"] and "resume" in x_res.cmd
     assert "cx-789" in x_res.cmd
 
     tk = format_takeover_command("claude", tmp_path, "sid-123")

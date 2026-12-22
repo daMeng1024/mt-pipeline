@@ -7,14 +7,17 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from mt_pipeline.codex_cli import CodexStream
 from mt_pipeline.config import (
     DEFAULT_CLAUDE_READONLY_TOOLS,
     DEFAULT_CLAUDE_WRITE_TOOLS,
@@ -87,6 +90,7 @@ _AGY_TRANSIENT_RETRY_DELAYS_SEC = (5, 10, 20, 30)
 _MISSING_SESSION_PATTERNS = (
     re.compile(r"conversation\s+[\"']?[^\"'\n]+[\"']?\s+not\s+found", re.IGNORECASE),
     re.compile(r"no\s+conversation\s+found", re.IGNORECASE),
+    re.compile(r"thread .*?not found|no rollout found for thread|could not find (?:session|thread)", re.IGNORECASE),
     re.compile(r"session\s+[\"']?[^\"'\n]+[\"']?\s+not\s+found", re.IGNORECASE),
 )
 
@@ -120,7 +124,7 @@ def format_takeover_command(engine: str, repo_path: str | Path, session_id: str)
     if eng == "agy":
         return f"cd {cwd_q} && agy --conversation {sid_q}"
     if eng == "codex":
-        return f"cd {cwd_q} && codex exec resume {sid_q}"
+        return f"cd {cwd_q} && codex resume {sid_q}"
     return ""
 
 
@@ -198,28 +202,27 @@ def build_engine_command(
         return TupleCommand(cmd=cmd, display=display, engine=eng)
 
     if eng == "codex":
+        # -C / --sandbox / --add-dir 是 exec 父命令参数，续聊也必须显式带上。
+        cmd = ["codex", "exec", "-C", str(cwd.resolve()), "--sandbox",
+               "read-only" if engine_cfg.readonly else "workspace-write"]
+        if not engine_cfg.readonly:
+            for d in dict.fromkeys(Path(d).resolve() for d in extra_dirs):
+                if d != cwd.resolve():
+                    cmd.extend(["--add-dir", str(d)])
         if resume_session_id:
-            cmd = ["codex", "exec", "resume"]
-            if engine_cfg.model:
-                cmd.extend(["-m", engine_cfg.model])
-            if effort:
-                cmd.extend(["-c", f"model_reasoning_effort={effort}"])
-            cmd.extend(extra)
-            cmd.extend([resume_session_id, prompt])
-        else:
-            cmd = ["codex", "exec"]
-            if engine_cfg.model:
-                cmd.extend(["-m", engine_cfg.model])
-            if effort:
-                cmd.extend(["-c", f"model_reasoning_effort={effort}"])
-            cmd.extend(
-                ["--sandbox", "read-only" if engine_cfg.readonly else "workspace-write"]
-            )
-            cmd.extend(["-C", str(cwd)])
-            cmd.extend(extra)
-            cmd.append(prompt)
-        display = _redact_prompt_in_cmd(cmd, prompt_idx=len(cmd) - 1)
-        return TupleCommand(cmd=cmd, display=display, engine=eng)
+            cmd.append("resume")
+        cmd.append("--json")
+        if not (cwd / ".git").exists():
+            cmd.append("--skip-git-repo-check")
+        if engine_cfg.model:
+            cmd.extend(["-m", engine_cfg.model])
+        if effort:
+            cmd.extend(["-c", f"model_reasoning_effort={effort}"])
+        cmd.extend(extra)
+        if resume_session_id:
+            cmd.append(resume_session_id)
+        cmd.append("-")
+        return TupleCommand(cmd=cmd, display=shlex.join(cmd), engine=eng)
 
     if eng == "mock":
         return TupleCommand(cmd=["mock"], display="mock-engine", engine="mock")
@@ -227,6 +230,18 @@ def build_engine_command(
     raise ValueError(
         f"不支持的引擎类型: {engine_cfg.engine}（可选: claude / agy / codex / mock）"
     )
+
+
+@contextmanager
+def engine_stdin(engine: str, prompt: str):
+    """Codex 从匿名文件读取长提示词，避免参数长度限制和进程列表泄露。"""
+    if engine != "codex":
+        yield subprocess.DEVNULL
+        return
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stream:
+        stream.write(prompt)
+        stream.seek(0)
+        yield stream
 
 
 def _redact_prompt_in_cmd(cmd: List[str], prompt_idx: int) -> str:
@@ -331,12 +346,14 @@ def _format_denials(obj: Dict[str, Any]) -> List[str]:
     return denials
 
 
-def parse_stream_line(engine: str, line: str) -> Dict[str, Any]:
+def parse_stream_line(engine: str, line: str, codex: Optional[CodexStream] = None) -> Dict[str, Any]:
     """解析单行流式/JSON输出，返回结构化轨迹事件与元数据。"""
     s = line.strip()
     if not s:
         return {}
 
+    if engine == "codex":
+        return (codex or CodexStream()).feed(s)
     if engine in ("claude", "agy"):
         try:
             obj = json.loads(s)
@@ -622,6 +639,14 @@ def parse_stream_line(engine: str, line: str) -> Dict[str, Any]:
 
 
 def _extract_engine_text(engine: str, stdout: str) -> str:
+    if engine == "codex":
+        stream = CodexStream()
+        final = ""
+        for line in stdout.splitlines():
+            event = stream.feed(line)
+            if "final_text" in event:
+                final = event["final_text"]
+        return "" if stream.failure(0) else final
     raw = (stdout or "").strip()
     if not raw:
         return ""
@@ -827,6 +852,9 @@ def _run_mock_stage(
         workspace.write_text(workspace.review_report_path, report)
         out = "[mock] 独立审查通过"
 
+    elif stage == "acceptance":
+        out = "验收结论：阻塞\nmock 仅演练流程，未打开真实浏览器，不能判定通过。"
+
     elif stage == "mr_triage":
         report = (
             f"# MR 评审意见只读核实报告（#{zentao_id}）\n\n"
@@ -993,7 +1021,7 @@ def run_engine(
         if d and d.exists() and d not in add_dirs:
             add_dirs.append(d)
     agent_root_env = os.environ.get("MT_AGENT_ROOT", "").strip()
-    if agent_root_env:
+    if agent_root_env and stage != "acceptance" and engine_cfg.engine.strip().lower() != "codex":
         agent_root = Path(agent_root_env)
         if agent_root.exists() and agent_root not in add_dirs:
             add_dirs.append(agent_root)
@@ -1006,6 +1034,8 @@ def run_engine(
         resume_session_id=resume_session_id,
         prior_session_cost_usd=prior_session_cost_usd,
     )
+    if cmd_info.engine == "codex" and engine_cfg.readonly:
+        add_dirs = []
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
     env = _clean_engine_env()
@@ -1024,6 +1054,8 @@ def run_engine(
     fuse_reason = ""
     timeout_reason = ""
     cancelled = False
+    codex = CodexStream() if cmd_info.engine == "codex" else None
+    stream_error = ""
     overall_start = time.monotonic()
 
     with log_file.open("w", encoding="utf-8", buffering=1) as lf:
@@ -1055,16 +1087,17 @@ def run_engine(
             start_ts = time.monotonic()
 
             try:
-                proc = subprocess.Popen(
-                    cmd_info.cmd,
-                    cwd=str(cwd),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    env=env,
-                )
+                with engine_stdin(cmd_info.engine, prompt) as stdin:
+                    proc = subprocess.Popen(
+                        cmd_info.cmd,
+                        cwd=str(cwd),
+                        stdin=stdin,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                        env=env,
+                    )
             except FileNotFoundError:
                 last_rc = 127
                 msg = f"未找到引擎可执行文件: {cmd_info.cmd[0]}"
@@ -1160,7 +1193,7 @@ def run_engine(
             fuse_reason = ""
             assert proc.stdout is not None
             for raw_line in proc.stdout:
-                parsed = parse_stream_line(cmd_info.engine, raw_line)
+                parsed = parse_stream_line(cmd_info.engine, raw_line, codex)
                 if parsed.get("session_id") and parsed["session_id"] != captured_session_id:
                     captured_session_id = parsed["session_id"]
                     if on_session:
@@ -1265,6 +1298,14 @@ def run_engine(
                 if fuse_reason
                 else (124 if timed_out else (130 if cancelled else proc.returncode))
             )
+            if codex and not (cancelled or timed_out or fuse_reason):
+                stream_error = codex.failure(last_rc)
+                if stream_error:
+                    last_rc = last_rc or 1
+                    final_text = ""
+                    lf.write(f"[{_ts()}] [错误] {stream_error}\n")
+                    if trace_writer:
+                        trace_writer.emit("error", stream_error)
             if all_denials:
                 lf.write(
                     f"[{_ts()}] [权限拦截] 共 {len(all_denials)} 项被拒:\n"
@@ -1357,7 +1398,7 @@ def run_engine(
         err_summary = timeout_reason or f"引擎执行超时（>{engine_cfg.timeout_sec}s）"
     elif last_rc != 0:
         err_summary = (
-            summarize_stderr_error(stderr_lines) or output_text or f"exit={last_rc}"
+            stream_error or summarize_stderr_error(stderr_lines) or output_text or f"exit={last_rc}"
         ).strip()[:600]
 
     turn_cost = (

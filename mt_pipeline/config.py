@@ -91,13 +91,13 @@ class MrWatchConfig(BaseModel):
 
 
 class QuotaConfig(BaseModel):
-    """AI 套餐额度只读缓存配置（Claude OAuth / AGY CLI，0 AI 额度）。"""
+    """AI 套餐额度只读缓存配置（Claude OAuth / AGY CLI / Codex CLI，0 AI 额度）。"""
 
     enabled: bool = True
     cache_ttl_sec: int = 600  # 默认 10 分钟（600 秒）缓存；0 表示仅手动刷新
     min_manual_interval_sec: int = 15  # 手动刷新最小保护间隔，避免频繁触发上游 429
     timeout_sec: int = 15
-    providers: List[str] = Field(default_factory=lambda: ["claude", "agy"])
+    providers: List[str] = Field(default_factory=lambda: ["claude", "agy", "codex"])
     claude_credentials_path: str = "~/.claude/.credentials.json"
     claude_usage_url: str = "https://api.anthropic.com/api/oauth/usage"
     agy_bin: str = "agy"

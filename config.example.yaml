@@ -98,6 +98,7 @@ quotas:
   providers:
     - "claude"
     - "agy"
+    - "codex"  # 通过已登录的 Codex CLI 只读查询，不发起 AI 对话
 
 # 本机项目标准化契约（构建/单测/启动/项目红线），集中维护不污染业务仓库 git
 projects:

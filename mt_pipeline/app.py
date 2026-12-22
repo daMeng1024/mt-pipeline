@@ -29,6 +29,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
+from mt_pipeline.acceptance import AcceptanceRequest
 from mt_pipeline.config import AppConfig, load_config
 from mt_pipeline.cron_admin import CronAdmin, build_cron_router
 from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
@@ -1484,6 +1485,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "requirement": (ws.requirement_path, "需求解读与流程图 (requirement.md)"),
             "plan": (ws.plan_path, "实施方案 (plan.md)"),
             "review": (ws.review_report_path, "独立代码审查 (code-review.md)"),
+            "acceptance": (ws.acceptance_path, "公共测试环境验收报告"),
             "selftest": (ws.selftest_report_path, "本地自测报告 (selftest-report.md)"),
             "selftest_data": (ws.selftest_data_path, "测试数据准备清单 (selftest-data.md)"),
             "build_test": (ws.build_test_report_path, "构建与单测报告 (build-test-report.md)"),
@@ -2229,6 +2231,23 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             return payload
         except MasterReleaseError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/acceptance", status_code=202)
+    def start_acceptance(task_id: int, req: AcceptanceRequest) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] != TaskStatus.DELIVERED.value:
+            raise HTTPException(status_code=409, detail="仅已交付任务可以进行测试环境验收")
+        if not req.deployed:
+            raise HTTPException(status_code=400, detail="请先确认当前版本已部署到公共测试环境")
+        if not task.get("workspace_dir") or not Path(task["workspace_dir"]).is_dir():
+            raise HTTPException(status_code=409, detail="缺少任务工作区，无法读取验收依据")
+        try:
+            ctx.runner.start_acceptance(task_id, req)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"ok": True, "stage": "acceptance"}
 
     # ---------- GitLab MR 评审意见闭环 & 单任务预算微调 ----------
     @app.post("/api/tasks/{task_id}/mr-watch/poll")

@@ -31,6 +31,7 @@ _STAGE_REPORT_FILENAMES = frozenset(
         "implement-report.md",
         "build-test-report.md",
         "selftest-report.md",
+        "acceptance.md",
         "selftest-data.md",
         "code-review.md",
         "mr-triage.md",
@@ -196,6 +197,10 @@ class TaskWorkspace:
     @property
     def build_test_report_path(self) -> Path:
         return self.docs_dir / "build-test-report.md"
+
+    @property
+    def acceptance_path(self) -> Path:
+        return self.docs_dir / "acceptance.md"
 
     @property
     def selftest_report_path(self) -> Path:
@@ -449,6 +454,7 @@ class TaskWorkspace:
             "build_test_report_md": self.read_text(self.build_test_report_path),
             "selftest_data_md": self.read_text(self.selftest_data_path),
             "selftest_report_md": self.read_text(self.selftest_report_path),
+            "acceptance_md": self.read_text(self.acceptance_path),
             "selftest_progress": self.read_selftest_progress(),
             "review_report_md": self.read_text(self.review_report_path),
             "mr_triage_md": self.read_text(self.mr_triage_path),

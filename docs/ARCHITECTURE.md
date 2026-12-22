@@ -186,7 +186,9 @@ sequenceDiagram
 | `mt_pipeline/odc_client.py` | OceanBase Developer Center（ODC 4.4.x）纯标准库客户端：SPKI 公钥解析与 RSA PKCS#1 v1.5 密码加密、XSRF 会话管理、生产库自动发现、单库(`ASYNC`)/多库(`MULTIPLE_ASYNC`)工单提交与 `--check` CLI 只读自检 |
 | `mt_pipeline/master_release.py` | 「订单组代码提交通知群」0 额度轮询与上线编排：测试 `@本人` 提 master 信号识别、跨仓/外部手工 Master MR 检索、三级冲突自愈（自动合入 `origin/master` / 受限预算 AI 解轻量位置冲突 + 全局构建锁编译门禁 / 失败无损回滚告警）、ODC 指纹幂等提单、Master MR 去 Draft 指派组长回读校验与研发控制群汇总推送 |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
-| `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI 套餐额度只读缓存查询 |
+| `mt_pipeline/acceptance.py`、`acceptance_login.cjs`、`web/static/acceptance.js` | 交付后可选验收。手动确认部署后，通过 `POST /api/tasks/{id}/acceptance` 在独立的有头 Playwright 会话登录公共测试环境。复用任务自测引擎、并发锁、预算和中止机制，保留浏览器窗口。执行记录使用 `acceptance`，不改变交付状态、不触发上线 |
+| `mt_pipeline/codex_cli.py` | 解析 `codex exec --json` 的会话、工具、回复、失败与 token 事件。只在收到 `turn.completed` 后交付最终回复，按工具条目 ID 计次 |
+| `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI / Codex 套餐额度只读缓存查询。Codex 通过本机 app-server 标准输入输出调用 `account/rateLimits/read`，不创建对话 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
 | `mt_pipeline/selftest_data_prep.py` | 后台测试数据并行准备协调器（与 `IMPLEMENT` + `BUILD_TEST` 并行）：阶段 A 按定稿方案走公共测试环境正常业务流程预造单据（数据库只读、不起本地 Java 服务、业务仓只读），阶段 B 在编码后 0 AI 额度解析 `TEST_DATA_DELTA` 按需增量补造，锁死外部三方 API 显式白名单门禁，进入 `SELFTEST` 前限时汇合软降级 |
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`，续测保护 `resuming` 防止 `init` 清空已通过项）与后台监控（失败/排查、超时未打卡控制群告警） |
@@ -228,6 +230,7 @@ mt/
     │   ├── implement-report.md      # 编码实现报告
     │   ├── build-test-report.md     # 编译与单测硬门禁报告
     │   ├── selftest-data.md         # 并行准备的测试数据清单（正常业务流程预造单号与核验快照）
+    │   ├── acceptance.md            # 公共测试环境验收报告，最终截图在 evidence/acceptance-<run_id>.png
     │   ├── selftest-report.md       # 自测报告
     │   ├── selftest-progress.json   # 自测检查点打卡进度（重跑时旧文件另存 .prev.json）
     │   ├── code-review.md           # 独立代码审查与需求覆盖对照
@@ -249,7 +252,9 @@ mt/
    - 跨阶段打回（审查 P0 阻断、人工自测打回、MR 评审修复、第 2 轮构建失败）默认切 **Fresh Context**，避免长会话上下文腐化；
    - 方案讨论按 `step_runs` 真实 `session_id` 精确统计「第 X 次会话 · 第 Y 轮」，开启新会话后腐化提示立即清零；
    - 按任务/阶段动态切换不同 AI 引擎（如 `claude` → `codex`/`agy`）时，自动清理该阶段旧 `session_id` 防止跨 CLI 恢复冲突。
+   - Codex 用标准输入传递提示词，`thread.started` 返回的 ID 存入阶段会话。自动续聊用 `codex exec resume`，终端接管用 `codex resume`。首次及续聊均显式设置沙箱，编码和自测只附加任务产物目录及本任务已锁定仓库，造数仅以产物目录为工作区。
 2. **多层成本与行为熔断**：
+   - Codex 只上报 token 用量，不计入美元累计值。工具次数和超时限制仍生效。
    - 单任务累计总预算上限 + 单阶段单轮费用上限（`--max-budget-usd`）+ 单阶段工具调用轮次上限；
    - `--resume` 续聊通过会话成本水位做增量差值计费，避免重复累加历史会话费用；
    - 网页与钉钉群均支持随时微调预算、设为不限或切换引擎。

@@ -1126,6 +1126,7 @@ function renderDetail() {
   const keepMoreOpen = state.lastHeaderTaskId === t.id && Boolean(document.querySelector('#detailHeaderActions details.more-menu[open]'));
   state.lastHeaderTaskId = t.id;
   document.getElementById('detailHeaderActions').innerHTML = `
+    ${t.status === 'DELIVERED' && !t.is_running ? `<button type="button" class="primary mini-btn" onclick="openAcceptance(${t.id})">开始验收</button>` : ''}
     ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="直接对当前分支代码提修改意见，改完走构建/自测/审查停在闸门 B（绝不自动 push）" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
     <button type="button" class="mini-btn icon-btn" title="刷新当前任务详情" onclick="reloadSelectedDetail(true)">⟳</button>
     <details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
@@ -2054,6 +2055,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const deliveredBadge = isDelivered ? '<span class="status-badge st-DELIVERED">✓ 已交付</span>' : '';
 
     tabBody = `
+      ${acceptanceCard(t, art.acceptance_md, latestRunOf('acceptance'), renderModuleRunBar('acceptance', '测试环境验收', false))}
       ${mrWatchHtml}
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
@@ -5917,6 +5919,14 @@ function refreshBudgetRowModelOptions(st, engineChanged, modelChanged) {
   const info = getActiveBudgetStageMap()[st] || {};
   const defEng = info.default_engine || 'claude';
   const isDefaultEng = eng === defEng;
+  const usd = document.getElementById(`bg_stage_usd_${st}`);
+  if (usd) {
+    usd.disabled = eng === 'codex';
+    usd.title = eng === 'codex' ? 'Codex 仅上报 token 用量，无法按美元熔断。可设置工具次数上限。' : '';
+    usd.nextElementSibling.textContent = eng === 'codex'
+      ? '仅统计 token'
+      : (state.budgetModalMode === 'global' ? '基线 ' : '默认 ') + (info.default_usd > 0 ? '$' + Number(info.default_usd).toFixed(2) : '不限');
+  }
   const savedDraft = state.budgetModalDrafts?.[st]?.[eng];
   const modInput = document.getElementById(`bg_stage_mod_${st}`);
   if (engineChanged) {

@@ -214,6 +214,7 @@ def test_quota_api_endpoints(tmp_path: Path) -> None:
                 "plan": "pro",
                 "groups": [{"name": "订阅额度", "buckets": []}],
             },
+            "codex": lambda _: {"provider": "codex", "title": "Codex", "groups": []},
             "agy": lambda _: {
                 "provider": "agy",
                 "title": "Antigravity (AGY)",
@@ -232,7 +233,7 @@ def test_quota_api_endpoints(tmp_path: Path) -> None:
     assert q1.status_code == 200
     body = q1.json()
     assert body["from_cache"] is False
-    assert [p["provider"] for p in body["providers"]] == ["claude", "agy"]
+    assert [p["provider"] for p in body["providers"]] == ["claude", "agy", "codex"]
 
     q2 = client.get("/api/quotas")
     assert q2.status_code == 200

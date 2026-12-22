@@ -320,7 +320,7 @@ def evaluate_proof_of_work(task: Dict[str, Any], workspace: Any) -> Dict[str, An
     # 2. 自测实证证据
     mode = (task.get("selftest_mode") or "auto_local").lower()
     selftest_md = workspace.read_text(workspace.selftest_report_path)
-    ev_files = [p.name for p in workspace.list_real_evidence_files()]
+    ev_files = [p.name for p in workspace.list_real_evidence_files() if not p.name.startswith("acceptance-")]
     if mode == "unit_only":
         items.append(
             {
