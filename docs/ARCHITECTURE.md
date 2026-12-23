@@ -229,7 +229,7 @@ mt/
 │       ├── task-{id}-{stage}-{run}.log           # 引擎原始 stdout/stderr 日志
 │       ├── task-{id}-{stage}-{run}.events.jsonl  # 结构化实时轨迹事件
 │       └── task-{id}-{stage}-{run}.prompt.md     # 本轮发给引擎的完整提示词
-└── ~/agent-workspace/tasks/{zentao_id}-{slug}/   # 任务业务产物（独立于业务代码仓）
+└── ~/agent-workspace/{tasks|bugs}/{zentao_id}-{slug}/  # Task 用 tasks，Bug 用 bugs，已绑定的历史目录按 workspace_dir 读取
     ├── docs/
     │   ├── zentao.md                # 工单原文与补充说明
     │   ├── requirement.md           # 大白话 + Mermaid 业务流程图需求解读

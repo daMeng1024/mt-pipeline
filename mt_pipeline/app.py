@@ -1113,6 +1113,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             )
         ws = TaskWorkspace.ensure(
             ctx.config.paths.agent_workspace_root,
+            item_type=task["item_type"],
             zentao_id=task["zentao_id"],
             title=task.get("title") or f"禅道 {task['zentao_id']}",
             project=task["project"],
@@ -2213,10 +2214,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     def trigger_zentao_master_release(
         zentao_id: str, req: MasterReleaseRequest
     ) -> Dict[str, Any]:
-        _, zid, _ = parse_zentao_ref(zentao_id, base_url=ctx.config.paths.zentao_base_url)
+        kind, zid, _ = parse_zentao_ref(zentao_id, base_url=ctx.config.paths.zentao_base_url)
         try:
             report = ctx.master_release.execute_release(
                 zentao_id=zid,
+                item_type=kind if re.match(r"^(task|bug)", zentao_id, re.I) else "",
                 trigger_source="API 按单号触发",
                 dry_run=req.dry_run,
                 strategy_override=req.strategy_override,

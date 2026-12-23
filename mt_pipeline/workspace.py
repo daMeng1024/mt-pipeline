@@ -73,11 +73,15 @@ def stamp_markdown_updated_at(
 
 
 class TaskWorkspace:
-    """管理单个任务在 ~/agent-workspace/tasks/<id>-<slug>/ 下的标准文件。"""
+    """管理 Task 和 Bug 各自的工作目录与阶段产物。"""
 
     def __init__(self, root: Path | str, task_dir: Path | str) -> None:
         self.root = Path(root)
         self.dir = Path(task_dir)
+
+    @staticmethod
+    def item_root(workspace_root: Path | str, item_type: str) -> Path:
+        return Path(workspace_root).expanduser() / ("bugs" if item_type == "bug" else "tasks")
 
     @classmethod
     def ensure(
@@ -87,18 +91,18 @@ class TaskWorkspace:
         zentao_id: str,
         title: str,
         project: str,
+        item_type: str = "task",
         branch: str = "",
         existing_dir: Optional[str] = None,
     ) -> "TaskWorkspace":
-        root = Path(workspace_root)
-        tasks_root = root / "tasks"
-        tasks_root.mkdir(parents=True, exist_ok=True)
+        root = Path(workspace_root).expanduser()
 
         if existing_dir:
+            # 保留已绑定的历史路径，避免旧 Bug 重跑时丢失文档和附件。
             task_dir = Path(existing_dir)
         else:
-            # 若已存在同禅道号前缀目录，复用它，避免重复建目录
-            existing_matches = sorted(tasks_root.glob(f"{zentao_id}-*"))
+            tasks_root = cls.item_root(root, item_type)
+            existing_matches = sorted(p for p in tasks_root.glob(f"{zentao_id}-*") if p.is_dir())
             if existing_matches:
                 task_dir = existing_matches[0]
             else:

@@ -99,7 +99,7 @@ CONFLICT_MARKER_RE = re.compile(r"(?m)^(?:<{7}\s|={7}\s*$|>{7}\s)")
 
 @dataclass
 class ReleaseTriggerSignal:
-    item_type: str  # task | bug
+    item_type: str  # task | bug，纯单号留空，沿用本地记录的类型
     zentao_id: str
     sender_name: str
     sender_open_id: str
@@ -169,13 +169,13 @@ def _extract_zentao_from_text(text: str) -> Optional[Tuple[str, str]]:
         return m_typed.group(1).lower(), m_typed.group(2)
     m_hash = re.search(r"#(\d{4,6})(?!\d)", s)
     if m_hash:
-        return "task", m_hash.group(1)
+        return "", m_hash.group(1)
     # 剔除 URL 与 @数字串（钉钉引用里有时会出现 @591100991 这种 9 位账号数字）后找 4~6 位单号
     cleaned = re.sub(r"https?://\S+", " ", s)
     cleaned = re.sub(r"@\d+", " ", cleaned)
     m_plain = re.search(r"(?<![A-Za-z0-9_/-])(\d{4,6})(?![A-Za-z0-9_/-])", cleaned)
     if m_plain:
-        return "task", m_plain.group(1)
+        return "", m_plain.group(1)
     return None
 
 
@@ -690,20 +690,20 @@ class MasterReleaseCoordinator:
     # ---------- 任务上下文与 SQL 资料定位 ----------
 
     def _find_local_task_and_workspace(
-        self, zentao_id: str
+        self, zentao_id: str, item_type: str = ""
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
-        matched_task = self.db.latest_task_for_release(str(zentao_id))
+        matched_task = self.db.latest_task_for_release(str(zentao_id), item_type)
         ws_dir: Optional[Path] = None
         if matched_task and matched_task.get("workspace_dir"):
             cand = Path(str(matched_task["workspace_dir"])).expanduser()
             if cand.is_dir():
                 ws_dir = cand
         if ws_dir is None:
-            ws_root = Path(self.config.paths.agent_workspace_root).expanduser() / "tasks"
-            if ws_root.is_dir():
-                matches = sorted(ws_root.glob(f"{zentao_id}-*"))
-                if matches:
-                    ws_dir = matches[0]
+            ws_root = TaskWorkspace.item_root(
+                self.config.paths.agent_workspace_root,
+                (matched_task or {}).get("item_type") or item_type,
+            )
+            ws_dir = min((p for p in ws_root.glob(f"{zentao_id}-*") if p.is_dir()), default=None)
         return matched_task, ws_dir
 
     def _collect_zentao_delivery_note(
@@ -814,6 +814,7 @@ class MasterReleaseCoordinator:
         self,
         *,
         zentao_id: str,
+        item_type: str,
         gitlab_project: str,
         mr: Dict[str, Any],
         local_task: Optional[Dict[str, Any]],
@@ -1085,6 +1086,8 @@ class MasterReleaseCoordinator:
             ws = TaskWorkspace.ensure(
                 Path(self.config.paths.agent_workspace_root).expanduser(),
                 zentao_id=zentao_id,
+                item_type=item_type,
+                existing_dir=(local_task or {}).get("workspace_dir"),
                 title=str(mr.get("title") or zentao_id),
                 project=project_key,
                 branch=source_branch,
@@ -1293,7 +1296,7 @@ class MasterReleaseCoordinator:
         self,
         *,
         zentao_id: str,
-        item_type: str = "task",
+        item_type: str = "",
         trigger_source: str = "手动指令",
         trigger_message: str = "",
         dry_run: bool = False,
@@ -1305,7 +1308,7 @@ class MasterReleaseCoordinator:
             t0 = time.monotonic()
             report = self._execute_release_locked(
                 zentao_id=str(zentao_id).strip(),
-                item_type=(item_type or "task").strip().lower(),
+                item_type=(item_type or "").strip().lower(),
                 trigger_source=trigger_source,
                 trigger_message=trigger_message,
                 dry_run=dry_run,
@@ -1328,7 +1331,7 @@ class MasterReleaseCoordinator:
         duration_ms: int = 0,
     ) -> None:
         """将第 11 阶段（11.上线）预检/执行产物、extra_context 与 step_runs 轨迹同步写回本地任务。"""
-        local_task, ws_dir = self._find_local_task_and_workspace(report.zentao_id)
+        local_task, ws_dir = self._find_local_task_and_workspace(report.zentao_id, report.item_type)
         md = format_master_release_markdown(report)
         if ws_dir:
             try:
@@ -1611,9 +1614,8 @@ class MasterReleaseCoordinator:
         strategy_override: str,
         acceptance: Optional[Tuple[int, ConfirmAcceptanceRequest]] = None,
     ) -> MasterReleaseReport:
-        local_task, ws_dir = self._find_local_task_and_workspace(zentao_id)
-        if local_task and local_task.get("item_type"):
-            item_type = str(local_task["item_type"]).lower()
+        local_task, ws_dir = self._find_local_task_and_workspace(zentao_id, item_type)
+        item_type = item_type or (local_task or {}).get("item_type") or "task"
 
         # 备注与正式上线共用执行锁。所有入口在产生外部副作用之前重新查表。
         required = bool(local_task and derive_task_release_status(local_task)[0] != "merged"
@@ -1753,6 +1755,7 @@ class MasterReleaseCoordinator:
                     continue
                 heal_outcome = self._attempt_conflict_heal(
                     zentao_id=zentao_id,
+                    item_type=item_type,
                     gitlab_project=proj,
                     mr=fresh_m,
                     local_task=local_task,

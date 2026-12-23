@@ -628,14 +628,13 @@ class DingTalkControlPoller:
             ) or _extract_zentao_id_from_text(qtext)
             if explicit_zid:
                 dry_flag, strat_ov = mr_rel_cmd
-                inferred_type = (
-                    "bug"
-                    if re.search(r"bug[-_#\s]*\d+", f"{raw} {qtext}", re.IGNORECASE)
-                    else "task"
+                typed_ref = re.search(
+                    rf"(task|bug)(?:-view-|[-_:#\s]*){explicit_zid}(?!\d)",
+                    f"{raw} {qtext}", re.IGNORECASE,
                 )
                 return self._cmd_master_release(
                     explicit_zid,
-                    item_type=inferred_type,
+                    item_type=typed_ref.group(1).lower() if typed_ref else "",
                     dry_run=dry_flag,
                     strategy_override=strat_ov,
                 )

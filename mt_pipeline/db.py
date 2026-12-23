@@ -494,12 +494,13 @@ class Database:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._hydrate_task(row) if row else None
 
-    def latest_task_for_release(self, zentao_id: str) -> Optional[Dict[str, Any]]:
+    def latest_task_for_release(self, zentao_id: str, item_type: str = "") -> Optional[Dict[str, Any]]:
         # 不受控制台列表分页限制，旧任务按单号上线时也要检查验收。
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM tasks WHERE zentao_id = ? AND status != 'CANCELLED' ORDER BY id DESC LIMIT 1",
-                (zentao_id,),
+                "SELECT * FROM tasks WHERE zentao_id = ? AND status != 'CANCELLED' "
+                "AND (? = '' OR item_type = ?) ORDER BY id DESC LIMIT 1",
+                (zentao_id, item_type, item_type),
             ).fetchone()
             return self._hydrate_task(row) if row else None
 

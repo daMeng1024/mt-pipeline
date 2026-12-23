@@ -330,6 +330,7 @@ class PipelineRunner:
     def _load_workspace(self, task: Dict[str, Any]) -> TaskWorkspace:
         return TaskWorkspace.ensure(
             self.config.paths.agent_workspace_root,
+            item_type=task["item_type"],
             zentao_id=task["zentao_id"],
             title=task.get("title") or f"禅道 {task['zentao_id']}",
             project=task["project"],
@@ -2166,6 +2167,7 @@ class PipelineRunner:
 
             ws = TaskWorkspace.ensure(
                 self.config.paths.agent_workspace_root,
+                item_type=task["item_type"],
                 zentao_id=task["zentao_id"],
                 title=title,
                 project=primary_project,
