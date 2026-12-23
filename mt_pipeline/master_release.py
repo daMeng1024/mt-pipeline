@@ -13,7 +13,7 @@
    - 按语法 + `ep-mysql-search` 只读查生产表行数判定 `AUTO`（立即执行）或 `TIMER`（22:00 定时），提交 ODC 工单并按 `(zentao_id, env, sql_hash)` 幂等防重；
    - 若存在生产 SQL 但 ODC 凭据未配置或提单失败，保留 Master MR 为 Draft（防止组长先合代码导致线上缺表/缺列报错）并在控制群告警。
 5. Master MR 去 Draft + 指派组长（`trade_cloud` / `trade-web` 指派 `wupy`）并回读校验。
-6. 汇总报告仅推送至个人专属 `mt-pipeline 研发控制台` 群（若有 XXL-JOB 定时任务、角色授权等非 SQL 人工项一并标红提醒），绝不在大群自动发言。
+6. 完整报告推送至个人控制群，满足条件后由当前用户在原通知群发送 Markdown 上线摘要并 @ 提单人。
 """
 
 from __future__ import annotations
@@ -40,6 +40,8 @@ from mt_pipeline.acceptance_confirmation import (
 from mt_pipeline.acceptance_policy import acceptance_mode
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
+from mt_pipeline.release_followup import ReleaseFollowups, plan_hashes
+from mt_pipeline.xxl_job import FollowupError
 from mt_pipeline.engines import run_engine
 from mt_pipeline.gates import run_build_and_test_gate
 from mt_pipeline.mr_deliver import _build_deliver_env
@@ -644,6 +646,7 @@ class MasterReleaseCoordinator:
         self._state_lock = threading.Lock()
         self._exec_lock = threading.Lock()
         self._state = self._load_state()
+        self.followups = ReleaseFollowups(self)
 
     def _default_odc_client(self) -> OdcClient:
         oc = self.config.odc
@@ -1299,12 +1302,15 @@ class MasterReleaseCoordinator:
         item_type: str = "",
         trigger_source: str = "手动指令",
         trigger_message: str = "",
+        origin: Optional[Dict[str, str]] = None,
         dry_run: bool = False,
         strategy_override: str = "",  # "" | "AUTO" | "TIMER"
         acceptance: Optional[Tuple[int, ConfirmAcceptanceRequest]] = None,
     ) -> MasterReleaseReport:
         """执行完整的『冲突自愈 -> SQL 分级与 ODC 提单 -> Master MR 去 Draft 指派组长 -> 控制群汇报』流程。"""
         with self._exec_lock:
+            if hasattr(self._prod_query, "clear_cache"):
+                self._prod_query.clear_cache()
             t0 = time.monotonic()
             report = self._execute_release_locked(
                 zentao_id=str(zentao_id).strip(),
@@ -1321,6 +1327,16 @@ class MasterReleaseCoordinator:
             )
             if not dry_run:
                 self._record_release_history(report)
+                if report.ok and self.config.master_release.enabled:
+                    task, _ = self._find_local_task_and_workspace(report.zentao_id, report.item_type)
+                    if task and task.get("status") == "DELIVERED":
+                        try:
+                            view = self.followups.run(task["id"], "release", origin=origin, plan=report.sql_plan)
+                            report.warnings.extend(view["summary"])
+                            if view["configured"]:
+                                report.sql_plan.non_sql_todos = self.db.get_task(task["id"])["extra_context"]["master_release"]["non_sql_todos"]
+                        except Exception as exc:
+                            report.warnings.append(str(exc) if isinstance(exc, FollowupError) else "上线后核验异常，请在上线页重查")
             return report
 
     def _sync_local_task_release_stage(
@@ -1332,6 +1348,8 @@ class MasterReleaseCoordinator:
     ) -> None:
         """将第 11 阶段（11.上线）预检/执行产物、extra_context 与 step_runs 轨迹同步写回本地任务。"""
         local_task, ws_dir = self._find_local_task_and_workspace(report.zentao_id, report.item_type)
+        if dry_run and (local_task or {}).get("extra_context", {}).get("master_release", {}).get("phase") in ("promoted", "merged"):
+            return  # 预检结果仍返回请求端，不能覆盖正式工单、原消息或定时任务记录
         md = format_master_release_markdown(report)
         if ws_dir:
             try:
@@ -1376,6 +1394,8 @@ class MasterReleaseCoordinator:
             "blocked_reason": report.blocked_reason,
             "execution_strategy": report.sql_plan.execution_strategy,
             "scheduled_time_str": report.sql_plan.scheduled_time_str,
+            "sql_hashes": plan_hashes(self, report.zentao_id, report.sql_plan),
+            "high_risk": any(it.risk_level == "HIGH" for it in report.sql_plan.items if it.pending_envs),
             "sql_count": len(report.sql_plan.items),
             "pending_sql_count": sum(
                 1 for it in report.sql_plan.items if not it.is_fully_executed
@@ -1455,11 +1475,11 @@ class MasterReleaseCoordinator:
             try:
                 self.event_bus.publish(
                     tid,
+                    "state",
                     {
-                        "type": "state",
                         "task_id": tid,
                         "status": fresh_task.get("status"),
-                        "stage": "release",
+                        "current_stage": "release",
                     },
                 )
             except Exception:
@@ -1524,6 +1544,16 @@ class MasterReleaseCoordinator:
         with self._state_lock:
             hist = list(self._state.get("release_history") or [])
             promoted = dict(self._state.get("promoted_mrs") or {})
+            followups = list(self._state.get("release_followups", {}).values())
+        for follow in followups:
+            for i, row in enumerate(hist):
+                if (row.get("ok") and row.get("zentao_id") == follow["zid"]
+                        and row.get("item_type") == follow["kind"]
+                        and row.get("trigger_source") == follow["source"]):
+                    hist[i] = dict(row, non_sql_todos=follow["todos"], mrs=follow["mrs"],
+                                   pending_sql_count=follow["pending"],
+                                   job_name=follow["spec"].get("name") if follow["configured"] else "")
+                    break
         promoted_zids = sorted(
             {
                 str(v.get("zentao_id") or "")
@@ -2210,15 +2240,10 @@ class MasterReleasePoller:
                 timeout=20,
             )
             groups = ((out.get("result") or {}).get("groups")) or []
-            for g in groups:
-                if isinstance(g, dict) and g.get("openConversationId"):
-                    if str(g.get("title") or "").strip() == mr_cfg.notify_group_name.strip():
-                        mr_cfg.notify_group_id = str(g["openConversationId"]).strip()
-                        return mr_cfg.notify_group_id
-            if len(groups) == 1 and isinstance(groups[0], dict):
-                mr_cfg.notify_group_id = str(
-                    groups[0].get("openConversationId") or ""
-                ).strip()
+            ids = {g["openConversationId"] for g in groups if isinstance(g, dict)
+                   and g.get("openConversationId") and str(g.get("title") or "").strip() == mr_cfg.notify_group_name.strip()}
+            if len(ids) == 1:
+                mr_cfg.notify_group_id = ids.pop()
                 return mr_cfg.notify_group_id
         except Exception:
             return ""
@@ -2311,6 +2336,8 @@ class MasterReleasePoller:
                 item_type=signal.item_type,
                 trigger_source=trig_src,
                 trigger_message=signal.raw_text,
+                origin=dict(group=group_id, message=signal.message_id,
+                            sender=signal.sender_open_id, account=self_oid),
                 dry_run=False,
             )
             md = format_master_release_markdown(report)
@@ -2334,6 +2361,10 @@ class MasterReleasePoller:
     def _loop(self) -> None:
         interval = max(15, int(self.config.master_release.poll_interval_sec or 30))
         while not self._stop_event.is_set():
+            try:
+                self.coordinator.followups.tick()
+            except Exception as exc:
+                self._last_error = f"上线后核验失败（{type(exc).__name__}）"
             try:
                 self.poll_once()
             except Exception as exc:

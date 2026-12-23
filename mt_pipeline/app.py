@@ -74,7 +74,9 @@ from mt_pipeline.models import (
     SyncRequirementRequest,
     UploadAttachmentRequest,
     MasterReleaseRequest,
+    ReleaseFollowupRequest,
 )
+from mt_pipeline.xxl_job import FollowupError
 from mt_pipeline.dingtalk_bot import DingTalkControlPoller
 from mt_pipeline.master_release import (
     MasterReleaseCoordinator,
@@ -2235,6 +2237,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @app.post("/api/master-release/odc-check")
     def check_master_release_odc() -> Dict[str, Any]:
         return ctx.master_release.check_odc_connectivity()
+
+    @app.post("/api/tasks/{task_id}/release-followup")
+    def release_followup(task_id: int, req: ReleaseFollowupRequest) -> Dict[str, Any]:
+        co = ctx.master_release
+        with co._exec_lock:
+            if ctx.runner.is_running(task_id):
+                raise HTTPException(status_code=409, detail="任务正在运行，请稍后再试")
+            try:
+                return co.followups.run(task_id, **req.model_dump())
+            except FollowupError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/tasks/{task_id}/master-release")
     def trigger_task_master_release(

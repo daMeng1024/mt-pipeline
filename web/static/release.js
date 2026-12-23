@@ -269,11 +269,12 @@ function renderReleasePage() {
             ${h.zentao_url ? `<a href="${esc(h.zentao_url)}" target="_blank" rel="noopener" style="margin-left:6px;font-size:12px;">禅道 ↗</a>` : ''}
           </div>
           <div class="hint">来源：${esc(h.trigger_source || '-')}</div>
+          ${h.job_name ? `<div class="hint">已配置定时任务 · ${esc(h.job_name)}</div>` : ''}
           ${errHtml}
           ${todosHtml}
         </td>
         <td>
-          ${_renderStrategyBadge(h.execution_strategy, h.scheduled_time_str, h.sql_count)}
+          ${_renderStrategyBadge(h.pending_sql_count === 0 ? 'ALREADY_EXECUTED' : h.execution_strategy, h.scheduled_time_str, h.sql_count)}
           <div style="margin-top:4px;font-size:13px;">${odcLinks || '<span class="hint">—</span>'}</div>
         </td>
         <td style="font-size:13px;">${mrLinks || '<span class="hint">—</span>'}</td>
@@ -440,18 +441,20 @@ function renderTaskReleaseStageHtml(t, d) {
     const newTicketLinks = (mrRel.odc_tickets || []).map(tk => {
       const ids = tk.flow_instance_ids || [];
       const urls = tk.ticket_urls || [];
-      const links = ids.map((fid, i) =>
-        urls[i]
-          ? `<a href="${esc(urls[i])}" target="_blank" rel="noopener">ODC #${esc(fid)} ↗</a>`
-          : `ODC #${esc(fid)}`
-      ).join(' / ');
-      return `<span>新建工单：${links} <span class="hint">(${esc(tk.database_summary || '')})</span></span>`;
+      const links = ids.map((fid, i) => {
+        const live = mrRel.followup?.tickets?.find(x => String(x.id) === String(fid));
+        const url = live?.url || urls[i];
+        const status = live?.status === 'EXECUTION_SUCCEEDED' ? '执行成功' : live?.status;
+        const link = url ? `<a href="${esc(url)}" target="_blank" rel="noopener">ODC #${esc(fid)} ↗</a>` : `ODC #${esc(fid)}`;
+        return link + (status ? ' ' + esc(status) : '');
+      }).join(' / ');
+      return `<span>上线工单：${links} <span class="hint">(${esc(tk.database_summary || '')})</span></span>`;
     }).join(' · ');
 
     const existFlows = (mrRel.existing_odc_flows || []).map(f => {
       const fid = f.id || '';
       const st = f.status || '-';
-      const url = f.web_url || '';
+      const url = f.url || f.web_url || '';
       const envLbl = f.env_label || '';
       return url
         ? `<a href="${esc(url)}" target="_blank" rel="noopener">ODC #${esc(fid)}</a> <span class="hint">${esc(envLbl)} [${esc(st)}]</span>`
@@ -461,7 +464,7 @@ function renderTaskReleaseStageHtml(t, d) {
     sqlSummaryHtml = `
       <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px;">
         ${stratBadge}
-        ${totalSql > 0 ? `<span class="hint">提取 ${totalSql} 条生产 SQL（已执行 ${execDoneCnt} 条 / 待提交 ${pendingSql} 条）</span>` : ''}
+        ${totalSql > 0 ? `<span class="hint">共 ${totalSql} 条生产 SQL · 已生效 ${execDoneCnt} 条${pendingSql ? ' · 待核实 ' + pendingSql + ' 条' : ''}</span>` : ''}
         ${newTicketLinks ? `<span>${newTicketLinks}</span>` : ''}
         ${existFlows ? `<span>关联 ODC 工单：${existFlows}</span>` : ''}
       </div>
@@ -507,14 +510,14 @@ function renderTaskReleaseStageHtml(t, d) {
 
   const execBtnHtml = phase === 'merged'
     ? `<button class="mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)" title="Master MR 已合并，若仍有补充 SQL 需补提工单可再次执行">↻ 重新执行上线核验</button>`
-    : `<button class="primary mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">🚀 提 ODC 工单 &amp; 转正 Master MR</button>`;
+    : `<button class="primary mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">提 ODC 工单并转正 MR</button>`;
 
   const reportDocUrl = `/api/tasks/${t.id}/docs/master_release`;
   const reportCardHtml = art.master_release_md ? `
     <div class="section-card">
       <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
         <h4 style="margin:0;">
-          📄 11.上线核验与执行报告（docs/master-release.md）
+          上线核验与执行报告
           ${mrRel?.dry_run ? '<span class="cron-badge off" style="margin-left:6px;">最近为只读预检</span>' : '<span class="cron-badge on" style="margin-left:6px;">正式执行记录</span>'}
         </h4>
         <div class="row" style="gap:8px;align-items:center;">
@@ -530,24 +533,24 @@ function renderTaskReleaseStageHtml(t, d) {
     <div class="section-card" style="border-color:${phase === 'blocked' ? '#dc2626' : (phase === 'merged' ? '#16a34a' : (phase === 'promoted' ? '#0f766e' : '#cbd5e1'))};">
       <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
         <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;">
-          <h4 style="margin:0;">🚀 11. 生产上线与 ODC 工单控制台</h4>
+          <h4 style="margin:0;">生产上线与 ODC 工单</h4>
           <span class="status-badge ${badgeCls}">${esc(badgeLbl)}</span>
         </div>
         <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center;">
           <select id="relTaskStrategySelect-${t.id}" class="mini-select" style="width:auto;min-width:205px;" title="SQL 执行策略：默认按生产表行数(<100,000)自动判定立即执行或晚上 22:00 定时执行">
-            <option value="">🤖 自动判定 SQL 时间（立即 vs 22:00）</option>
-            <option value="AUTO">⚡ 强制立即执行 (AUTO)</option>
-            <option value="TIMER">🕙 强制 22:00 定时 (TIMER)</option>
+            <option value="">SQL 自动判定（立即 / 22:00）</option>
+            <option value="AUTO">强制立即执行 (AUTO)</option>
+            <option value="TIMER">强制 22:00 定时 (TIMER)</option>
           </select>
-          <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, true)">🔎 只读预检</button>
+          <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, true)">只读预检</button>
           ${execBtnHtml}
           ${releaseSlotBtn}
-          <button class="mini-btn" onclick="openMasterReleaseForTask('${esc(t.zentao_id)}', false)" title="查看通知群监听状态、全局上线台账与外部手工单号">🌐 全局上线台 ↗</button>
+          <button class="mini-btn" onclick="openMasterReleaseForTask('${esc(t.zentao_id)}', false)" title="查看通知群监听状态、全局上线台账与外部手工单号">全局上线台 ↗</button>
         </div>
       </div>
 
       <div class="hint" style="margin-bottom:10px;">
-        自动触发：常驻监听「订单组代码提交通知群」测试 <code>@你</code> 提 master 消息（0 AI 额度）；收到后自动执行冲突自愈 → 生产库 SQL 只读防重核验与 ODC 提单 → Master MR 去 Draft 指派组长。
+        测试在「订单组代码提交通知群」<code>@你</code> 提 master 后，自动核验 SQL、处理 ODC 和 MR。新增定时任务先暂停，时间不明确时等你确认。处理后以本人身份在原群发送上线进度并 @ 提单人。
       </div>
 
       ${acceptanceNotice}
@@ -559,6 +562,7 @@ function renderTaskReleaseStageHtml(t, d) {
         <div><strong>2. 生产 SQL 核验与 ODC 工单：</strong>${sqlSummaryHtml}</div>
       </div>
 
+      ${releaseFollowupHtml(t, mrRel)}
       ${todosHtml}
       <div id="masterReleaseResultBox-${t.id}" style="display:none;margin-top:10px;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;"></div>
     </div>

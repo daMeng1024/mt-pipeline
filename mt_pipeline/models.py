@@ -411,6 +411,14 @@ class UpdateQuotaConfigRequest(BaseModel):
     )
 
 
+class ReleaseFollowupRequest(BaseModel):
+    action: str = Field(pattern="^(refresh|configure|start|pause|cancel|reply)$")
+    name: str = Field(default="", max_length=80, pattern=r"^[^\r\n]*$")
+    daily: str = Field(default="", pattern=r"^(|(?:[01]\d|2[0-3]):[0-5]\d)$")
+    route: str = Field(default="CONSISTENT_HASH", pattern="^(CONSISTENT_HASH|SHARDING_BROADCAST)$")
+    deployed: bool = False
+
+
 class MasterReleaseRequest(BaseModel):
     dry_run: bool = Field(
         default=False,

@@ -599,6 +599,7 @@ def make_ep_mysql_query_runner(
             cache[key] = None
             return None
 
+    _run_query.clear_cache = cache.clear
     return _run_query
 
 
@@ -1453,6 +1454,28 @@ def _extract_non_sql_todos(
     return todos
 
 
+def remaining_release_todos(todos: List[str], *, has_sql: bool, managed_job: str = "") -> List[str]:
+    """只去掉本次核验已接管的重复说明，混有其他操作的提醒仍保留。"""
+    remaining = []
+    for todo in todos:
+        if has_sql and re.match(r"^数据库变更[：:]", todo) and re.search(
+            r"【相关\s*SQL】|sql/pending/", todo, re.I
+        ) and not re.search(r"权限|授权|角色|刷新|[配设]置|缓存|备份|手动|人工|修数|刷数据|同步|重启|另[外需]|[；;]", todo):
+            continue
+        if todo == managed_job:
+            continue
+        if todo.startswith("测试群消息附带提醒："):
+            msg = re.sub(r"提(?:到)?\s*master|@\S+|[\s+，,。]", "", todo.split("：", 1)[1], flags=re.I)
+            if managed_job:
+                msg = msg.replace("定时任务", "")
+            if has_sql:
+                msg = re.sub(r"字段|DDL|DML|SQL", "", msg, flags=re.I)
+            if not msg:
+                continue
+        remaining.append(todo)
+    return remaining
+
+
 def _scan_sql_pending_dir(
     sql_pending_dir: Optional[Path],
     *,
@@ -1603,6 +1626,7 @@ def build_sql_release_plan(
         seen_fp_by_item[fp] = it
         deduped.append(it)
 
+    non_sql_todos = remaining_release_todos(non_sql_todos, has_sql=bool(deduped))
     for it in deduped:
         verify_sql_item_in_production(it, prod_query=prod_query)
 

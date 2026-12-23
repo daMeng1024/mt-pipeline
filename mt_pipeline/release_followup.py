@@ -1,0 +1,340 @@
+"""上线后的生产核验、暂停建单、到点启用与原群回执。与提单 / MR 写入路径隔离。"""
+from __future__ import annotations
+
+import copy
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from mt_pipeline.release_reply import original_message, send_reply, sql_summary
+from mt_pipeline.release_deployment import verify_handler, verify_registration
+from mt_pipeline.sql_risk import build_sql_release_plan, make_ep_mysql_query_runner, remaining_release_todos
+from mt_pipeline.workspace import stamp_markdown_updated_at
+from mt_pipeline.xxl_job import ENVS, ROUTES, SHANGHAI, TIME, FollowupError, XxlAdmin, parse_job
+
+
+def shanghai_now():
+    return datetime.now(SHANGHAI).replace(tzinfo=None, microsecond=0)
+
+
+def plan_hashes(co, zid, plan):
+    return {e: co._sql_odc_fingerprint(zid, e, plan.build_sql_for_env(e, pending_only=False))
+            for e in plan.envs_with_sql(pending_only=False)}
+
+
+def ticket_list(rel):
+    by_id = {}
+    for tk in rel.get("odc_tickets") or []:
+        for fid, url in zip(tk["flow_instance_ids"], tk["ticket_urls"]):
+            by_id[int(fid)] = {"id": int(fid), "url": url, "status": "已提交"}
+    if not by_id:
+        for f in rel.get("existing_odc_flows") or []:
+            if f.get("url") and (f.get("succeeded") or f.get("in_flight")):
+                by_id[int(f["id"])] = {k: f[k] for k in ("id", "url", "status")}
+    return list(by_id.values())
+
+
+def summary(s):
+    result = [sql_summary(s)]
+    spec = s["spec"]
+    if spec.get("blocked"):
+        result.append(spec["blocked"])
+    elif spec:
+        result.append(f"定时任务「{spec['name'] or '名称待确认'}」 · {spec['handler']} · "
+                      f"{ROUTES[spec['route']]} · 北京时间每天 {spec['time'] or '待确认'}")
+        for e, job in s["jobs"].items():
+            text = f"{e.upper()} #{job['id']} " + ("已开启" if job["running"] else "已暂停")
+            if job.get("next") and job["running"]:
+                text += f"，下次执行 {job['next']}"
+            if job.get("first"):
+                text += f"，首次运行{job['first']}"
+            result.append(text)
+        if s.get("auto_at"):
+            result.append(f"计划于 {s['auto_at'][:16]}（北京时间）核验通过后开启，不立即触发")
+        elif s.get("cancelled"):
+            result.append("已取消自动开启")
+    if s.get("reply"):
+        result.append("原群通知 · " + s["reply"])
+    if s.get("error"):
+        result.append(s["error"])
+    return result
+
+
+def report_markdown(s):
+    lines = [f"## #{s['zid']} 上线核验", "", f"核验时间 {s['checked_at']}（北京时间）", ""]
+    for mr in s["mrs"]:
+        status = "已合并" if mr.get("already_merged") else "待合并"
+        lines.append(f"- [{mr['project_path']}!{mr['mr_iid']}]({mr['web_url']}) · {status}")
+    lines.extend("- " + line for line in summary(s))
+    for tk in s["tickets"]:
+        lines.append(f"- [ODC 工单 #{tk['id']}]({tk['url']}) · {tk['status']}")
+    for row in s.get("sql_rows", []):
+        lines.append("- " + row)
+    if s["todos"]:
+        lines.extend(["", "**仍需人工确认**", ""] + ["- " + todo for todo in s["todos"]])
+    lines.extend(["", "原始提单和转正记录可在「轨迹」查看。"])
+    return "\n".join(lines)
+
+
+class ReleaseFollowups:
+    def __init__(self, coordinator, *, clock=shanghai_now, admin=XxlAdmin, query=make_ep_mysql_query_runner):
+        self.co, self.clock, self.admin, self.query = coordinator, clock, admin, query
+
+    def _save(self, s):
+        # 发送前、每个环境写入后均落盘，进程重启不能丢失已配置的 ID 或回执占位。
+        with self.co._state_lock:
+            self.co._state.setdefault("release_followups", {})[str(s["tid"])] = copy.deepcopy(s)
+            self.co._save_state()
+
+    def _get(self, tid):
+        with self.co._state_lock:
+            return copy.deepcopy(self.co._state.get("release_followups", {}).get(str(tid)) or {})
+
+    def _new(self, task, rel):
+        todos = rel.get("non_sql_todos") or []
+        return dict(tid=task["id"], zid=str(task["zentao_id"]), kind=task["item_type"],
+                    title=task["title"], mrs=rel.get("mrs") or [], source=rel.get("trigger_source", ""),
+                    strategy=rel.get("execution_strategy"), scheduled=rel.get("scheduled_time_str"),
+                    sql_count=rel["sql_count"], pending=rel["pending_sql_count"], sql_types=[],
+                    hashes=rel.get("sql_hashes"), high_risk=rel.get("high_risk", False),
+                    original_todos=todos, tickets=ticket_list(rel), spec=parse_job(todos), jobs={},
+                    reply="", error="", auto_at="", configured=False, origin={}, todos=todos)
+
+    def _publish(self, s, task, action):
+        s["checked_at"] = str(self.clock())
+        s["todos"] = remaining_release_todos(s["original_todos"], has_sql=bool(s["sql_count"]),
+                                             managed_job=s["spec"].get("source", "") if s["configured"] else "")
+        self._save(s)
+        view = {k: s.get(k) for k in ("spec", "jobs", "configured", "auto_at", "cancelled",
+                                     "checked_at", "reply", "error", "tickets", "started_at", "merged")}
+        view["summary"] = summary(s)
+        view["can_reply"] = bool(s["origin"] or s["source"].startswith("「"))
+
+        def update(extra):
+            rel = extra["master_release"]
+            rel.update(pending_sql_count=s["pending"], non_sql_todos=s["todos"],
+                       updated_at=s["checked_at"], followup=view, mrs=s["mrs"])
+            if s.get("merged") and not s["pending"]:
+                rel["phase"] = "merged"
+        self.co.db.mutate_extra_context(s["tid"], update)
+        if task.get("workspace_dir"):
+            doc = Path(task["workspace_dir"]) / "docs" / "master-release.md"
+            if doc.parent.is_dir():
+                tmp = doc.with_suffix(".md.tmp")
+                tmp.write_text(stamp_markdown_updated_at(report_markdown(s)), encoding="utf-8")
+                tmp.replace(doc)
+        if action != "tick" or s.get("last_event") != view["summary"]:
+            self.co.db.add_event(s["tid"], "release_followup", "上线核验 · " + " / ".join(view["summary"]),
+                                 {"action": action, "jobs": s["jobs"], "tickets": s["tickets"]})
+            s["last_event"] = view["summary"]
+            self._save(s)
+            if self.co.event_bus:
+                self.co.event_bus.publish(s["tid"], "state", {"task_id": s["tid"],
+                                         "current_stage": "release", "status": task["status"]})
+        return view
+
+    def _verify(self, s, query, plan=None):
+        if s["sql_count"]:
+            if plan is None:
+                _, ws = self.co._find_local_task_and_workspace(s["zid"], s["kind"])
+                _, note = self.co._collect_zentao_delivery_note(item_type=s["kind"], zentao_id=s["zid"],
+                                                               ws_dir=ws, author_names=["mengtian", "孟田"])
+                plan = build_sql_release_plan(zentao_note_text=note, sql_pending_dir=ws / "sql/pending" if ws else None,
+                                              prod_query=query, default_schema=self.co.config.master_release.default_schema)
+            hashes = plan_hashes(self.co, s["zid"], plan)
+            if not s["hashes"]:
+                # 旧台账没有完整指纹，必须与提交记录及其 ODC 工单号双重匹配。
+                submitted = self.co._state.get("submitted_odc_fingerprints", {})
+                ids = {int(t["id"]) for t in s["tickets"]}
+                if hashes and all(ids.intersection(map(int, submitted.get(fp, {}).get("flow_ids", [])))
+                                  for fp in hashes.values()):
+                    s["hashes"] = hashes
+            if not hashes or hashes != s["hashes"] or s["sql_count"] != len(plan.items):
+                raise FollowupError("SQL 与本次上线记录不一致，请核对定稿后再操作")
+            s["sql_types"] = list(dict.fromkeys("DDL" if i.is_ddl else "DML" for i in plan.items))
+            s["sql_rows"] = [f"{i.stmt_type} `{i.table_name}` · " + " / ".join(
+                env.upper() + (" 已生效" if env in i.executed_envs else " 待核实") for env in i.target_envs)
+                for i in plan.items]
+            s["pending"] = sum(not i.is_fully_executed for i in plan.items)
+            if s["tickets"]:
+                flows = self.co._odc_client_factory().find_related_flow_instances(s["zid"])
+                current = {int(f["id"]): f for f in flows}
+                for tk in s["tickets"]:
+                    item = current.get(int(tk["id"]))
+                    if item:
+                        tk.update(status=item["status"], url=item["url"])
+                    elif tk["status"] != "EXECUTION_SUCCEEDED":
+                        tk["status"] = "状态待核实"
+        for mr in s["mrs"]:
+            info = self.co.gitlab.get_mr_fresh(mr["project_path"], mr["mr_iid"], wait_merge_check_sec=0)
+            mr["already_merged"] = info.get("state") == "merged" and info.get("target_branch") == "master"
+            mr["merged_at"] = info.get("merged_at")
+        s["merged"] = bool(s["mrs"]) and all(m["already_merged"] for m in s["mrs"])
+
+    def _clients(self, s, query):
+        return {e: self.admin(self.co.config, e, s["spec"], query) for e in ENVS}
+
+    def _configure(self, s, query):
+        verify_handler(self.co, s)
+        clients = self._clients(s, query)
+        # 两端都先查重，禁止接管来源不明或已启用的同名任务。
+        for env, api in clients.items():
+            old = s["jobs"].get(env)
+            job = api.read(old["id"] if old else None)
+            if job and (job["running"] or (not old and env not in s.get("creating", []))):
+                raise FollowupError(f"{env.upper()} 已存在同名任务，请人工核对归属，未修改")
+            if job:
+                s["jobs"][env] = job
+        for env, api in clients.items():
+            if env not in s["jobs"]:
+                if env in s.get("creating", []):
+                    raise FollowupError(f"{env.upper()} 上次创建结果不确定，请先在调度中心核对")
+                s.setdefault("creating", []).append(env)
+                self._save(s)
+                s["jobs"][env] = api.create_paused()
+                self._save(s)
+        s["configured"] = True
+        if not s.get("cancelled"):
+            s["auto_at"] = str((self.clock() + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0))
+        self._save(s)
+
+    def _switch(self, s, query, running, *, deployed=False):
+        if not s["configured"]:
+            raise FollowupError("请先完成 EP、MX 暂停配置")
+        clients = self._clients(s, query)
+        if running:
+            if not s.get("merged") or s["pending"] or any(
+                    t["status"] != "EXECUTION_SUCCEEDED" for t in s["tickets"]):
+                raise FollowupError("Master 未全部合并或 SQL / ODC 未全部核实，暂不开启")
+            if not all(api.online() for api in clients.values()):
+                raise FollowupError("生产执行器未全部在线，暂不开启")
+            if not deployed:
+                verify_registration(s, self.clock())
+        original = {env: client.read(s["jobs"][env]["id"]) for env, client in clients.items()}
+        changed, errors = [], []
+        for env, client in clients.items():
+            try:
+                if running and not original[env]["running"]:
+                    changed.append(env)
+                s["jobs"][env] = client.switch(original[env]["id"], running)
+                self._save(s)
+            except Exception:
+                errors.append(env)
+                if running:
+                    break
+        if errors:
+            failed_rollback = []
+            for e in reversed(changed):
+                try:
+                    s["jobs"][e] = clients[e].switch(original[e]["id"], False)
+                except Exception:
+                    failed_rollback.append(e)
+            detail = ("，暂停回退未确认 " + "/".join(failed_rollback)) if failed_rollback else ""
+            raise FollowupError("启停未全部成功，请核对 " + "/".join(errors) + detail)
+        s.update(auto_at="", started_at=str(self.clock()) if running else "", cancelled=not running)
+        self._save(s)
+
+    def _inspect(self, s, query):
+        for env, job in s["jobs"].items():
+            api = self.admin(self.co.config, env, s["spec"], query)
+            job.update(api.read(job["id"]))
+            if s.get("started_at") and job["running"] and job.get("first") not in ("成功", "失败"):
+                job["first"] = api.first_run(job["id"], s["started_at"])
+                if job["first"] == "失败":
+                    self._save(s)
+                    self.co.notifier.send_to_control_group(
+                        f"#{s['zid']} {s['spec']['name']} {env.upper()} #{job['id']} 首次运行失败，请检查调度日志。",
+                        title="定时任务首次运行失败")
+
+    def _reply(self, s):
+        if s["reply"] or (s["spec"] and not s["configured"]):
+            return
+        if not s["origin"]:
+            s["origin"] = original_message(self.co.config, s["source"], s["zid"], s["kind"])
+        if not s["origin"]:
+            return
+        s["reply"] = "发送中，勿重复发送"
+        self._save(s)
+        try:
+            send_reply(self.co.config, s)
+        except Exception:
+            s["reply"] = "发送结果待核实"
+            self._save(s)
+            raise FollowupError("请先查原群记录，未自动重复发送") from None
+        s["reply"] = "已发送"
+        self._save(s)
+
+    def run(self, tid, action, *, name="", daily="", route="", deployed=False, origin=None, plan=None):
+        """调用者持有 coordinator._exec_lock。refresh 只读外部系统，不回复、不提单。"""
+        task = self.co.db.get_task(tid)
+        rel = (task or {}).get("extra_context", {}).get("master_release") or {}
+        if not self.co.config.master_release.enabled:
+            raise FollowupError("未启用上线自动化")
+        if not task or task["status"] != "DELIVERED" or not rel.get("ok") or rel.get("dry_run"):
+            raise FollowupError("仅允许对已成功正式上线的交付记录执行后续操作")
+        s = self._get(tid) or self._new(task, rel)
+        if (s["zid"] != str(task["zentao_id"]) or s["kind"] != task["item_type"]
+                or {(m["project_path"], m["mr_iid"]) for m in s["mrs"]} !=
+                   {(m["project_path"], m["mr_iid"]) for m in rel.get("mrs", [])}):
+            raise FollowupError("任务或上线 MR 已变更，未操作原定时任务")
+        if origin and not s.get("origin"):
+            s["origin"] = origin
+        due = bool(s.get("auto_at") and str(self.clock()) >= s["auto_at"])
+        spec = s["spec"]
+        if action == "configure" and not s["configured"]:
+            if not spec or spec.get("blocked"):
+                raise FollowupError("没有可自动配置的明确任务")
+            if not re.fullmatch(TIME, daily) or not name.strip() or route not in ROUTES:
+                raise FollowupError("请确认任务名称、路由和执行时间")
+            if route == "SHARDING_BROADCAST" and spec["route"] != route:
+                raise FollowupError("未明确支持分片，不能使用分片广播")
+            if s.get("creating") and (spec["time"], spec["name"], spec["route"]) != (daily, name, route):
+                raise FollowupError("已开始创建任务，不可更改配置")
+            spec.update(time=daily, name=name.strip(), route=route)
+        query = self.query()
+        previous = s.get("error")
+        s["error"] = ""
+        try:
+            if action in ("cancel", "pause"):
+                s.update(auto_at="", cancelled=True)
+                self._save(s)
+                if action == "pause":
+                    self._switch(s, query, False)
+            elif action == "tick" and not due and s.get("started_at"):
+                self._inspect(s, query)
+            else:
+                self._verify(s, query, plan)
+                if action == "start" or (action == "tick" and due):
+                    self._switch(s, query, True, deployed=action == "start" and deployed)
+                elif action in ("release", "configure") and spec and not s["configured"]:
+                    if not spec.get("blocked") and spec.get("time") and spec.get("name"):
+                        self._configure(s, query)
+                elif s.get("jobs"):
+                    self._inspect(s, query)
+                if action in ("release", "configure", "reply"):
+                    self._reply(s)
+        except Exception as exc:
+            s["error"] = str(exc) if isinstance(exc, FollowupError) else f"上线核验失败（{type(exc).__name__}），请重查"
+        nxt = str(self.clock() + timedelta(minutes=5))
+        s["poll_at"] = min(nxt, s["auto_at"]) if s["auto_at"] and not due else nxt
+        view = self._publish(s, task, action)
+        if action == "tick" and s["error"] and previous != s["error"]:
+            self.co.notifier.send_to_control_group(f"#{s['zid']} {s['error']}", title="上线后核验需处理")
+        return view
+
+    def tick(self):
+        now = str(self.clock())
+        with self.co._state_lock:
+            keys = list(self.co._state.get("release_followups", {}))
+        for tid in keys:
+            with self.co._exec_lock:
+                s = self._get(tid)
+                due = bool(s.get("auto_at") and now >= s["auto_at"])
+                first = s.get("started_at") and any(
+                    job["running"] and job.get("first") not in ("成功", "失败") for job in s["jobs"].values())
+                if now >= s.get("poll_at", "") and (due or first or s["pending"]):
+                    try:
+                        self.run(int(tid), "tick")
+                    except FollowupError:
+                        # 某条记录被重新交付或删除，不影响其他任务到点检查。
+                        continue
