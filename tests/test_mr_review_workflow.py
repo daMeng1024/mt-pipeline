@@ -190,6 +190,53 @@ def test_parse_mr_triage_json_and_legacy_fallback():
     assert parsed_legacy[103]["decision"] == "partial_ask"
     assert "已入库完结（CLOSED）" in parsed_legacy[103]["reply_draft"]
 
+    # 3. 回归（#18980 实测错位）：旧报告带旧 note_id（如 297797, index=5），面对新评论（如 298394）绝不能按 index 乱套！
+    new_round_comments = [
+        {"note_id": 298390, "body": "新问题1"},
+        {"note_id": 298391, "body": "新问题2"},
+        {"note_id": 298392, "body": "新问题3"},
+        {"note_id": 298393, "body": "新问题4"},
+        {"note_id": 298394, "body": "[P2] 新增多个常量与私有方法缺少注释"},
+    ]
+    stale_triage_md = """
+1. [建议不改] 旧问题1
+2. [建议改] 旧问题2
+3. [建议改] 旧问题3
+4. [建议改] 旧问题4
+5. [需问产品] 近120天限制与平台状态为空（note 297797）
+
+```mr-triage-json
+{
+  "items": [
+    {"index": 1, "note_id": 297784, "decision": "wontfix", "summary": "旧结论1"},
+    {"index": 5, "note_id": 297797, "decision": "partial_ask", "summary": "旧结论5：近120天"}
+  ]
+}
+```
+"""
+    assert parse_mr_triage_markdown(stale_triage_md, new_round_comments) == {}
+
+    # 4. 混合 JSON（1 条有效 note_id + 1 条过期 note_id）：仅匹配有效的 note_id，过期项丢弃
+    mixed_md = """```mr-triage-json
+{
+  "items": [
+    {"index": 1, "note_id": 297784, "decision": "wontfix", "summary": "旧结论1"},
+    {"index": 5, "note_id": 298394, "decision": "fix", "summary": "补充常量与私有方法注释"}
+  ]
+}
+```"""
+    parsed_mixed = parse_mr_triage_markdown(mixed_md, new_round_comments)
+    assert list(parsed_mixed.keys()) == [298394]
+    assert parsed_mixed[298394]["decision"] == "fix"
+    assert "注释" in parsed_mixed[298394]["summary"]
+
+    # 5. 无 JSON 的旧 Markdown 报告若正文中出现过期 note_id 且与当前无交集，同样拒绝按 index 乱套
+    stale_plain_md = """
+1. [建议改] 旧结论（note 297784）
+5. [需问产品] 近120天（note 297797）
+"""
+    assert parse_mr_triage_markdown(stale_plain_md, new_round_comments) == {}
+
 
 def test_reply_resolve_and_delivered_batch_reply(tmp_path: Path, monkeypatch):
     app, repo_dir, ws_root = _make_app(tmp_path)

@@ -552,19 +552,27 @@ def parse_mr_triage_markdown(
         if not isinstance(items, list):
             continue
         matched_any = False
+        has_any_note_id = any(
+            isinstance(it, dict) and it.get("note_id") not in (None, "")
+            for it in items
+        )
         for item in items:
             if not isinstance(item, dict):
                 continue
             nid: Optional[int] = None
             raw_nid = item.get("note_id")
-            if raw_nid is not None:
+            if raw_nid not in (None, ""):
+                # 条目显式声明了 note_id：严格按 note_id 精确匹配，严禁跨轮回退按 index 错套到新评论！
                 try:
                     cand = int(raw_nid)
                     if cand in valid_nids:
                         nid = cand
                 except (TypeError, ValueError):
                     nid = None
-            if nid is None and item.get("index") is not None:
+                if nid is None:
+                    continue
+            elif not has_any_note_id and item.get("index") is not None:
+                # 仅当整个 JSON 块均无 note_id（兼容老格式）时才允许按序号对齐
                 try:
                     nid = idx_to_nid.get(int(item["index"]))
                 except (TypeError, ValueError):
@@ -584,8 +592,17 @@ def parse_mr_triage_markdown(
             }
         if matched_any:
             return result
+        if has_any_note_id:
+            # 报告明确属于其他轮次的 note_id（与当前待处理评论无交集），直接返回空，绝不降级走 Markdown 序号兜底
+            return {}
 
     # 2. 兜底解析旧格式 Markdown 总览（如 `1. [建议不改] ...` / `7. [CLOSED 部分建议不改，CANCELLED 需确认] ...`）
+    mentioned_nids = {
+        int(m.group(1))
+        for m in re.finditer(r"\bnote(?:_id)?\s*[:=#]?\s*(\d{5,})", text, flags=re.IGNORECASE)
+    }
+    if mentioned_nids and not (mentioned_nids & valid_nids):
+        return {}
     overview_lines = text.splitlines()
     detail_reply_by_idx: Dict[int, str] = {}
     cur_sec_idx: Optional[int] = None

@@ -45,6 +45,8 @@
 
 ### Changed
 - **修复多仓任务只监听主仓 MR 的问题**。交付页按仓库展示 MR 和评论数量，核实、回复及标记解决都保留仓库归属。仅交付部分仓库时，自动回复只处理对应仓库，并引用各自的提交号。仍在监听的旧任务会在下次轮询时补查遗漏仓库，保留已处理记录和修复轮次。
+- **修复 `parse_mr_triage_markdown` 跨轮按 `index` 错位套用旧 `mr-triage.md` 核实结论的 bug**：
+  - JSON 块中条目显式带有 `note_id` 时严格按 `note_id` 精确匹配，不再把旧轮次 `note_id` 回退按 `index` 误贴到新一轮评审评论上；若整份 JSON 块或旧 Markdown 报告提及的 `note_id` 与当前待处理评论无交集，直接返回空结果，防止打开详情自动 `sync_triage_from_md` 污染新评论（回归 `#18980` `!44645 -> !44667` 错位问题）。
 - **修复交付时 `.git/index.lock` 自撞锁、CRLF 文件被 `git diff --cached --check` 误拦及预检退回遗留 `RUNNING`**：
   - `repo_pool.py`（`inspect_repo` / `list_changed_relative_paths`）与 `mr_deliver.py`（`has_staged_or_unpushed_changes`）的只读 `git status` / `diff --cached` 统一补加 `--no-optional-locks`，彻底避免刷新状态与 `git add` 争用 `.git/index.lock`；`stage_selected_files` 遇外部瞬时 `index.lock` 自动退避重试（最多 4 次）。
   - `mr_deliver.py` 自动识别仓库 `HEAD` 本就为 CRLF 的文件（如 `#19053` 的 `matchchannel.jsp`），预检与调用 `mr-create.sh` 时注入 `core.whitespace=cr-at-eol`，保留原文件换行风格且仍严格拦截真实行尾空格与冲突标记。
