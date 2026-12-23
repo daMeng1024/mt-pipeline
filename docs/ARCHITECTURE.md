@@ -80,7 +80,8 @@ flowchart LR
   S2 --> GA{{"🛑 闸门 A\nWAIT_PLAN_APPROVAL"}}
 
   GA -->|"你逐条拍板 / 续聊 / 吸收产品钉钉回复"| S2
-  GA -->|"批准方案 (可切编码引擎/自测模式/外部API门禁)"| S3["4. IMPLEMENT\n切分支 · 编码写单测"]
+  GA -->|"批准方案"| SYNC["检查方案和补充要求，有变更时联动解读和流程图"]
+  SYNC -->|"无变化、同步成功或保留原文后继续"| S3["4. IMPLEMENT\n切分支 · 编码写单测"]
   GA -.->|"并行协线程阶段 A (正常业务流程预造)"| SP["PREP_TEST_DATA\ndocs/selftest-data.md"]
   S3 -.->|"TEST_DATA_DELTA 非空则阶段 B 增量补造"| SP
 
@@ -180,6 +181,7 @@ sequenceDiagram
 | `mt_pipeline/repo_pool.py` | 独立克隆仓库池管理、空闲干净槽位分配、多项目原子锁仓与回滚、忽略工具文件列表、分支创建与脏仓保护 |
 | `mt_pipeline/multi_repo.py` | 只读阶段免独占锁参考仓解析、禅道题面与 `plan.md`（`TARGET_PROJECTS`）自动项目识别、跨多仓库绑定（`target_projects` / `bound_repos`）、多仓文件勾选键编码与合并 1 条禅道备注组装 |
 | `mt_pipeline/workspace.py` | 任务产物目录（`docs/`、`sql/pending/`、`evidence/`、`handoff/`）初始化、11 份阶段报告顶部确定性注入 `> 更新时间` 与快照读取 |
+| `mt_pipeline/requirement_sync.py`、`web/static/requirement-sync.js` | 首版方案建立基准。后续比较去掉更新时间的方案正文和批准补充要求，Web 与钉钉批准共用同一检查。旧单没有历史版本时，单轮视为初版，多轮提示补同步。手动同步复用任务锁，保留阶段和审批状态。同步复用只读 clarify 引擎，检查解读正文及 Mermaid 流程图块，失败恢复原文并允许重试。方案和解读的差异、触发方式及结果写入 `task_events`，由 `GET /api/tasks/{id}/requirement-sync/history` 按需读取。 |
 | `mt_pipeline/dingtalk_bot.py` | 钉钉专属控制群 0 额度轮询引擎、指令解析、`@机器人` 前缀剥离、按章节分段发送全文、全维度调预算/切引擎/选产品/吸收回复 |
 | `mt_pipeline/notifier.py` | 通知投递适配器：自定义群机器人 Webhook（含 HMAC-SHA256 加签）、`dws-wrapper` 群消息/文件、兼容通知脚本 |
 | `mt_pipeline/product_qa.py` | 方案技术/业务问题自动拆分、钉钉项目表查产品/测试、建专项群/私聊发送与 5 分钟轮询防串单回读 |

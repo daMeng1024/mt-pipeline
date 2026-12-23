@@ -39,6 +39,7 @@ from mt_pipeline.cron_admin import CronAdmin, build_cron_router
 from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
 from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
 from mt_pipeline.db import Database
+from mt_pipeline import requirement_sync
 from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_defaults import GlobalEngineDefaultsManager
 from mt_pipeline.engine_models import EngineModelCatalog
@@ -70,6 +71,7 @@ from mt_pipeline.models import (
     UpdateProductInquiryRequest,
     UpdateQuotaConfigRequest,
     UpdateRequirementRequest,
+    SyncRequirementRequest,
     UploadAttachmentRequest,
     MasterReleaseRequest,
 )
@@ -601,6 +603,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 ctx.config.paths.agent_workspace_root, task["workspace_dir"]
             )
             artifacts = ws.snapshot_artifacts()
+            sync_info = requirement_sync.status(ctx.db, task_id, artifacts["plan_md"])
+            artifacts["requirement_sync"] = {
+                key: sync_info[key] for key in ("pending", "failed", "plan_hash")
+            }
             raw_zt = artifacts.get("zentao_md") or ""
             if "[图片:" in raw_zt:
                 hydrated_zt = hydrate_zentao_markdown_images(
@@ -1699,6 +1705,47 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         return {"ok": True, "images": valid_img_names}
 
+    @app.get("/api/tasks/{task_id}/requirement-sync/history")
+    def requirement_history(task_id: int) -> Dict[str, Any]:
+        rows = ctx.db.list_events(task_id, limit=-1, types=requirement_sync.HISTORY_EVENTS)
+        return {"history": [
+            {"time": row["created_at"], "message": row["message"],
+             "diff": row["payload"].get("diff", ""),
+             "instructions": row["payload"].get("instructions", "")
+             if row["event_type"] == "REQUIREMENT_SYNC_STARTED" else ""}
+            for row in rows
+        ]}
+
+    @app.post("/api/tasks/{task_id}/requirement-sync")
+    def sync_requirement_api(
+        task_id: int, req: SyncRequirementRequest = SyncRequirementRequest()
+    ) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task or not task.get("workspace_dir"):
+            raise HTTPException(status_code=404, detail="任务或工作区不存在")
+        if ctx.runner.is_running(task_id):
+            raise HTTPException(status_code=409, detail="任务正在执行中")
+        ws = TaskWorkspace(ctx.config.paths.agent_workspace_root, task["workspace_dir"])
+        saved = ws.read_text(ws.plan_path)
+        info = requirement_sync.status(ctx.db, task_id, saved)
+        if req.plan_hash and req.plan_hash != info["plan_hash"]:
+            raise HTTPException(status_code=409, detail="方案已变化，请刷新后重试")
+        if req.plan_content is not None:
+            if task["status"] != TaskStatus.WAIT_PLAN_APPROVAL.value or not req.plan_hash:
+                raise HTTPException(status_code=409, detail="只能在待审批时保存当前版本的方案草稿")
+            if not requirement_sync.body(req.plan_content):
+                raise HTTPException(status_code=400, detail="方案正文不能为空")
+            info["pending"] = requirement_sync.version(req.plan_content, info["instructions"]) != info["synced"]
+        if req.check_only:
+            return {"pending": info["pending"]}
+        if not info["pending"]:
+            raise HTTPException(status_code=409, detail="没有待同步的方案变更")
+        try:
+            ctx.runner.sync_requirement(task_id, draft=req.plan_content, expected=info["plan_hash"])
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"ok": True}
+
     @app.put("/api/tasks/{task_id}/requirement")
     def save_requirement_doc(
         task_id: int, req: UpdateRequirementRequest
@@ -1709,8 +1756,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         ws = TaskWorkspace(
             ctx.config.paths.agent_workspace_root, task["workspace_dir"]
         )
+        if ctx.runner.is_running(task_id):
+            raise HTTPException(status_code=409, detail="任务正在执行中，暂不能覆盖需求解读")
+        old = ws.read_text(ws.requirement_path)
         ws.write_text(ws.requirement_path, (req.content or "").rstrip() + "\n")
-        ctx.db.add_event(task_id, "REQUIREMENT_EDITED", "手工修订并保存了 docs/requirement.md")
+        ctx.db.add_event(task_id, "REQUIREMENT_EDITED", "手工修订并保存了 docs/requirement.md",
+                         {"diff": requirement_sync.changes(old, req.content)})
         return {"ok": True}
 
     @app.post("/api/tasks/{task_id}/approve-plan")
@@ -1794,7 +1845,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             ws = TaskWorkspace(
                 ctx.config.paths.agent_workspace_root, task["workspace_dir"]
             )
-            ws.write_text(ws.plan_path, req.plan_content)
+            requirement_sync.save_plan(ctx.db, task_id, ws, req.plan_content, "批准时手工")
 
         merged_extra, valid_imgs = _merge_text_and_images(
             task,

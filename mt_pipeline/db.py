@@ -714,11 +714,14 @@ class Database:
             ).fetchone()
             return json.loads(row["payload_json"]) if row else None
 
-    def list_events(self, task_id: int, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_events(
+        self, task_id: int, limit: int = 100, *, types: tuple[str, ...] = ()
+    ) -> List[Dict[str, Any]]:
+        scope = " AND event_type IN (" + ",".join("?" for _ in types) + ")" if types else ""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT ?",
-                (task_id, limit),
+                "SELECT * FROM task_events WHERE task_id = ?" + scope + " ORDER BY id DESC LIMIT ?",
+                (task_id, *types, limit),
             ).fetchall()
             res: List[Dict[str, Any]] = []
             for r in rows:

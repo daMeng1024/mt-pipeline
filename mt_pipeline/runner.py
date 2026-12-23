@@ -108,6 +108,7 @@ from mt_pipeline.selftest_progress import (
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
+from mt_pipeline import requirement_sync
 from mt_pipeline.zentao import (
     ZentaoError,
     fetch_zentao_item,
@@ -745,6 +746,10 @@ class PipelineRunner:
                 extra_instructions=extra_instructions,
             )
 
+    def sync_requirement(self, task_id: int, *, draft: Optional[str], expected: str) -> None:
+        self._spawn(task_id, requirement_sync.sync_requirement, runner=self,
+                    automatic=False, draft=draft, expected=expected)
+
     def confirm_manual_selftest(
         self,
         task_id: int,
@@ -1057,6 +1062,10 @@ class PipelineRunner:
         self, task_id: int, *, extra_instructions: str = ""
     ) -> None:
         try:
+            requirement_sync.sync_requirement(task_id, runner=self, automatic=True, notes=extra_instructions)
+            cancel = self._get_cancel_event(task_id)
+            if cancel and cancel.is_set():
+                raise RuntimeError("已人工中止，未进入编码")
             self._stage_implement(
                 task_id, extra_instructions=extra_instructions, resume_prompt=None
             )
@@ -2222,7 +2231,7 @@ class PipelineRunner:
             raise
 
     def _stage_clarify(
-        self, task_id: int, *, feedback: str = "", resume: bool = False
+        self, task_id: int, *, feedback: str = "", resume: bool = False, syncing: bool = False
     ) -> None:
         """阶段 2：用几句大白话 + Mermaid 流程图重写产品需求（只读，允许轻查代码术语，自动往下进方案分析）。"""
         task = self.db.get_task(task_id)
@@ -2237,12 +2246,13 @@ class PipelineRunner:
             else ws.dir
         )
 
-        self.db.update_task(
-            task_id,
-            status=TaskStatus.CLARIFYING.value,
-            current_stage="clarify",
-            error_message="",
-        )
+        if not syncing:
+            self.db.update_task(
+                task_id,
+                status=TaskStatus.CLARIFYING.value,
+                current_stage="clarify",
+                error_message="",
+            )
         eng_cfg = self.resolve_stage_engine(task, "clarify")
         eng_cfg.readonly = True
 
@@ -2327,6 +2337,14 @@ class PipelineRunner:
         ) or detect_quota_or_rate_limit_error(
             ws.read_text(ws.requirement_path) if after_mtime > before_mtime else ""
         )
+        if syncing and not result.exit_code and not quota_in_req:
+            candidate = ws.read_text(ws.requirement_path) if after_mtime > before_mtime else clean_req
+            if not requirement_sync.complete(candidate):
+                result.exit_code = 1
+                result.error_summary = "未同时返回需求解读正文和完整的 Mermaid 业务流程图"
+            self._assert_ai_stage_ok(
+                stage="clarify", run_id=run_id, result=result, report_text=candidate
+            )
         if result.exit_code != 0 or quota_in_req:
             if after_mtime > before_mtime and prev_req_backup.strip():
                 ws.write_text(ws.requirement_path, prev_req_backup, stamp_updated_at=False)
@@ -2393,6 +2411,10 @@ class PipelineRunner:
             duration_ms=result.duration_ms,
         )
         self.db.add_event(task_id, "CLARIFY_DONE", summary)
+        if not syncing and prev_req_backup:
+            diff = requirement_sync.changes(prev_req_backup, req_final)
+            if diff:
+                self.db.add_event(task_id, "REQUIREMENT_EDITED", "重新生成了需求解读和流程图", {"diff": diff})
         self._publish_state(task_id)
 
     def _stage_analyze(
@@ -2604,6 +2626,9 @@ class PipelineRunner:
 
         # 提取方案预计改动文件与 AI 核实后的目标修改仓库清单（0 AI 额度）
         plan_text_now = ws.read_text(ws.plan_path)
+        requirement_sync.record_plan(
+            self.db, task_id, prev_plan_backup, plan_text_now, "方案续聊" if effective_feedback else "重新分析"
+        )
         known_projs = known_project_names(self.config)
         cur_targets = get_task_target_projects(task, known_projs)
         detected_targets = parse_target_projects_from_plan(

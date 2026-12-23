@@ -105,6 +105,12 @@ class UpdateRequirementRequest(BaseModel):
     content: str = Field(..., description="手工修订后的 docs/requirement.md 内容")
 
 
+class SyncRequirementRequest(BaseModel):
+    plan_content: Optional[str] = None
+    plan_hash: str = ""
+    check_only: bool = False
+
+
 class ChatPlanRequest(BaseModel):
     message: str = Field(default="", description="回答待确认取舍点、追问或纠偏指令（可仅发图片）")
     images: List[str] = Field(

@@ -1580,6 +1580,14 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
             ${!t.is_running ? `<button class="${hasReq ? 'mini-btn' : 'primary mini-btn'}" onclick="triggerClarifyRequirement(${t.id}, false)">${hasReq ? '🔄 重新生成解读' : '✨ 立即生成大白话+流程图'}</button>` : ''}
           </div>
         </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <button class="mini-btn" id="syncRequirement" disabled onclick="syncRequirementFromPlan(${t.id})">按方案同步解读和流程图</button>
+          <span class="muted-sm" id="requirementSyncHint"></span>
+        </div>
+        <details style="margin-bottom:10px" ontoggle="loadRequirementHistory(this, ${t.id})">
+          <summary>方案与需求解读变更记录</summary>
+          <div style="line-height:1.9;overflow-wrap:anywhere"></div>
+        </details>
         ${renderModuleRunBar('clarify', '需求解读与流程图', false)}
         ${state.reqEditMode
           ? `<textarea id="reqEditor" class="code-area" style="min-height:360px;" oninput="state.reqDraftText=this.value">${esc(currentReq)}</textarea>`
@@ -2185,6 +2193,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     ? stepperHtml + tabBody
     : metaHtml + stepperHtml + conflictHtml + liveHtml + errHtml + gateJumpHtml + tabBody;
   syncAcceptanceFeed();
+  if (activeStage === 'clarify') showRequirementSyncState();
   hydrateMermaidDiagrams(detailRoot);
   if (activeStage === 'flow') {
     mountPipelineFlowCanvas(detailRoot, d);
@@ -3929,7 +3938,7 @@ function switchTab(tab) {
 function setReqMode(isEdit) {
   if (!isEdit) {
     const ed = document.getElementById('reqEditor');
-    if (ed) state.reqDraftText = ed.value;
+    if (ed) state.reqDraftText = ed.value === state.selectedDetail.artifacts.requirement_md ? null : ed.value;
   }
   state.reqEditMode = isEdit;
   renderDetail();
@@ -3996,7 +4005,7 @@ async function triggerClarifyRequirement(taskId, withInput = false) {
 function setPlanMode(isEdit) {
   if (!isEdit) {
     const ed = document.getElementById('planEditor');
-    if (ed) state.planDraftText = ed.value;
+    if (ed) state.planDraftText = ed.value === state.selectedDetail.artifacts.plan_md ? null : ed.value;
   }
   state.planEditMode = isEdit;
   renderDetail();
@@ -4696,7 +4705,7 @@ async function approvePlan(taskId) {
     state.planEditMode = false;
     state.planDraftText = null;
     state.userPinnedTab = false;
-    toast('方案已批准，开始编码 → 确定性构建单测 → 自测 → 独立审查');
+    toast('方案已批准，检查并同步需求变更后开始编码');
     await reloadSelectedDetail(true);
     await loadTasks();
   } catch (e) { alert('操作失败：' + e.message); }
