@@ -13,6 +13,8 @@ from mt_pipeline.multi_repo import (
     get_task_target_projects,
     known_project_names,
 )
+from mt_pipeline.rework import case_text, selected_cases
+from mt_pipeline.stage_results import current_selftest
 from mt_pipeline.selftest_data_prep import resolve_external_api_policy
 from mt_pipeline.workspace import TaskWorkspace
 
@@ -31,7 +33,13 @@ PLAN_BOUNDARIES = (
     "逐项检查四个问题，相关的写入方案与验收场景，不适用的简述原因。"
     "①作废或撤销时关联单据如何处理？②并发修改和页面缓存如何校验？"
     "③旧数据、旧模板缺字段如何兼容？④新状态还影响哪些入口、筛选、展示与导出？"
-    "有业务取舍的列入待确认项；涉及表结构变更时列明测试库前置条件，批准方案不授权执行 SQL。"
+    "还要反向核对所有入口、上下游、旧页面重复提交、撤销后重做的组合路径。"
+    "声称已有保护时给出代码文件与行号，核实检查时机和被保护的对象，找一个可能绕过的反例。"
+    "未核实的前提单独列出，不能当作已保证。有业务取舍的列入待确认项。"
+    "在独立的「## 自测验证清单」中使用 Markdown 三列表 | 编号 | 场景 | 操作与预期 |，"
+    "每个独立业务检查点一行，首行为 1.1 主流程，此后沿用稳定的数字编号如 2.1，包含相关反例。"
+    "准备、构建、单测、授权条件放在表外，后续修订不可将旧编号换成另一场景。"
+    "涉及表结构变更时列明测试库前置条件，批准方案不授权执行 SQL。"
 )
 
 
@@ -545,14 +553,14 @@ def build_fix_fresh_prompt(
 ## 强约束（必须遵守）
 1. 只在{scope_desc}当前分支 `{task.get('branch_name', '')}` 做**最小定点修复**；禁止 `git commit`、禁止 `git push`、禁止修改无关文件或格式化。
 2. 逐条核实问题清单，修复确凿缺陷并补齐已批准方案内的漏项和单测。遵守用户指定范围。意见与代码不符时在 `{workspace.implement_report_path}` 中用文件行号说明。
-3. 修复完成后，流水台会重新执行 BUILD_TEST、自测与独立审查，并停在闸门 B 等待人工确认（绝不自动 push）。
+3. 修复完成后，流水台会根据本轮实际改动决定复测范围并汇总审查，并停在闸门 B 等待人工确认（绝不自动 push）。
 
 {harness_block}{multi_repo_block}## 任务信息
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
-## 已批准方案摘要（{workspace.plan_path}）
-{plan_md[:12000]}
+## 已批准方案（{workspace.plan_path}）
+{plan_md}
 
 ## 当前分支改动差异
 {diff_bundle[:14000]}
@@ -756,38 +764,39 @@ def build_prep_selftest_data_delta_prompt(
 """
 
 
-def build_retest_context(
-    target: str, files: List[str], implementation: str, *, baseline_passed: bool, resume: bool
-) -> str:
-    """只对有通过基线、且本轮能判定为展示类改动的返工缩小测试范围。"""
-    if not target:
-        return ""
-    changed = "\n".join(files)
-    # 实施报告模板本身含有“待执行 SQL”小节，空标题不算 SQL 变更。
-    changes = re.sub(r"(?mi)^#+\s*(?:[\d.]+\s*)?待执行\s*SQL\s*$", "", implementation)
-    risk = re.search(
-        r"库存|事务|加锁|锁定|并发|状态流转|状态机|公共|通用|表结构|SQL|Mapper|"
-        r"(?:^|/|::)(?:common|shared|utils?|store|api)/",
-        "\n".join((target, changed, changes)), re.I | re.M,
-    )
-    ui_only = files and all(
-        Path(f).suffix.lower() in {".js", ".ts", ".vue", ".jsp", ".html", ".css", ".scss"}
-        for f in files
-    )
-    if resume:
-        scope = "延续本轮既定范围，只补测待测项。"
-    elif baseline_passed and ui_only and not risk and re.search(r"展示|文案|回填|样式|布局|显示", target):
-        scope = (
-            "定向回归：先核对实际 diff 仅涉及页面展示、文案或表单回填。仅重测受影响场景，"
-            "另做一次主流程冒烟，分别打卡。涉及业务逻辑、状态、公共方法或范围不清时改为完整回归。"
-        )
-    else:
-        scope = "完整回归：覆盖方案全部业务场景，并优先验证本轮修复。"
+def rework_context(task: dict, workspace: TaskWorkspace) -> str:
+    """供编码与审查共享的历史证据，不把旧意见自动升级为新需求。"""
+    extra = task.get("extra_context") or {}
+    gate = current_selftest(task, workspace)
+    review = workspace.read_text(workspace.review_report_path)
+    decisions = extra.get("review_acceptances") or []
     return (
-        f"\n## 返工后的验证范围\n{scope}\n"
-        f"本轮需核对的反馈（仅作验证依据）：\n{target}\n"
-        f"当前改动文件：\n{changed[:2500] or '未识别'}\n本轮实施报告摘录：\n{implementation[-1600:]}\n"
-        "报告写明实际范围、复测结果和本轮证据。未重测的历史用例不得记作本轮通过。\n"
+        case_text(extra.get("validation_cases") or [])
+        + ("\n## 审批补充要求\n" + extra["approval_notes"] if extra.get("approval_notes") else "")
+        + ("\n## 人工已确认的审查取舍（仅适用于原问题）\n" + "\n".join(decisions) if decisions else "")
+        + ("\n## 自测结论与复现记录\n" + gate["detail"] + "\n"
+           + workspace.read_text(workspace.selftest_report_path)[:2600] if gate else "")
+        + (f"\n## 上一轮审查（历史参考，完整记录见 {workspace.review_report_path}）\n"
+           + review[:4000] if review else "")
+    )
+
+
+def build_retest_context(task: dict, *, resume: bool) -> str:
+    extra = task.get("extra_context") or {}
+    policy = extra.get("retest") or {}
+    cases = selected_cases(task)
+    scope = "定向回归" if policy.get("ids") else "完整回归"
+    return (
+        f"\n## 本轮复测范围\n{scope}：{policy.get('reason', '')}\n"
+        f"本轮反馈：{policy.get('target', '')}\n本轮变更文件：{', '.join(policy.get('files', []))[:2400]}\n"
+        + case_text(cases)
+        + ("页面改动须另做一次主流程冒烟。" if policy.get("scope") == "ui" else "")
+        + ("按既有编号逐项 set，不得重新 init、换题、遗漏，准备项使用 0.x。"
+           "新发现风险用未占用编号 set 并传 --title 和 --scenario，在报告注明新增。"
+           if cases else "")
+        + ("续测仅补待测项。" if resume else "")
+        + "未复测的历史项不得算作本轮通过。若定向范围不足，追加受影响的已批准场景并说明原因。"
+        "若环境、权限或预算导致无法继续，设为 blocked 并说明原因；可选项未覆盖设 skip。\n"
     )
 
 
@@ -822,6 +831,10 @@ def build_selftest_prompt(
         else ""
     )
 
+    setup = ("系统已按确认的验收清单初始化。用 show 查看并逐项 set，不要重新 init。"
+             if selected_cases(task) else
+             f"开始前把方案中的每个验证点各拆一条，执行 {progress_cli} init，"
+             "每行输入 编号|场景|操作与预期，主流程编号 1.1，准备项用 0.x。")
     return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 6：本地受管自测与证据采集（SELFTEST）】。
 
 ## 强约束（必须遵守）
@@ -863,18 +876,11 @@ def build_selftest_prompt(
    - 绝不在报告或截图中泄露 token/密码/cookie。
 6. 禁止 `git commit` / `git push` / 建 MR / 写禅道。
 7. **边测边打卡（用户靠它掌握进度，必须执行）**：
-   - 按本轮验证范围从方案中选取场景，定向回归只列复测项和主流程冒烟。每个独立验证点一条，编号 `场景号.序号`，起服务、登录、造数等准备工作用 `0.x` 编号，一次性初始化：
-     ```bash
-     {progress_cli} init <<'EOF'
-     0.1|准备|受管启动本地服务并登录
-     1.1|<场景1简称>|<检查点1.1一句话>
-     1.2|<场景1简称>|<检查点1.2一句话>
-     EOF
-     ```
+   - {setup}
    - 每个检查点**开始时**和**结束时**各打卡一次（`note` 一句话写当前动作或结论，截图用 `--evidence` 记文件名）：
      `{progress_cli} set 1.1 doing "扫 RKD 单核对默认数"`
      `{progress_cli} set 1.1 pass "默认数 3 = 入库 5 − 已包 2" --evidence selftest-01-main.jpg`
-   - 状态只能是 `todo` / `doing` / `pass` / `fail` / `skip` / `investigating`；结果与预期不符、转去读代码或查日志找原因时，**立刻**设为 `investigating` 并在 `note` 写明现象；确认是缺陷设 `fail`，无法覆盖设 `skip` 并写原因。
+   - 结果与预期不符时立刻设为 `investigating` 并在 `note` 写明现象。确认是缺陷设 `fail`，在权限允许时继续完成其他独立场景。环境、权限、额度导致中断设 `blocked`，仅可选或明确排除的项设 `skip` 并写原因。
    - 超过 {stall_min} 分钟没有打卡会在控制群告警「可能卡住」；起服务、长时间等待前先打卡说明，长耗时步骤中途也可重复 `set` 同一状态更新进展。
 
 {harness_block}{multi_repo_block}## 任务上下文
@@ -1037,6 +1043,7 @@ def build_review_prompt(
         else ""
     )
 
+    policy = (task.get("extra_context") or {}).get("retest") or {}
     return f"""你是用户的独立代码审查与需求验收代理，当前处于【阶段 7：推送前独立代码审查 + 需求覆盖与越界检查（REVIEW）】。
 
 ## 强约束（必须遵守）
@@ -1046,7 +1053,11 @@ def build_review_prompt(
    - **需求覆盖对照（Drift Check）**：逐条核对原始禅道需求、已批准方案（以及下方可能附带的 MR 评审返工与产品最新确认口径）中的每项业务要求/验收点，在 diff 中确认是否落实；逐条标明 `[已覆盖]`、`[缺失]` 或 `[偏离]`（若已按方案拍板决策或产品最新确认口径调整了原始描述，请标 `[已覆盖]` 并注明已确认口径，不要标阻断型缺失/偏离）。
    - **改动范围越界核对**：逐个核查下面“程序预检计划外文件”，确属必要联动写明原因，确属无关修改/格式化噪声标 `[越界-阻断]` 或 `[越界-关注]`。
    - **代码工程质量审查**：Java/Spring/MyBatis 正确性（事务边界、并发锁顺序、`@SyncLockable`、NPE、分页语义、tk.mybatis `insertList` null 覆盖默认值、下划线列映射）、SQL 性能与索引、是否把 `.sql` 或临时文件误放进仓库、幂等与回归风险。
-4. 只报有确凿代码证据的真实问题，按 `[P0 阻断]`、`[P1 高风险]`、`[P2 建议]` 严格标注分级，每条给出准确文件路径和行号。
+4. 返工先逐条核对上轮问题（已解决、仍存在、已确认），再检查本轮修改和回归风险。没有新证据不重复阻断人工已接受的问题。
+   每个问题在风险等级之后用一个来源标签。[本次新增] 按风险分级，需求缺失必须阻断。以基线代码为证，历史缺陷直接影响本次流程标 [历史关联]，结论 NEEDS_FIX 交人工决定。
+   [历史无关]、[优化建议]、[已确认] 只作关注项，不得标 P0 或需求缺失。已解决的问题不重复列入问题清单。重新提出已确认问题必须说明新增证据和影响。
+   合并相同根因的自测与代码问题，列复现证据，不得忽略真实自测失败。
+5. 只报有确凿代码证据的真实问题，按 `[P0 阻断]`、`[P1 高风险]`、`[P2 建议]` 严格标注分级，每条给出准确文件路径和行号。
 
 {harness_block}{multi_repo_block}## 禅道与方案参考
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
@@ -1061,6 +1072,11 @@ def build_review_prompt(
 
 ### 构建与单测门禁结论
 {build_md[:1200]}
+{rework_context(task, workspace)}
+### 本轮返工范围
+{policy.get("target", "")}
+{policy.get("reason", "")} {", ".join(policy.get("files", []))[:2400]}
+实施核实结论：{workspace.read_text(workspace.implement_report_path)[:2000]}
 
 ### 程序预检：方案未提及的非测试改动文件
 {oos_block}

@@ -1,0 +1,210 @@
+"""审批时固定验收场景，返工时只比较本轮实际改动。快照正文仅在编码期间驻留内存。"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from stat import S_IMODE
+
+from mt_pipeline.multi_repo import get_task_bound_repos
+from mt_pipeline.repo_pool import _is_ignored_untracked
+from mt_pipeline.stage_results import business_items
+
+
+def plan_cases(plan: str) -> list[dict]:
+    """提取方案自测表中的稳定编号。兼容旧方案的无编号三列表。"""
+    cases = []
+    active = False
+    level = 0
+    for line in plan.splitlines():
+        heading = re.match(r"^(#+)\s+", line)
+        if heading and (not active or len(heading[1]) <= level):
+            active = bool(re.search(r"自测(?:验证)?清单|验收场景|自测方案", line))
+            level = len(heading[1])
+        if not active or not line.strip().startswith("|"):
+            continue
+        cells = [c.strip().replace(r"\|", "|") for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        cells[0] = cells[0].strip("*` ")
+        if len(cells) < 3 or re.fullmatch(r"[:\- ]+|编号|序号|验证点|场景|检查点", cells[0]):
+            continue
+        if re.fullmatch(r"[1-9]\d*\.\d+", cells[0]):
+            key, scenario, *title = cells
+        elif re.match(r"^\d+\.", cells[0]):
+            raise ValueError(f"自测清单编号 {cells[0]} 无效，请使用 1.1、2.1 等业务编号")
+        else:
+            key, scenario, title = f"{len(cases)+1}.1", cells[0], cells[1:]
+        if not scenario or not any(title):
+            raise ValueError(f"自测清单 {key} 缺少场景或预期")
+        if any(c["id"] == key for c in cases):
+            raise ValueError(f"方案自测清单编号重复 {key}，请在方案中更正")
+        cases.append({"id": key, "scenario": scenario, "title": " | ".join(title)})
+    return cases
+
+
+def append_cases(cases: list[dict], progress: dict | None) -> list[dict]:
+    known = {c["id"] for c in cases}
+    additions = []
+    for item in business_items(progress):
+        if item["id"] in known:
+            continue
+        known.add(item["id"])
+        additions.append({"id": item["id"], "scenario": item.get("scenario", ""),
+                          "title": item.get("title", ""), "added": bool(cases)})
+    return cases + additions
+
+
+def selected_cases(task: dict) -> list[dict]:
+    extra = task.get("extra_context") or {}
+    cases = extra.get("validation_cases") or []
+    subset = (extra.get("retest") or {}).get("ids")
+    return [c for c in cases if c["id"] in subset] if subset else cases
+
+
+def case_text(cases: list[dict]) -> str:
+    if not cases:
+        return ""
+    lines = [f"{c['id']} | {c['scenario']} | {c['title']}" + (" （新增场景）" if c.get("added") else "")
+             for c in cases]
+    return "\n## 本轮验收清单（沿用审批编号与预期，新增风险单列）\n" + "\n".join(lines) + "\n"
+
+
+@dataclass
+class Snapshot:
+    heads: dict[str, str]
+    files: dict[str, bytes | None]
+    roots: dict[str, Path]
+    fingerprint: str
+    context: str = ""
+
+
+def _git(root: Path, *args: str) -> bytes:
+    return subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
+                          check=True, capture_output=True, timeout=20).stdout
+
+
+def snapshot(task: dict, ignored: list[str], plan: str) -> Snapshot | None:
+    """以 HEAD 和工作树文件内容标识当前代码，有未能安全比较的变更时放弃缩小范围。"""
+    repos = get_task_bound_repos(task)
+    if not repos:
+        return None
+    heads, roots, files, modes = {}, {}, {}, {}
+    total = 0
+    try:
+        for repo in repos:
+            root = Path(repo["repo_path"])
+            slot = repo["repo_slot"]
+            roots[slot] = root
+            heads[slot] = _git(root, "rev-parse", "HEAD", "--abbrev-ref", "HEAD").decode().strip()
+            entries = _git(root, "status", "--porcelain=v1", "--no-renames", "-z", "-uall").split(b"\0")
+            for raw in filter(None, entries):
+                xy, rel = raw[:2].decode(), raw[3:].decode()
+                if _is_ignored_untracked(xy, rel, ignored):
+                    continue
+                if xy[0] not in (" ", "?"):
+                    # 暂存区可能存在另一份改动，不能仅凭工作树免测。
+                    return None
+                path = root / rel
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    return None
+                if path.exists():
+                    info = path.stat()
+                    modes[f"{slot}::{rel}"] = S_IMODE(info.st_mode)
+                    total += info.st_size
+                    if total > 16 * 1024 * 1024:
+                        return None
+                files[f"{slot}::{rel}"] = path.read_bytes() if path.exists() else None
+        hashes = {k: hashlib.sha256(v).hexdigest() if v is not None else None for k, v in files.items()}
+        context = hashlib.sha256(json.dumps([plan, task.get("selftest_mode"), task.get("test_command")],
+                                            sort_keys=True).encode()).hexdigest()
+        scope = [heads, hashes, modes, context]
+        digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+        return Snapshot(heads, files, roots, digest, context)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+
+
+_RISK = re.compile(
+    r"库存|在途|事务|加锁|锁定|并发|状态流转|状态机|权限|金额|支付|数据库|公共|通用|表结构|"
+    r"stock|inventory|transaction|synchroniz|lock|concurrent|permission|security|auth|"
+    r"装箱|配货|重装|回滚|幂等|撤销|跨仓|全局|计费|余额|缓存|redis|version|status|state|"
+    r"mapper|\bsql\b|\b(?:insert|update|delete)\b|(?:^|/|::)(?:common|shared|utils?|store|api)/", re.I)
+_UI = {".vue", ".js", ".ts", ".html", ".jsp", ".css", ".scss"}
+_SIDE_EFFECT = re.compile(
+    r"\b(?:fetch|axios|ajax|post|put|patch|submit|save|remove|dispatch|commit|emit|watch|computed)\b"
+    r"|(?:^|\s)(?:if|for|while|return|import|export)\b|=>|v-(?:if|for|model)|@click|\basync\b", re.I)
+
+
+def _changes(before: Snapshot, after: Snapshot, key: str) -> list[str] | None:
+    slot, rel = key.split("::", 1)
+    try:
+        def lines(snap: Snapshot) -> list[str]:
+            data = snap.files[key] if key in snap.files else _git(snap.roots[slot], "show", f"HEAD:{rel}")
+            if data is None or b"\0" in data or len(data) > 1_000_000:
+                raise ValueError
+            if rel.endswith(".java") and b'"""' in data:
+                raise ValueError
+            return data.decode().splitlines(keepends=True)
+        old, new = lines(before), lines(after)
+        return [line[1:] for line in list(difflib.unified_diff(old, new, n=0))[2:] if line[0] in "+-"]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def retest_scope(before: Snapshot | None, after: Snapshot | None, *, baseline: str,
+                 cases: list[dict], target: str, report: str) -> dict:
+    """仅有可信全量验证且变更范围明确时缩小复测，任何不确定情况回退全量。"""
+    result = {"scope": "full", "reason": "无有效通过记录或变更范围不明", "target": target[:3000],
+              "files": [], "fingerprint": after.fingerprint if after else ""}
+    if not before or not after or before.heads != after.heads or before.context != after.context:
+        return result
+    keys = sorted(k for k in before.files.keys() | after.files.keys()
+                  if k not in before.files or k not in after.files or before.files[k] != after.files[k])
+    result["files"] = keys
+    if before.fingerprint != baseline or (not keys and before.fingerprint != after.fingerprint):
+        return result
+    if any(delta.strip() != "NONE" for delta in re.findall(r"(?m)^TEST_DATA_DELTA:(.*)$", report)):
+        return dict(result, reason="测试数据已变化，完整回归")
+    if not keys:
+        return dict(result, scope="unchanged", reason="返工前后代码内容一致")
+    changes = []
+    for key in keys:
+        path = Path(key.split("::", 1)[1])
+        if path.suffix.lower() in (".md", ".rst") and ("docs" in path.parts or path.name == "README.md"):
+            continue
+        delta = _changes(before, after, key)
+        if not delta:
+            return result
+        # 只认独占一行的普通注释，避免把字符串、编译指令和行末代码当作注释。
+        if path.suffix == ".java" and all(
+            line.lstrip().startswith("//") and not re.search(r"\\u|@|noinspection|\*/", line) for line in delta
+        ):
+            continue
+        changes.extend(delta)
+    if not changes:
+        return dict(result, scope="docs", reason="仅说明文档或独立注释变化")
+    if len(keys) > 3 or len(changes) > 100 or _RISK.search("\n".join([target, *keys, *changes])):
+        return dict(result, reason="涉及高风险逻辑或跨文件范围较大")
+    ids = re.findall(r"(?m)^RETEST_CASES:[ \t]*(.*)$", report)
+    if not cases or len(ids) != 1 or not re.fullmatch(r"[\d., ]+", ids[0]):
+        return result
+    affected = {k.strip() for k in ids[0].split(",")}
+    if not affected <= {c["id"] for c in cases}:
+        return result
+    suffixes = {Path(k).suffix.lower() for k in keys}
+    if suffixes <= _UI and re.search(r"展示|文案|回填|样式|布局|显示", target):
+        if any(_SIDE_EFFECT.search(line) for line in changes):
+            return dict(result, reason="页面变更涉及行为或数据操作，完整回归")
+        scope, reason = "ui", "页面改动，复测影响项及主流程"
+        if cases[0]["id"] != "1.1":
+            return result
+        affected.add("1.1")
+    elif len(keys) == 1 and suffixes <= {".java", ".py", ".js", ".ts", ".vue", ".kt"} and re.search(
+            r"校验|过滤|筛选|排序|格式化|展示|文案|回填|显示", target):
+        scope, reason = "local", "局部逻辑变更，复测受影响场景"
+    else:
+        return result
+    return dict(result, scope=scope, reason=reason, ids=sorted(affected))

@@ -5,6 +5,7 @@ import pytest
 
 from mt_pipeline.gates import parse_review_verdict
 from mt_pipeline.prompts import build_retest_context
+from mt_pipeline.rework import Snapshot, retest_scope
 from mt_pipeline.selftest_progress import init_progress, prepare_resume_progress, set_item
 from mt_pipeline.stage_results import (
     implementation_result,
@@ -73,7 +74,7 @@ def test_evidence_must_belong_to_current_run(ws):
     proof.write_bytes(b"mock-new")
     assert selftest_proof({}, ws)[0] == "pass"
     set_item(path, "1.2", "fail", "另一场景失败")
-    assert selftest_proof({}, ws)[0] == "warn"
+    assert selftest_proof({}, ws)[0] == "fail"
     set_item(path, "1.2", "skip", "缺数据")
     assert selftest_proof({}, ws)[0] == "warn"
     set_item(path, "1.2", "doing")
@@ -119,5 +120,10 @@ def test_resume_needs_business_checklist_and_unchanged_implementation(ws):
     ("修复表单回填", ["order.jsp"], False),
 ])
 def test_no_narrowing_when_risky_or_missing_baseline(target, files, passed):
-    prompt = build_retest_context(target, files, "", baseline_passed=passed, resume=False)
+    before = Snapshot({}, {f"web::{f}": b"old" for f in files}, {}, "old") if files else None
+    after = Snapshot({}, {f"web::{f}": b"new" for f in files}, {}, "new") if files else None
+    policy = retest_scope(before, after, baseline="old" if passed else "", cases=[{"id": "1.1"}],
+                          target=target, report="RETEST_CASES: 1.1")
+    assert policy["scope"] == "full"
+    prompt = build_retest_context({"extra_context": {"retest": policy}}, resume=False)
     assert "完整回归：" in prompt and "定向回归：" not in prompt

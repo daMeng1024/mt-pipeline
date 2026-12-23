@@ -1082,6 +1082,7 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
     soft_deviation_items: List[str] = []
     hard_missing_count = 0
     drift_items: List[str] = []
+    related_history: List[str] = []
 
     current_bucket: Optional[str] = None
     bucket_base_indent: Optional[int] = None
@@ -1141,6 +1142,13 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
 
         if not s:
             continue
+
+        # 只识别问题行的来源标签，避免引用历史结论或复述规则时误触发。
+        related = re.match(r"^(?:[-*•]|\d+[.)、])?\s*[*`]*(?:\[P[012][^\]]*\][*` ]*)?\[历史关联\](.+)", s)
+        if related:
+            body = related[1].lstrip("*` ：:-")
+            if body and not _EMPTY_ISSUE_RE.match(body):
+                related_history.append(f"[历史关联] {_clean_md_line(body)[:180]}")
 
         # 2. 匹配带 [P0/P1/P2...] 标签的行
         m_tag = re.search(r"\[(P[012])[^\]]*\]", s, re.IGNORECASE)
@@ -1216,12 +1224,15 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
 
     missing_req = len(missing_items)
     issues = [*p0_items, *drift_items, *missing_items, *p1_items, *p2_items]
+    issues.extend(item for item in related_history if not any(item in issue for issue in issues))
 
     drift_tail = ""
     if missing_req or scope_drift:
         drift_tail = f", 需求缺失/偏离={missing_req}, 越界阻断={scope_drift}"
+    if related_history:
+        drift_tail += f", 历史问题待确认={len(related_history)}"
 
-    if p0 > 0 or missing_req > 0 or scope_drift > 0 or has_needs_fix:
+    if p0 > 0 or missing_req > 0 or scope_drift > 0 or related_history or has_needs_fix:
         verdict = "NEEDS_FIX"
         needs_decision = True
         summary = f"独立审查发现阻断问题（NEEDS_FIX: P0={p0}, P1={p1}, P2={p2}{drift_tail}），已暂停等待你决策"

@@ -1,4 +1,4 @@
-"""编码完成度、自测检查点与交付证据的共同判定。"""
+"""自动自测、审查与交付共用的业务结论。引擎正常退出只表示执行结束。"""
 from __future__ import annotations
 
 import re
@@ -42,33 +42,97 @@ def pending_schema_files(workspace: TaskWorkspace) -> list[str]:
     return files
 
 
-def selftest_result(
-    workspace: TaskWorkspace, report: str, *, require_schema: bool = False
-) -> tuple[str, str]:
-    """判定本轮业务自测。准备项不能代替业务验证，续测沿用同轮起点。"""
-    progress = load_progress(workspace.selftest_progress_path)
-    if not report.strip() or not progress or not progress["items"]:
-        return "fail", "缺少本轮自测报告或打卡记录，请补测"
-    items = progress["items"]
-    if require_schema and not any(it["id"] == "0.ddl" and it.get("status") == "pass" for it in items):
-        return "fail", "测试库表结构尚未核实，请先确认 sql/pending 涉及的表与字段已就绪，再续测"
+def business_items(progress: dict | None) -> list[dict]:
+    return [i for i in (progress or {}).get("items", []) if not str(i["id"]).startswith("0.")]
+
+
+def assess_selftest(progress: dict | None, report: str, required: list[dict] | None = None,
+                    failed_ids: list[str] | None = None, *, require_schema: bool = False) -> dict:
+    """fail 仍需只读审查汇总，blocked 则留在自测补证。未通过的项不得靠下一轮跳过消除。"""
     stats = summarize(progress)
     counts = stats["counts"]
-    summary = (
-        f"通过 {counts['pass']}/{stats['total']}，失败 {counts['fail']}，"
-        f"跳过 {counts['skip']}，未完成 {stats['total'] - stats['done']}"
-    )
-    if not stats["all_finished"] or not any(
-        it.get("status") == "pass" and not str(it["id"]).startswith("0.") for it in items
-    ):
-        return "fail", f"{summary}。尚未完成业务验证，请处理阻塞后续测"
-    if counts["fail"] or counts["skip"]:
-        return "warn", f"{summary}。请核对失败和跳过项"
-    return "pass", summary
+    items = (progress or {}).get("items", [])
+    by_id = {i["id"]: i for i in items}
+    business = business_items(progress)
+    failures = [i for i in business if i.get("status") == "fail"]
+    interrupted = [i["id"] for i in items if i.get("status") == "blocked" or (
+        i.get("status") == "skip" and re.search(
+            r"(?:环境|服务)(?:不可用|未就绪|启动失败)|权限不足|(?:预算|额度)(?:不足|耗尽|用完)",
+            str(i.get("note") or ""),
+        )
+    )]
+    outstanding = {i["id"] for i in failures}
+    outstanding.update(k for k in failed_ids or [] if by_id.get(k, {}).get("status") != "pass")
+    summary = (f"通过 {counts['pass']}/{stats['total']}，失败 {counts['fail']}，"
+               f"跳过 {counts['skip']}，未完成 {stats['total'] - stats['done']}")
+    missing = [i["id"] for i in required or []
+               if i["id"] not in by_id or any(i[k] != by_id[i["id"]].get(k) for k in ("scenario", "title"))]
+    if not report.strip() or not items or len(by_id) != len(items):
+        status, reason = "blocked", "报告或检查点缺失、编号重复，请补测"
+    elif require_schema and by_id.get("0.ddl", {}).get("status") != "pass":
+        status, reason = "blocked", "测试库表结构尚未核实，请只读确认 sql/pending 涉及的表与字段后续测"
+    elif missing:
+        status, reason = "blocked", "漏测或替换了已确认的检查点 " + "、".join(missing)
+    elif interrupted:
+        status, reason = "blocked", "待排除阻塞后续测 " + "、".join(interrupted)
+    elif not stats["all_finished"] or counts["fail"] > len(failures):
+        status, reason = "blocked", "准备失败或尚有未完成项，请排除阻塞后续测"
+    elif failures:
+        status, reason = "fail", "；".join(
+            f"{i['id']} {i.get('title', '')} {i.get('note', '')}"[:300] for i in failures
+        )
+    elif outstanding:
+        status, reason = "blocked", "上次失败项尚未复测通过 " + "、".join(sorted(outstanding))
+    elif re.search(r"(?m)^[-#>* \t]*(?:自测|验证|最终)?结论[* \t]*[:：][* \t]*(?:不通过|未通过|失败|FAIL\b)", report, re.I):
+        status, reason = "blocked", "报告明确未通过，但打卡中没有失败项，请核对并补测"
+    elif not any(i.get("status") == "pass" for i in business):
+        status, reason = "blocked", "没有验证任何业务场景，请排除阻塞后续测"
+    elif counts["skip"]:
+        skipped = [f"{i['id']} {i.get('note', '')}"[:120] for i in items if i.get("status") == "skip"]
+        status, reason = "warn", "未验证项 " + "、".join(skipped)
+    else:
+        status, reason = "pass", ""
+    return {"status": status, "detail": summary + ("。" + reason if reason else ""),
+            "failed_ids": sorted(outstanding)}
+
+
+def selftest_result(
+    workspace: TaskWorkspace, report: str, *, require_schema: bool = False,
+) -> tuple[str, str]:
+    gate = assess_selftest(load_progress(workspace.selftest_progress_path), report, require_schema=require_schema)
+    return ("fail" if gate["status"] == "blocked" else gate["status"]), gate["detail"]
+
+
+def current_selftest(task: dict, workspace: TaskWorkspace) -> dict:
+    """已记录的失败必须经过新一轮验证才能清除。兼容升级前已进入审查的任务。"""
+    saved = (task.get("extra_context") or {}).get("selftest_gate")
+    if saved:
+        if saved.get("status") == "manual_pending":
+            if task.get("status") == "WAIT_PLAN_APPROVAL" or task.get("selftest_mode") != "manual_local":
+                return {}
+            return dict(saved, status="blocked")
+        return saved
+    if task.get("selftest_mode", "auto_local") == "auto_local" and workspace.selftest_progress_path.exists():
+        return assess_selftest(load_progress(workspace.selftest_progress_path),
+                               workspace.read_text(workspace.selftest_report_path),
+                               require_schema=bool(pending_schema_files(workspace)))
+    return {}
+
+
+def selftest_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
+    if workspace is None:
+        workspace = TaskWorkspace("", task["workspace_dir"]) if task.get("workspace_dir") else None
+    gate = current_selftest(task, workspace) if workspace else (task.get("extra_context") or {}).get("selftest_gate", {})
+    if gate.get("status") in ("fail", "blocked"):
+        return "自测未通过，不能进入草稿或交付。请修复或补测。" + gate["detail"]
+    return ""
 
 
 def selftest_proof(task: dict[str, Any], workspace: TaskWorkspace) -> tuple[str, str]:
     """交付只认本轮证据。人工自测和仅单测沿用各自的证明。"""
+    blocker = selftest_blocker(task, workspace)
+    if blocker:
+        return "fail", blocker
     mode = task.get("selftest_mode") or "auto_local"
     if mode == "unit_only":
         return "pass", "仅单测模式，以构建与单测记录为准"
@@ -85,8 +149,11 @@ def selftest_proof(task: dict[str, Any], workspace: TaskWorkspace) -> tuple[str,
         started = datetime.strptime(progress["started_at"], TS_FMT).timestamp()
     except (TypeError, KeyError, ValueError):
         return "warn", "缺少自测开始时间，无法确认本轮证据"
-    if workspace.implement_report_path.exists() and workspace.implement_report_path.stat().st_mtime >= started + 1:
-        return "fail", "自测开始后有新的编码报告，请重新验证本轮改动"
+    gate = (task.get("extra_context") or {}).get("selftest_gate") or {}
+    if workspace.implement_report_path.exists():
+        impl = workspace.implement_report_path.stat()
+        if impl.st_mtime >= started + 1 and impl.st_mtime_ns != gate.get("reused_implementation_ns"):
+            return "fail", "自测开始后有新的编码报告，请重新验证本轮改动"
     if workspace.selftest_report_path.stat().st_mtime < started:
         return "fail", "自测报告早于本轮打卡，请重新验证"
     if status == "warn":

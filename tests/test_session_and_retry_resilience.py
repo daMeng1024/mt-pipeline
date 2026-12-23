@@ -555,12 +555,24 @@ def test_incomplete_implementation_never_enters_build(rework_runner, monkeypatch
 
 
 def test_partial_completion_then_ui_retest_and_missing_verdict(rework_runner, monkeypatch):
+    from mt_pipeline.rework import snapshot
     from mt_pipeline.selftest_progress import load_progress, set_item
 
     db, runner, ws, tid = rework_runner
     ws.write_text(ws.plan_path, "方案" * 4700 + "后段验收场景")
     ws.write_text(ws.selftest_report_path, "上轮主流程 traceUUID=baseline")
-    set_item(ws.selftest_progress_path, "1.1", "pass")
+    set_item(ws.selftest_progress_path, "1.1", "pass", title="主流程")
+    set_item(ws.selftest_progress_path, "2.1", "pass", title="表单回填")
+    set_item(ws.selftest_progress_path, "3.1", "pass", title="无关页面")
+    ws.write_text(ws.build_test_report_path, "PASS 通过")
+    build = db.create_step_run(task_id=tid, stage="build_test", engine="mock")
+    db.finish_step_run(build, status="SUCCESS", exit_code=0)
+    task = db.get_task(tid)
+    (Path(task["repo_path"]) / "order.js").write_text("const title = '旧提示';\n")
+    before = snapshot(task, [], ws.read_text(ws.plan_path))
+    db.mutate_extra_context(tid, lambda extra: extra.update(
+        selftest_gate={"status": "pass", "detail": "上轮通过", "fingerprint": before.fingerprint},
+    ))
     calls = []
 
     def engine(cfg, **kw):
@@ -574,13 +586,14 @@ def test_partial_completion_then_ui_retest_and_missing_verdict(rework_runner, mo
             assert kw["resume_session_id"] == "mock-op"
             assert "还有一处提示" in kw["prompt"]
             (kw["cwd"] / "order.js").write_text("const title = '确认';\n")
-            return _mock_result("已修改提示\nIMPL_STATUS: COMPLETE\nTEST_DATA_DELTA: NONE")
+            return _mock_result("已修改提示\nRETEST_CASES: 2.1\nIMPL_STATUS: COMPLETE\nTEST_DATA_DELTA: NONE")
         if stage == "selftest":
             assert "修复表单回填文案" in kw["prompt"] and "定向回归：" in kw["prompt"]
             assert "一次主流程冒烟" in kw["prompt"] and "后段验收场景" in kw["prompt"]
-            assert load_progress(ws.selftest_progress_path) is None
-            set_item(ws.selftest_progress_path, "1.1", "pass", "表单已回填")
-            set_item(ws.selftest_progress_path, "2.1", "pass", "主流程冒烟")
+            items = load_progress(ws.selftest_progress_path)["items"]
+            assert [(i["id"], i["status"]) for i in items] == [("1.1", "todo"), ("2.1", "todo")]
+            set_item(ws.selftest_progress_path, "1.1", "pass", "主流程冒烟")
+            set_item(ws.selftest_progress_path, "2.1", "pass", "表单已回填")
             return _mock_result("复测通过 traceUUID=ui-test")
         assert stage == "review" and "review-verdict" in kw["prompt"] and "后段验收场景" in kw["prompt"]
         return _mock_result("工具受限，未完成审查")
@@ -627,3 +640,108 @@ def test_schema_acknowledgement_does_not_bypass_readonly_check(rework_runner, mo
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     with pytest.raises(RuntimeError, match="测试库表结构尚未核实"):
         runner._stage_selftest(tid)
+
+
+def test_business_failure_gets_one_readonly_review_then_requires_retest(rework_runner, monkeypatch):
+    from mt_pipeline.selftest_progress import load_progress, set_item
+    from mt_pipeline.stage_results import selftest_blocker
+
+    db, runner, ws, tid = rework_runner
+    calls = []
+    drafts = []
+    monkeypatch.setattr(runner, "_stage_draft_mr", drafts.append)
+    status = "fail"
+
+    def engine(cfg, **kw):
+        stage = kw["stage"]
+        calls.append(stage)
+        if stage == "selftest":
+            set_item(ws.selftest_progress_path, "1.1", "pass", title="主流程")
+            set_item(ws.selftest_progress_path, "3.4", status, "旧页面保存", title="不能删除重装结果")
+            return _mock_result("业务验证 traceUUID=mock-test")
+        assert stage == "review" and cfg.readonly
+        if status == "fail":
+            assert "3.4 不能删除重装结果" in kw["prompt"]
+        return _mock_result("PASS\n# 代码没有新增问题")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    runner.retry_from_stage(tid, stage="selftest", sync=True)
+    task = db.get_task(tid)
+    assert task["status"] == "WAIT_REVIEW_DECISION", task["error_message"]
+    assert calls == ["selftest", "review"] and drafts == []
+    assert "3.4" in selftest_blocker(task, ws)
+    review, test = db.list_step_runs(tid)
+    assert test["exit_code"] == 0 and test["status"] == "FAILED"
+    assert "自测未通过" in review["summary"]
+    runner.handle_review_decision(tid, decision="ignore", sync=True)
+    assert not drafts and "review_acceptances" not in db.get_task(tid)["extra_context"]
+    status = "skip"
+    runner.retry_from_stage(tid, stage="selftest", sync=True)
+    assert db.get_task(tid)["status"] == "FAILED" and calls.count("review") == 1
+    assert "3.4" in selftest_blocker(db.get_task(tid), ws)
+    status = "pass"
+    runner.retry_from_stage(tid, stage="selftest", resume_session=True, sync=True)
+    assert not selftest_blocker(db.get_task(tid), ws)
+    assert all(i["status"] == "pass" for i in load_progress(ws.selftest_progress_path)["items"])
+    assert drafts == [tid] and calls.count("review") == 2
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_short_feedback_restores_context_for_engine_change_or_expired_session(rework_runner, monkeypatch, missing):
+    db, runner, ws, tid = rework_runner
+    ws.write_text(ws.plan_path, "已批准的原方案" + "文" * 12500 + "尾部约束")
+    ws.write_text(ws.review_report_path, "NEEDS_FIX\n- [P1 高风险] 上轮发现的缺陷")
+    db.mutate_extra_context(tid, lambda extra: extra.update(
+        review_acceptances=["保留原校验时点"], approval_notes="按产品确认的入口",
+    ))
+    (Path(db.get_task(tid)["repo_path"]) / "README.md").write_text("待核对的工作树修改")
+    run = db.create_step_run(task_id=tid, stage="implement", engine="mock" if missing else "claude")
+    db.finish_step_run(run, status="SUCCESS", exit_code=0, session_id="old-session")
+    db.save_stage_session(tid, "implement", "old-session")
+    calls = []
+
+    def engine(cfg, **kw):
+        calls.append(kw["resume_session_id"])
+        if kw["resume_session_id"]:
+            return EngineResult(exit_code=1, output_text="", log_path="", command_display="mock",
+                                error_summary='error: conversation "old-session" not found')
+        for expected in ("尾部约束", "待核对的工作树修改", "保留原校验时点", "按产品确认的入口",
+                         "上轮发现的缺陷", "核实旧页面", "IMPL_STATUS"):
+            assert expected in kw["prompt"]
+        return _mock_result("IMPL_STATUS: COMPLETE")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    runner._stage_implement(tid, resume_prompt="核实旧页面", retest_target="核实旧页面")
+    assert calls == (["old-session", None] if missing else [None])
+
+
+@pytest.mark.parametrize("docs_only", [False, True])
+def test_reuse_only_for_proven_baseline_and_no_code_change(rework_runner, monkeypatch, docs_only):
+    from mt_pipeline.stage_results import selftest_proof
+
+    db, runner, ws, tid = rework_runner
+    ws.write_text(ws.build_test_report_path, "PASS 通过")
+    build = db.create_step_run(task_id=tid, stage="build_test", engine="mock")
+    db.finish_step_run(build, status="SUCCESS", exit_code=0)
+    runner._stage_selftest(tid)
+    ws.write_text(ws.review_report_path, "PASS")
+    ws.write_mr_draft({"commit_message": "原草稿"})
+    db.update_task(tid, status="WAIT_MR_APPROVAL", current_stage="draft_mr")
+    stages = []
+
+    def engine(cfg, **kw):
+        stages.append(kw["stage"])
+        if docs_only:
+            (kw["cwd"] / "README.md").write_text("补充说明")
+        return _mock_result("核实完毕\nIMPL_STATUS: COMPLETE\nTEST_DATA_DELTA: NONE")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    monkeypatch.setattr(runner, "_stage_build_test_with_autofix", lambda tid: stages.append("build"))
+    monkeypatch.setattr(runner, "_stage_review", lambda tid: stages.append("review") or True)
+    runner.submit_code_feedback(tid, feedback="核实说明", sync=True)
+    task = db.get_task(tid)
+    assert stages == (["implement", "review"] if docs_only else ["implement"]), task["error_message"]
+    assert task["extra_context"]["selftest_gate"]["reused"]
+    assert selftest_proof(task, ws)[0] == "pass"
+    if not docs_only:
+        assert task["status"] == "WAIT_MR_APPROVAL" and ws.read_mr_draft()["commit_message"] == "原草稿"

@@ -90,6 +90,7 @@ from mt_pipeline.prompts import (
     build_selftest_prompt,
     build_selftest_resume_prompt,
     build_retest_context,
+    rework_context,
     split_chat_reply_and_plan,
 )
 from mt_pipeline.repo_pool import (
@@ -105,14 +106,19 @@ from mt_pipeline.selftest_data_prep import (
 from mt_pipeline.selftest_progress import (
     STATUS_LABELS,
     SelftestProgressWatcher,
+    init_progress,
+    load_progress,
     prepare_resume_progress,
     summarize as summarize_selftest_progress,
 )
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
-from mt_pipeline.stage_results import implementation_result, pending_schema_files, selftest_result
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
-from mt_pipeline import requirement_sync
+from mt_pipeline import requirement_sync, rework
+from mt_pipeline.stage_results import (
+    assess_selftest, business_items, current_selftest, implementation_result, pending_schema_files,
+    selftest_blocker, selftest_proof,
+)
 from mt_pipeline.zentao import (
     ZentaoError,
     fetch_zentao_item,
@@ -1050,13 +1056,36 @@ class PipelineRunner:
         self, task_id: int, *, from_standalone_build: bool = False
     ) -> None:
         """从 BUILD_TEST 推进到 SELFTEST → REVIEW → DRAFT_MR（遇人工暂停点自动停下）。"""
-        self._data_prep.trigger_after_implement_or_on_build(
-            task_id, from_standalone_build=from_standalone_build
-        )
-        self._stage_build_test_with_autofix(task_id)
-        paused_manual = self._stage_selftest(task_id)
-        if paused_manual:
-            return
+        task = self.db.get_task(task_id)
+        extra = task.get("extra_context") or {}
+        policy = extra.get("retest") or {}
+        reuse = False
+        if not from_standalone_build and policy.get("scope") in ("unchanged", "docs"):
+            ws = self._load_workspace(task)
+            now = rework.snapshot(task, self.config.git.ignored_untracked, ws.read_text(ws.plan_path))
+            reuse = bool(now and now.fingerprint == policy["fingerprint"] and not pending_schema_files(ws))
+        if reuse:
+            def mark_reuse(ctx):
+                ctx["selftest_gate"].update(reused=True, fingerprint=now.fingerprint,
+                                            reused_implementation_ns=ws.implement_report_path.stat().st_mtime_ns)
+            self.db.mutate_extra_context(task_id, mark_reuse)
+            self.db.add_event(task_id, "VALIDATION_REUSED", policy["reason"] + "，沿用上次构建与自测证据")
+            if policy.get("keep_draft") and ws.read_mr_draft().get("commit_message"):
+                self.db.update_task(task_id, status=TaskStatus.WAIT_MR_APPROVAL.value, current_stage="draft_mr")
+                self.db.add_event(task_id, "WAIT_MR_APPROVAL", "代码无变化，核实结果见实施报告，保留已审查的草稿")
+                self._publish_state(task_id)
+                return
+        else:
+            if policy.get("scope") in ("unchanged", "docs"):
+                self.db.mutate_extra_context(task_id, lambda ctx: ctx["retest"].update(
+                    scope="full", reason="显式重跑或验证条件变化，完整回归",
+                ))
+            self._data_prep.trigger_after_implement_or_on_build(
+                task_id, from_standalone_build=from_standalone_build
+            )
+            self._stage_build_test_with_autofix(task_id)
+            if self._stage_selftest(task_id):
+                return
         paused_review = self._stage_review(task_id)
         if paused_review:
             return
@@ -1070,6 +1099,12 @@ class PipelineRunner:
             cancel = self._get_cancel_event(task_id)
             if cancel and cancel.is_set():
                 raise RuntimeError("已人工中止，未进入编码")
+            task = self.db.get_task(task_id)
+            ws = self._load_workspace(task)
+            cases = rework.plan_cases(ws.read_text(ws.plan_path))
+            self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                validation_cases=cases, approval_notes=extra_instructions, retest={},
+            ))
             self._stage_implement(
                 task_id, extra_instructions=extra_instructions, resume_prompt=None
             )
@@ -1099,6 +1134,10 @@ class PipelineRunner:
                 f"- 人工自测记录与证据：\n\n{evidence_note.strip()}\n",
             )
             if not passed:
+                self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(selftest_gate={
+                    "status": "blocked", "detail": "人工自测未通过，需重新验证",
+                    "failed_ids": (ctx.get("selftest_gate") or {}).get("failed_ids", []),
+                }))
                 mode_tag = "全新上下文" if fresh_session else "续聊原会话"
                 self.db.add_event(
                     task_id,
@@ -1135,6 +1174,9 @@ class PipelineRunner:
                 self._continue_from_build_test(task_id)
                 return
 
+            self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                selftest_gate={"status": "pass", "detail": "人工确认自测通过"}
+            ))
             self.db.add_event(
                 task_id, "MANUAL_SELFTEST_PASSED", "人工确认自测通过，进入独立代码审查"
             )
@@ -1160,6 +1202,15 @@ class PipelineRunner:
             assert task is not None
             ws = self._load_workspace(task)
             if decision == "ignore":
+                blocker = selftest_blocker(task, ws)
+                if blocker:
+                    self.db.add_event(task_id, "SELFTEST_BLOCKED", blocker)
+                    return
+                verdict = parse_review_verdict(ws.read_text(ws.review_report_path))
+                issues = [i for i in verdict.issues if not i.startswith("[P2]")]
+                accepted = f"人工确认放行：{note.strip() or '按本次审查记录'}\n" + "\n".join(issues)
+                self.db.mutate_extra_context(task_id, lambda ctx: ctx.setdefault(
+                    "review_acceptances", []).append(accepted[:3000]))
                 self.db.add_event(
                     task_id,
                     "REVIEW_P0_IGNORED",
@@ -1175,6 +1226,9 @@ class PipelineRunner:
                 f"人工批准按独立审查意见回炉修复，采用{mode_tag}",
             )
             review_md = ws.read_text(ws.review_report_path)
+            gate = current_selftest(task, ws)
+            if gate.get("status") == "fail":
+                review_md = f"业务自测失败，须一并核实修复：{gate['detail']}\n" + review_md
             if fresh_session:
                 repo_path = Path(task["repo_path"])
                 _, diff_bundle, _ = self._collect_task_review_bundle(
@@ -1228,7 +1282,7 @@ class PipelineRunner:
             self.db.add_event(
                 task_id,
                 "CODE_FEEDBACK_SUBMITTED",
-                f"人工提交代码修改意见（{mode_tag}，修完将经构建/自测/审查停在闸门 B）：{fb_clean[:240]}",
+                f"人工提交代码修改意见（{mode_tag}，按实际改动复测）：{fb_clean[:240]}",
                 {"feedback": fb_clean, "fresh_session": fresh_session},
             )
             if fresh_session:
@@ -1249,7 +1303,7 @@ class PipelineRunner:
                     "用户对当前分支代码提出了以下修改意见，请逐条核实并做最小定点修复（禁止 `git commit` / `git push`）：\n\n"
                     f"{fb_clean}\n\n"
                     f"修复完成后请更新 `{ws.implement_report_path}`（报告最末尾输出 `TEST_DATA_DELTA: NONE` 或 `TEST_DATA_DELTA: <变更的测试数据类型>`），"
-                    "流水台将自动重跑 BUILD_TEST、自测与独立审查，并停在闸门 B 等待人工确认。"
+                    "流水台将根据本轮实际改动决定复测范围，交付仍须人工确认。"
                 )
             self._stage_implement(
                 task_id,
@@ -1640,6 +1694,8 @@ class PipelineRunner:
             elif start_stage == "draft_mr":
                 self._stage_draft_mr(task_id)
             elif start_stage == "deliver":
+                if blocker := selftest_blocker(task):
+                    raise RuntimeError(blocker)
                 # 交付阶段禁止绕过人工闸门静默自动 push/写禅道，重跑统一安全退回闸门 B 待人工确认
                 self.db.update_task(
                     task_id,
@@ -2956,10 +3012,11 @@ class PipelineRunner:
         retry_reason_label: str = "",
         continuation: int = 0,
         retest_target: Optional[str] = None,
+        comparison: tuple[rework.Snapshot | None, str, str] | None = None,
     ) -> None:
         task = self.db.get_task(task_id)
         assert task is not None
-        # 补齐、构建自动修复和失败续跑保留本次反馈，重新按方案编码才清空。
+        prior_status = task["status"]
         if retest_target is not None or not resume_prompt:
             self.db.mutate_extra_context(
                 task_id, lambda extra: extra.update(retest_target=(retest_target or "").strip()[:5000])
@@ -2978,6 +3035,24 @@ class PipelineRunner:
         ws = self._load_workspace(task)
         repo_path = Path(task["repo_path"])
 
+        extra = task.get("extra_context") or {}
+        retest_target = extra.get("retest_target", "")
+        prior_gate = current_selftest(task, ws)
+        cases = extra.get("validation_cases") or []
+        if not cases and resume_prompt:
+            # 旧任务已经打过卡，优先保留实际编号和标题。
+            cases = rework.append_cases([], load_progress(ws.selftest_progress_path))
+            cases = cases or rework.plan_cases(ws.read_text(ws.plan_path))
+            task["extra_context"] = self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(validation_cases=cases))
+        if retest_target and comparison is None:
+            before = rework.snapshot(task, self.config.git.ignored_untracked, ws.read_text(ws.plan_path))
+            baseline = ""
+            last_build = next((run for run in self.db.list_step_runs(task_id) if run["stage"] == "build_test"), {})
+            if (prior_gate.get("status") == "pass" and not prior_gate.get("targeted")
+                    and last_build.get("status") == "SUCCESS" and ws.read_text(ws.build_test_report_path).strip()
+                    and not pending_schema_files(ws) and selftest_proof(task, ws)[0] == "pass"):
+                baseline = prior_gate.get("fingerprint", "")
+            comparison = before, baseline, prior_status
         # 首次正式编码（非带报错回炉修复）在切好分支后立即并行启动阶段 A 测试数据预造
         if not resume_prompt:
             self._data_prep.start_on_implement(
@@ -3018,7 +3093,26 @@ class PipelineRunner:
                 extra_instructions=extra_instructions,
             )
 
-        prompt += IMPLEMENT_RESULT_RULE
+        def restore_context(original: str) -> str:
+            _, diff, _ = self._collect_task_review_bundle(task, max_chars=14000)
+            return build_fix_fresh_prompt(
+                config=self.config, task=task, workspace=ws, repo_path=repo_path,
+                reason_label=retry_reason_label or "编码续聊失效", issue_details=original,
+                diff_bundle=diff, is_mr_fix=True,
+                product_answers=(extra.get("mr_watch") or {}).get("product_answers", ""),
+            )
+
+        if resume_prompt and not fresh_session and not prev_sid:
+            prompt = restore_context(resume_prompt)
+        context = rework_context(task, ws) if resume_prompt else rework.case_text(cases)
+        if resume_prompt:
+            context += (
+                "\n历史问题仅作参考，严格按本轮指定范围修复。若可确定受影响的验收编号，"
+                "在实施报告 IMPL_STATUS 之前独占一行写 RETEST_CASES: 1.1,2.1（替换为实际编号）。"
+                "涉及库存、事务、并发、公共逻辑或影响不清时写 RETEST_CASES: ALL。\n"
+            )
+        context += IMPLEMENT_RESULT_RULE
+        prompt += context
         before_mtime = (
             ws.implement_report_path.stat().st_mtime_ns
             if ws.implement_report_path.exists()
@@ -3057,7 +3151,7 @@ class PipelineRunner:
                 task_id=task_id,
                 stage="implement",
                 eng_cfg=eng_cfg,
-                prompt=prompt,
+                prompt=restore_context(resume_prompt or prompt) + context,
                 repo_path=repo_path,
                 task=task,
                 workspace=ws,
@@ -3108,8 +3202,23 @@ class PipelineRunner:
             return self._stage_implement(
                 task_id, resume_prompt=next_prompt, skip_branch_prepare=True,
                 retry_reason_label=retry_reason_label or "编码缺项补齐", continuation=continuation + 1,
+                comparison=comparison,
             )
         self._clear_pending_implement_retry(task_id)
+
+        policy = {}
+        if comparison is not None:
+            before, baseline, prior_status = comparison
+            after = rework.snapshot(task, self.config.git.ignored_untracked, ws.read_text(ws.plan_path))
+            policy = rework.retest_scope(
+                before, after, baseline="" if pending_schema_files(ws) else baseline, cases=cases, target=retest_target,
+                report=report,
+            )
+            policy["keep_draft"] = (policy["scope"] == "unchanged"
+                                    and prior_status == TaskStatus.WAIT_MR_APPROVAL.value
+                                    and not parse_review_verdict(ws.read_text(ws.review_report_path)).needs_decision)
+            self.db.add_event(task_id, "RETEST_SCOPE", policy["reason"], policy)
+        self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(retest=policy))
 
         touched_files: List[str] = []
         for b in bound_repos:
@@ -3128,13 +3237,13 @@ class PipelineRunner:
             run_id,
             status="SUCCESS",
             exit_code=0,
-            summary="编码实现完成（将进入确定性 BUILD_TEST 硬门禁）",
+            summary="编码实现完成。" + policy.get("reason", "将执行构建单测"),
             command=result.command_display,
             session_id=result.session_id,
             cost_usd=result.cost_usd,
             duration_ms=result.duration_ms,
         )
-        self.db.add_event(task_id, "IMPLEMENT_DONE", "编码实现完成，进入 BUILD_TEST 编译与单测门禁")
+        self.db.add_event(task_id, "IMPLEMENT_DONE", "编码实现完成。" + policy.get("reason", "将执行构建单测"))
 
     def _stage_build_test_with_autofix(self, task_id: int) -> None:
         """确定性 BUILD_TEST 硬门禁：撞全局 RUN 锁时支持自动排队等锁释放；编译/单测失败时自动续聊修复（最多 N 轮）。"""
@@ -3327,6 +3436,8 @@ class PipelineRunner:
         if path.exists() and not preserve_existing:
             # 全新自测时旧进度另存，避免旧的失败状态被误报；续测时保留已有 pass 项
             path.replace(path.with_name("selftest-progress.prev.json"))
+        if not preserve_existing and rework.selected_cases(task):
+            init_progress(path, rework.selected_cases(task))
         head = f"#{task.get('zentao_id', '')} {task.get('title', '')}".strip()
         task_url = self._task_url(task_id)
 
@@ -3434,7 +3545,13 @@ class PipelineRunner:
         mode = (task.get("selftest_mode") or SelftestMode.AUTO_LOCAL.value).lower()
         ws = self._load_workspace(task)
 
+        prior = current_selftest(task, ws)
         if mode == SelftestMode.UNIT_ONLY.value:
+            if prior.get("status") in ("fail", "blocked"):
+                raise RuntimeError("[selftest] 上次有业务场景失败，不能用仅单测代替复测")
+            self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                selftest_gate={"status": "pass", "detail": "仅单测模式，未执行本地业务自测"}
+            ))
             ws.write_text(
                 ws.selftest_report_path,
                 f"# 自测报告（#{task['zentao_id']}）\n\n"
@@ -3461,6 +3578,10 @@ class PipelineRunner:
             self.db.add_event(task_id, "SELFTEST_SCHEMA_CHECK", schema_hint)
 
         if mode == SelftestMode.MANUAL_LOCAL.value:
+            manual_status = "blocked" if prior.get("status") in ("fail", "blocked") else "manual_pending"
+            self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                selftest_gate={"status": manual_status, "detail": "等待人工确认自测", "failed_ids": prior.get("failed_ids", [])}
+            ))
             self.db.update_task(
                 task_id,
                 status=TaskStatus.WAIT_MANUAL_SELFTEST.value,
@@ -3500,6 +3621,20 @@ class PipelineRunner:
         eng_cfg = self.resolve_stage_engine(task, "selftest")
         eng_cfg.readonly = False
 
+        extra = task.get("extra_context") or {}
+        policy = extra.get("retest") or {}
+        start = rework.snapshot(task, self.config.git.ignored_untracked, ws.read_text(ws.plan_path))
+        fingerprint = start.fingerprint if start else ""
+        if policy.get("ids") and (schema_files or not fingerprint or fingerprint != policy.get("fingerprint")
+                                  or not set(prior.get("failed_ids", [])) <= set(policy["ids"])):
+            policy = dict(policy, scope="full", ids=[], reason="构建后代码变化或无法核实，完整回归")
+            extra["retest"] = policy
+        if prior.get("fingerprint") and fingerprint != prior["fingerprint"]:
+            resume = False
+        pending = {"status": "blocked", "detail": "本轮自动自测尚未完成", "fingerprint": fingerprint,
+                   "failed_ids": prior.get("failed_ids", [])}
+        self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(selftest_gate=pending, retest=policy))
+        required = rework.selected_cases(task)
         raw_prev_sid = (task.get("session_map") or {}).get("selftest") if resume else None
         prev_sid = self._resolve_reusable_session_id(
             task_id,
@@ -3508,7 +3643,7 @@ class PipelineRunner:
             raw_sid=raw_prev_sid,
         )
         resumed_prog = (
-            prepare_resume_progress(ws.selftest_progress_path, implementation=ws.implement_report_path)
+            prepare_resume_progress(ws.selftest_progress_path, implementation=ws.implement_report_path, required=required)
             if resume else None
         )
         if resumed_prog:
@@ -3545,14 +3680,7 @@ class PipelineRunner:
             )
             preserve_existing = False
 
-        target = extra.get("retest_target")
-        if target:
-            files = [f["path"] for f in collect_task_changed_files(task, self.config.git.ignored_untracked)]
-            prior = selftest_result(ws, ws.read_text(ws.selftest_report_path))
-            prompt += build_retest_context(
-                target, files, ws.read_text(ws.implement_report_path),
-                baseline_passed=prior[0] == "pass" and not schema_files, resume=preserve_existing,
-            )
+        prompt += build_retest_context(task, resume=preserve_existing)
         if schema_hint:
             prompt += (
                 f"\n## 业务自测前必做\n{schema_hint}"
@@ -3583,6 +3711,15 @@ class PipelineRunner:
             )
         finally:
             watcher.stop()
+            # 引擎可能在写出失败打卡后超时。续测不能靠跳过该项消除已经复现的失败。
+            progress = load_progress(ws.selftest_progress_path)
+            observed = {i["id"] for i in business_items(progress) if i.get("status") == "fail"}
+            if observed:
+                pending["failed_ids"] = sorted(observed.union(pending["failed_ids"]))
+                self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                    selftest_gate=pending,
+                    validation_cases=rework.append_cases(extra.get("validation_cases") or [], progress),
+                ))
             try:
                 stopped_svcs: List[str] = []
                 bound_for_stop = get_task_bound_repos(task)
@@ -3630,26 +3767,32 @@ class PipelineRunner:
             ws.touch_report_updated_at(ws.selftest_report_path)
             report_text = ws.read_text(ws.selftest_report_path)
 
-        status, detail = selftest_result(ws, report_text, require_schema=bool(schema_files))
+        gate = assess_selftest(progress, report_text, required, pending["failed_ids"], require_schema=bool(schema_files))
+        gate.update(fingerprint=fingerprint, targeted=bool(policy.get("ids")))
+        cases = rework.append_cases(extra.get("validation_cases") or [], progress)
+        self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(selftest_gate=gate, validation_cases=cases))
         self.db.finish_step_run(
             run_id,
-            status="FAILED" if status == "fail" else "SUCCESS",
+            status={"pass": "SUCCESS", "warn": "WARN"}.get(gate["status"], "FAILED"),
             exit_code=0,
-            summary=detail,
+            summary=gate["detail"],
             command=result.command_display,
             session_id=result.session_id,
             cost_usd=result.cost_usd,
             duration_ms=result.duration_ms,
         )
-        if status == "fail":
-            raise RuntimeError(f"[selftest] {detail}")
-        self.db.add_event(task_id, "SELFTEST_DONE", f"本地自测结束，{detail}，进入独立代码审查")
+        if gate["status"] == "blocked":
+            raise RuntimeError(f"[selftest] {gate['detail']}")
+        self.db.add_event(task_id, "SELFTEST_DONE", f"{gate['detail']}。进入只读审查汇总问题", gate)
         return False
 
     def _stage_review(self, task_id: int) -> bool:
-        """独立代码审查。返回 True 表示命中 P0 阻断暂停等待人工决策。"""
+        """业务自测失败仍汇总一次只读审查。环境阻塞只允许补测。"""
         task = self.db.get_task(task_id)
         assert task is not None
+        gate = current_selftest(task, self._load_workspace(task))
+        if gate.get("status") == "blocked":
+            raise RuntimeError(gate["detail"])
         self.db.update_task(
             task_id,
             status=TaskStatus.REVIEWING.value,
@@ -3742,6 +3885,11 @@ class PipelineRunner:
             )
 
         verdict = parse_review_verdict(review_md)
+        if gate.get("status") == "fail":
+            verdict.verdict = "NEEDS_FIX"
+            verdict.needs_decision = True
+            verdict.issues.insert(0, "[自测失败] " + gate["detail"])
+            verdict.summary = f"自测未通过，待统一处理。{gate['detail']}。代码审查意见：{verdict.summary}"
         self.db.finish_step_run(
             run_id,
             status="SUCCESS",
@@ -3784,12 +3932,15 @@ class PipelineRunner:
                 if len(review_md.strip()) > 700:
                     review_excerpt += "\n...(回复「看审查」由机器人分段发全文，或点下方阅读页)"
                 body_preview = review_excerpt
+            actions = ("请按审查意见一并修复，或回到自测补测。业务自测失败不能忽略。"
+                       if gate.get("status") == "fail" else
+                       format_next_actions_menu(TaskStatus.WAIT_REVIEW_DECISION.value, task["zentao_id"]))
             self._notify(
                 task_id,
-                f"【独立审查发现阻断问题】#{task['zentao_id']} {task['title']}\n"
+                f"【自测与审查待决策】#{task['zentao_id']} {task['title']}\n"
                 f"{verdict.summary}\n\n"
                 f"{body_preview}\n\n"
-                f"{format_next_actions_menu(TaskStatus.WAIT_REVIEW_DECISION.value, task['zentao_id'])}\n"
+                f"{actions}\n"
                 f"📄 完整审查阅读页：{self._doc_url(task_id, 'review')}\n"
                 f"控制台：{self._task_url(task_id)}",
             )
@@ -3802,6 +3953,8 @@ class PipelineRunner:
     def _stage_draft_mr(self, task_id: int) -> None:
         task = self.db.get_task(task_id)
         assert task is not None
+        if blocker := selftest_blocker(task):
+            raise RuntimeError(blocker)
         self.db.update_task(
             task_id,
             status=TaskStatus.DRAFTING_MR.value,
@@ -4034,6 +4187,9 @@ class PipelineRunner:
     ) -> None:
         task = self.db.get_task(task_id)
         if not task:
+            return
+        if not dry_run_only and (blocker := selftest_blocker(task)):
+            self.db.add_event(task_id, "SELFTEST_BLOCKED", blocker)
             return
         self.db.update_task(
             task_id,

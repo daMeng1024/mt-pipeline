@@ -126,6 +126,10 @@ def test_full_pipeline_lifecycle_with_gates(tmp_path: Path) -> None:
     assert detail["task"]["status"] == "WAIT_MR_APPROVAL"
     assert detail["task"]["repo_slot"] == "trade_cloud_mock"
     assert detail["task"]["extra_context"]["test_schema_ready"] is True
+    assert detail["task"]["extra_context"]["validation_cases"] == [
+        {"id": "1.1", "scenario": "主流程", "title": "操作成功"}
+    ]
+    assert detail["task"]["selftest_gate"]["status"] == "pass"
     assert "自测报告" in detail["artifacts"]["selftest_report_md"]
     assert "PASS" in detail["artifacts"]["review_report_md"]
     assert "首次提 MR: 是" in detail["artifacts"]["mr_draft"]["dry_run_output"]

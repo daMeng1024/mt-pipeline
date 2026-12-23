@@ -1116,6 +1116,10 @@ function stepClass(task, stepKey, runs) {
   const order = STEPS.map(s => s.key);
   const curIdx = order.indexOf(task.current_stage);
   const idx = order.indexOf(stepKey);
+  if (stepKey === 'selftest' && idx < curIdx) {
+    if (['blocked', 'fail'].includes(task.selftest_gate?.status)) return 'fail';
+    if (task.selftest_gate?.status === 'warn') return 'wait';
+  }
   if (task.status === 'DELIVERED') {
     if (stepKey !== 'release') return 'done';
     const rp = task.release_phase || '';
@@ -1163,6 +1167,15 @@ function renderDetail() {
     'DELIVERING', 'DELIVERED',
   ];
   const hasEnteredCoding = POST_CODE_STATUSES.includes(t.status) || Boolean((t.branch_name || '').trim());
+  const selfGate = t.selftest_gate || {};
+  const selfBlocked = ['blocked', 'fail'].includes(selfGate.status);
+  const retest = t.extra_context?.retest;
+  const selfNotice = selfGate.detail && !['SELFTESTING', 'WAIT_MANUAL_SELFTEST'].includes(t.status) ? `
+    <div class="gate-banner" style="overflow-wrap:anywhere;color:var(--${selfBlocked ? 'danger' : selfGate.status === 'warn' ? 'warn' : 'success'})">
+      <strong>${selfBlocked ? '自测未通过' : selfGate.status === 'warn' ? '自测有跳过项' : selfGate.reused ? '沿用已通过的自测结果' : '自测结果'}</strong>
+      · ${esc(selfGate.detail)}
+      ${selfBlocked ? '<div>请修复或补测。忽略审查意见不能清除自测失败。</div>' : ''}
+    </div>` : '';
   const canCodeFeedback = !t.is_running && t.status !== 'CANCELLED' && hasEnteredCoding;
   const canRetryStage = !t.is_running && t.status !== 'CANCELLED';
   const canReleaseSlot = !t.is_running && Boolean(t.repo_slot);
@@ -1173,7 +1186,7 @@ function renderDetail() {
   const keepMoreOpen = state.lastHeaderTaskId === t.id && Boolean(document.querySelector('#detailHeaderActions details.more-menu[open]'));
   state.lastHeaderTaskId = t.id;
   document.getElementById('detailHeaderActions').innerHTML = `
-    ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="直接对当前分支代码提修改意见，改完走构建/自测/审查停在闸门 B（绝不自动 push）" onclick="openCodeFeedbackModal(${t.id})">提意见改代码</button>` : ''}
+    ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="核实修改意见，按实际改动复测，交付前仍需人工确认" onclick="openCodeFeedbackModal(${t.id})">提意见改代码</button>` : ''}
     <button type="button" class="mini-btn icon-btn" aria-label="刷新当前任务" title="刷新当前任务详情和测试人" onclick="acceptancePolicy = null; refreshButton(this, () => reloadSelectedDetail(true))">⟳</button>
     <details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
       <summary class="mini-btn">⋯ 更多</summary>
@@ -1368,7 +1381,7 @@ function renderDetail() {
   // 独立审查 P0 / 需求缺失 / 越界阻断决策横幅
   const reviewDecisionHtml = t.status === 'WAIT_REVIEW_DECISION' ? `
     <div class="gate-banner" style="border-color:#dc2626;background:#fef2f2;">
-      <h3 style="color:#991b1b;">🔍 独立代码审查 / 需求覆盖发现阻断问题（NEEDS_FIX），请决策</h3>
+      <h3 style="color:#991b1b;">${selfBlocked ? '请一并核对自测与审查问题' : '独立审查发现阻断问题，请决策'}</h3>
       <div class="form-field">
         ${renderReplyComposer({
           taskId: t.id,
@@ -1388,14 +1401,15 @@ function renderDetail() {
           本轮自测模式：
           <select id="selReviewSelftestMode" style="width:auto;padding:3px 8px;">
             <option value="auto_local" ${t.selftest_mode === 'auto_local' ? 'selected' : ''}>auto_local（自动起服务联调）</option>
-            <option value="unit_only" ${t.selftest_mode === 'unit_only' ? 'selected' : ''}>unit_only（仅跑编译单测，小改推荐）</option>
+            <option value="unit_only" ${['fail', 'blocked'].includes(t.selftest_gate?.status) ? 'disabled' : ''} ${t.selftest_mode === 'unit_only' ? 'selected' : ''}>unit_only（仅跑编译单测，小改推荐）</option>
             <option value="manual_local" ${t.selftest_mode === 'manual_local' ? 'selected' : ''}>manual_local（人工自测）</option>
           </select>
         </label>
       </div>
       <div class="row">
-        <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'fix')">按审查意见自动修复</button>
-        <button class="warn" ${t.is_running ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'ignore')">已知晓，忽略阻断继续起草 MR</button>
+        <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'fix')">${selfBlocked ? '一并修复自测与审查问题' : '按审查意见自动修复'}</button>
+        ${selfBlocked ? `<button ${t.is_running ? 'disabled' : ''} onclick="retryPrompt(${t.id}, 'selftest')">回到自测补测</button>` : ''}
+        <button class="warn" ${t.is_running || selfBlocked ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'ignore')">已知晓，忽略阻断继续起草 MR</button>
       </div>
     </div>
   ` : '';
@@ -1433,7 +1447,7 @@ function renderDetail() {
                   <td>#${r.id}</td>
                   <td>#${r.attempt}</td>
                   <td>${esc(r.engine)}${r.model ? ' / ' + esc(r.model) : ''}</td>
-                  <td><span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':'st-ANALYZING'}">${esc(r.status)}</span></td>
+                  <td><span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':r.status==='WARN'?'st-WAIT_REVIEW_DECISION':'st-ANALYZING'}">${esc(r.status)}</span></td>
                   <td>${r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + 's' : '-'}${r.cost_usd > 0 ? ' · $' + Number(r.cost_usd).toFixed(3) : ''}</td>
                   <td style="max-width:260px;word-break:break-word;">${esc(r.summary || '-')}</td>
                   <td>
@@ -1452,9 +1466,13 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     `;
   };
   const renderModuleRunBar = (stKey, label, allowRerun = true) => {
-    const r = latestRunOf(stKey);
+    let r = latestRunOf(stKey);
+    // 升级前的 SUCCESS 只表示引擎退出正常，历史运行记录保留原值。
+    if (stKey === 'selftest' && r?.status === 'SUCCESS' && (selfBlocked || selfGate.status === 'warn')) {
+      r = {...r, status: selfBlocked ? 'FAILED' : 'WARN', summary: selfGate.detail};
+    }
     const runStatusHtml = r
-      ? `<span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':'st-ANALYZING'}">${esc(r.status)}</span>
+      ? `<span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':r.status==='WARN'?'st-WAIT_REVIEW_DECISION':'st-ANALYZING'}">${esc(r.status)}</span>
          <span>${esc(r.engine)}${r.model ? ' / ' + esc(r.model) : ''}</span>
          <span>${r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + 's' : (r.status==='RUNNING' ? '运行中...' : '-')}</span>
          ${r.cost_usd > 0 ? `<span>$${Number(r.cost_usd).toFixed(3)}</span>` : ''}
@@ -1791,7 +1809,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           <div class="flex-1" style="min-width:200px;">
             <label style="font-size:12px;font-weight:600;display:block;margin-bottom:3px;">本次自测模式</label>
             <select id="gateASelftestMode">
-              <option value="unit_only" ${t.selftest_mode==='unit_only'?'selected':''}>unit_only — 仅跑编译与单测硬门禁</option>
+              <option value="unit_only" ${selfBlocked ? 'disabled' : ''} ${t.selftest_mode==='unit_only'?'selected':''}>unit_only — 仅跑编译与单测硬门禁</option>
               <option value="auto_local" ${(!t.selftest_mode || t.selftest_mode==='auto_local')?'selected':''}>auto_local — 自动受管起服务联调</option>
               <option value="manual_local" ${t.selftest_mode==='manual_local'?'selected':''}>manual_local — 单测通过后等你人工自测</option>
             </select>
@@ -1898,7 +1916,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     `;
   } else if (activeStage === 'selftest') {
     const rSelf = latestRunOf('selftest');
-    const selfDone = (rSelf?.status === 'SUCCESS' || (Boolean(art.selftest_report_md) && ['REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL', 'DELIVERING', 'DELIVERED'].includes(t.status)))
+    const selfDone = !selfBlocked && selfGate.status !== 'warn' && (rSelf?.status === 'SUCCESS' || (Boolean(art.selftest_report_md) && ['REVIEWING', 'WAIT_REVIEW_DECISION', 'DRAFTING_MR', 'WAIT_MR_APPROVAL', 'DELIVERING', 'DELIVERED'].includes(t.status)))
       && t.status !== 'WAIT_MANUAL_SELFTEST' && !(t.is_running && t.current_stage === 'selftest');
     const rPrepSelf = latestRunOf('prep_test_data');
     const prepSelfCard = (art.selftest_data_md || rPrepSelf) ? renderCard({
@@ -1913,6 +1931,8 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     }) : '';
     tabBody = `
       ${manualSelfHtml}
+      ${selfNotice}
+      ${retest?.reason ? `<p><strong>${retest.ids?.length ? '定向复测' : ['unchanged', 'docs'].includes(retest.scope) ? '复用验证' : '完整回归'}</strong> · ${esc(retest.reason)} ${esc((retest.ids || []).join('、'))}</p>` : ''}
       ${prepSelfCard}
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
@@ -1934,6 +1954,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const rRev = latestRunOf('review');
     const revDone = rRev?.status === 'SUCCESS' && t.status !== 'WAIT_REVIEW_DECISION' && !(t.is_running && t.current_stage === 'review');
     tabBody = `
+      ${selfNotice}
       ${reviewDecisionHtml}
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
@@ -2036,6 +2057,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         </details>` : '';
 
     tabBody = `
+      ${selfBlocked ? selfNotice : ''}
       ${renderPowCard('mr_pow', !(isDelivered && pow?.overall === 'pass'))}
       ${renderModuleRunBar('draft_mr', '起草 MR 草稿', true)}
       ${showGateB ? `
@@ -2059,7 +2081,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           <button onclick="saveDraft(${t.id})">仅保存草稿修改</button>
           <button class="warn" onclick="openCodeFeedbackModal(${t.id})" ${t.is_running?'disabled':''}>提意见改代码</button>
           <button onclick="approveMr(${t.id}, true)" ${t.is_running?'disabled':''}>再跑一次 Dry-Run 预检</button>
-          <button class="success" onclick="approveMr(${t.id}, false)" ${t.is_running?'disabled':''}>✓ 确认批准并执行 mr-create.sh 交付</button>
+          <button class="success" onclick="approveMr(${t.id}, false)" ${t.is_running || selfBlocked ? 'disabled' : ''}>✓ 确认批准并执行 mr-create.sh 交付</button>
         </div>
       </div>` : ''}
       ${renderCard({
@@ -2159,7 +2181,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
                 <td>#${r.id}</td>
                 <td><code style="cursor:pointer;color:var(--primary);" onclick="switchTab('${esc(r.stage)}')" title="点击跳转到该节点视图">${esc(r.stage)}</code> #${r.attempt}</td>
                 <td>${esc(r.engine)}${r.model ? '<br/><span class="muted-sm">' + esc(r.model) + '</span>' : ''}</td>
-                <td><span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':'st-ANALYZING'}">${esc(r.status)}</span></td>
+                <td><span class="status-badge ${r.status==='SUCCESS'?'st-DELIVERED':r.status==='FAILED'?'st-FAILED':r.status==='WARN'?'st-WAIT_REVIEW_DECISION':'st-ANALYZING'}">${esc(r.status)}</span></td>
                 <td>${r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + 's' : '-'}${r.cost_usd > 0 ? '<br/><span class="muted-sm">$' + Number(r.cost_usd).toFixed(3) + '</span>' : ''}</td>
                 <td style="max-width:250px;word-break:break-word;">${esc(r.summary || '-')}</td>
                 <td>
@@ -2223,6 +2245,7 @@ const SELFTEST_STATUS_META = {
   pass: { icon: '✅', label: '通过', color: 'var(--success)' },
   fail: { icon: '❌', label: '失败', color: 'var(--danger)' },
   skip: { icon: '⏭', label: '跳过', color: 'var(--warn)' },
+  blocked: { icon: '⏸', label: '受阻', color: 'var(--danger)' },
   investigating: { icon: '🔍', label: '排查中', color: 'var(--danger)' },
 };
 
@@ -2279,6 +2302,7 @@ function renderSelftestProgress(task, prog, isLive) {
     const ev = (it.evidence || []).length ? ` · 🖼 ${esc((it.evidence || []).join(', '))}` : '';
     return `<div style="padding:2px 0 2px 18px;${isCur ? 'font-weight:600;' : ''}">
       ${m.icon} <code>${esc(it.id)}</code> ${esc(it.title || '')}
+      ${task.extra_context?.validation_cases?.some(c => c.added && c.id === it.id) ? '<span class="muted-sm">新增场景</span>' : ''}
       <span style="color:${m.color};">${m.label}</span>${isCur ? ' ← 当前' : ''}
       ${it.note ? `<span style="color:var(--muted, #6b7280);">：${esc(it.note)}</span>` : ''}
       <span style="color:var(--muted, #6b7280);font-size:11px;">${esc(extra + ev)}</span>
@@ -2287,8 +2311,8 @@ function renderSelftestProgress(task, prog, isLive) {
 
   const groupHtml = groups.map(g => {
     const gDone = g.items.filter(x => ['pass', 'fail', 'skip'].includes(x.status)).length;
-    const gBad = g.items.some(x => ['fail', 'investigating'].includes(x.status));
-    const gIcon = gBad ? '❗' : gDone === g.items.length ? '✅' : g.items.some(x => x.status !== 'todo') ? '🔄' : '⬜';
+    const gBad = g.items.some(x => ['fail', 'blocked', 'investigating'].includes(x.status));
+    const gIcon = gBad ? '❗' : g.items.some(x => x.status === 'skip') ? '⚠️' : gDone === g.items.length ? '✅' : g.items.some(x => x.status !== 'todo') ? '🔄' : '⬜';
     return `<div style="margin-top:4px;">
       <div>${gIcon} <strong>${esc(g.name)}</strong> <span style="color:var(--muted, #6b7280);">(${gDone}/${g.items.length})</span></div>
       ${g.items.map(itemHtml).join('')}
@@ -2296,7 +2320,7 @@ function renderSelftestProgress(task, prog, isLive) {
   }).join('');
 
   const borderColor = stalled ? 'var(--warn)' : (failCnt || invCnt) ? 'var(--danger)' : 'var(--border, #d1d5db)';
-  const barColor = failCnt ? 'var(--danger)' : 'var(--success)';
+  const barColor = failCnt || s.counts?.blocked ? 'var(--danger)' : s.counts?.skip ? 'var(--warn)' : 'var(--success)';
   const headLine = `自测 ${done}/${total}` + (failCnt ? ` · 失败 ${failCnt}` : '') + (invCnt ? ` · 排查中 ${invCnt}` : '');
   return `
     <div class="selftest-progress" style="margin:8px 0;padding:8px 10px;border:2px solid ${borderColor};border-radius:8px;font-size:12px;line-height:1.6;">
@@ -3682,7 +3706,7 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
       const nid = `S_${s.key}`;
       if (sc === 'done') setCls(nid, 'stDone');
       else if (sc === 'curr') setCls(nid, 'stCurr');
-      else if (sc === 'wait') setCls(nid, 'stDone');
+      else if (sc === 'wait') setCls(nid, 'stWait');
       else if (sc === 'fail') setCls(nid, 'stFail');
     });
 
@@ -5566,7 +5590,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
             本轮自测模式：
             <select id="selMrWatchSelftestMode" style="width:auto;padding:3px 8px;">
               <option value="auto_local" ${t.selftest_mode === 'auto_local' ? 'selected' : ''}>auto_local（自动起服务联调）</option>
-              <option value="unit_only" ${t.selftest_mode === 'unit_only' ? 'selected' : ''}>unit_only（仅跑编译单测，小改推荐）</option>
+              <option value="unit_only" ${['fail', 'blocked'].includes(t.selftest_gate?.status) ? 'disabled' : ''} ${t.selftest_mode === 'unit_only' ? 'selected' : ''}>unit_only（仅跑编译单测，小改推荐）</option>
               <option value="manual_local" ${t.selftest_mode === 'manual_local' ? 'selected' : ''}>manual_local（人工自测）</option>
             </select>
           </label>
@@ -6331,7 +6355,7 @@ function openCodeFeedbackModal(taskId) {
       ? `<div class="muted-sm" style="margin-top:3px;">本单已交付过，修完停在闸门 B 时不会重复默认勾选禅道备注（可安全二次推送更新原 MR）。</div>`
       : '';
     hintBox.innerHTML = `
-      <div>针对分支 <code>${esc(br)}</code> 直接提问题清单，AI 改完后自动走 <strong>5.构建单测 → 6.自测 → 7.审查 → 8.MR草稿</strong>，停在<strong>闸门 B</strong> 等你确认（绝不自动 push）。</div>
+      <div>针对分支 <code>${esc(br)}</code> 直接提问题清单，系统按本轮实际改动选择复测范围。高风险或范围不明时完整回归，交付前仍需人工确认。</div>
       ${slotTip}${ztTip}
     `;
   }
@@ -6341,7 +6365,11 @@ function openCodeFeedbackModal(taskId) {
   const freshEl = document.getElementById('codeFeedbackFresh');
   if (freshEl) freshEl.checked = true;
   const modeEl = document.getElementById('codeFeedbackSelftestMode');
-  if (modeEl) modeEl.value = t?.selftest_mode || 'auto_local';
+  if (modeEl) {
+    const option = modeEl.querySelector('option[value="unit_only"]');
+    if (option) option.disabled = ['fail', 'blocked'].includes(t?.selftest_gate?.status);
+    modeEl.value = t?.selftest_mode || 'auto_local';
+  }
   openModal('codeFeedbackModal');
   setTimeout(() => { try { inputEl?.focus(); } catch (_) {} }, 50);
 }

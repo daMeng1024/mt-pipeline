@@ -756,7 +756,7 @@ def _run_mock_stage(
             "2. 补齐对应聚焦单元测试。\n\n"
             "## 3. 自测验证清单\n"
             "1. `BUILD_TEST` 硬门禁运行构建锁下的编译与聚焦单测。\n"
-            "2. 按选定自测模式完成验证。\n\n"
+            "| 编号 | 场景 | 操作与预期 |\n|---|---|---|\n| 1.1 | 主流程 | 操作成功 |\n\n"
             "## 4. 待确认项\n"
             "1. 无额外高风险取舍，批准后直接进入编码。\n"
             + extra_note
@@ -835,8 +835,14 @@ def _run_mock_stage(
     elif stage == "selftest":
         from mt_pipeline.selftest_progress import init_progress, set_item
 
-        init_progress(workspace.selftest_progress_path, [{"id": "1.1", "title": "主流程"}])
-        set_item(workspace.selftest_progress_path, "1.1", "pass", "traceUUID=MOCK-TRACE-001")
+        from mt_pipeline.selftest_progress import load_progress
+
+        progress = load_progress(workspace.selftest_progress_path) or init_progress(
+            workspace.selftest_progress_path, [{"id": "1.1", "title": "主流程"}]
+        )
+        for item in progress["items"]:
+            if item["status"] not in ("pass", "skip"):
+                set_item(workspace.selftest_progress_path, item["id"], "pass", "traceUUID=MOCK-TRACE-001")
         report = (
             f"# 自测报告（#{zentao_id}）\n\n"
             f"- 环境：本地受管服务（`http://localhost:18051/lms/login.html`）\n"

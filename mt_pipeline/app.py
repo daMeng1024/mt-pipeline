@@ -44,6 +44,7 @@ from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_defaults import GlobalEngineDefaultsManager
 from mt_pipeline.engine_models import EngineModelCatalog
 from mt_pipeline.gates import detect_cross_task_file_conflicts, evaluate_proof_of_work
+from mt_pipeline.stage_results import current_selftest, selftest_blocker
 from mt_pipeline.models import (
     AbsorbProductReplyRequest,
     ApproveMrRequest,
@@ -605,6 +606,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 ctx.config.paths.agent_workspace_root, task["workspace_dir"]
             )
             artifacts = ws.snapshot_artifacts()
+            task["selftest_gate"] = current_selftest(task, ws)
             sync_info = requirement_sync.status(ctx.db, task_id, artifacts["plan_md"])
             artifacts["requirement_sync"] = {
                 key: sync_info[key] for key in ("pending", "failed", "plan_hash")
@@ -1791,6 +1793,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
         updates: Dict[str, Any] = {}
         if req.selftest_mode is not None:
+            if req.selftest_mode.value == "unit_only" and (blocker := selftest_blocker(task)):
+                raise HTTPException(status_code=409, detail=blocker)
             updates["selftest_mode"] = req.selftest_mode.value
         if req.test_command is not None:
             updates["test_command"] = req.test_command.strip()
@@ -1920,6 +1924,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(
                 status_code=409, detail=f"当前状态 {task['status']} 不在待人工自测阶段"
             )
+        if task["status"] != TaskStatus.WAIT_MANUAL_SELFTEST.value and task.get("selftest_mode") != "manual_local":
+            raise HTTPException(status_code=409, detail="仅人工自测模式可提交人工结论")
         merged_evidence, valid_imgs = _merge_text_and_images(
             task,
             req.evidence_note,
@@ -1966,6 +1972,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(
                 status_code=409, detail=f"当前状态 {task['status']} 不在审查决策阶段"
             )
+        if req.decision == "ignore" or (req.selftest_mode and req.selftest_mode.value == "unit_only"):
+            if blocker := selftest_blocker(task):
+                raise HTTPException(status_code=409, detail=blocker)
         merged_note, valid_imgs = _merge_text_and_images(
             task,
             req.note,
@@ -2020,6 +2029,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 status_code=409,
                 detail="当前任务尚未进入编码阶段，请直接在「3.方案」中继续对话修订方案",
             )
+        if req.selftest_mode and req.selftest_mode.value == "unit_only" and (blocker := selftest_blocker(task)):
+            raise HTTPException(status_code=409, detail=blocker)
         merged_fb, valid_imgs = _merge_text_and_images(
             task,
             req.feedback,
@@ -2072,6 +2083,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 status_code=409,
                 detail=f"当前状态 {task['status']} 不允许触发交付",
             )
+        if not req.dry_run_only and (blocker := selftest_blocker(task)):
+            raise HTTPException(status_code=409, detail=blocker)
         if not req.dry_run_only and not req.files:
             raise HTTPException(
                 status_code=400,
@@ -2387,6 +2400,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        if req.selftest_mode and req.selftest_mode.value == "unit_only" and (blocker := selftest_blocker(task)):
+            raise HTTPException(status_code=409, detail=blocker)
         merged_extra, valid_imgs = _merge_text_and_images(
             task,
             req.extra_note,
@@ -2865,6 +2880,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
         target = req.stage or task.get("current_stage") or "intake"
+        if target in ("draft_mr", "deliver") and (blocker := selftest_blocker(task)):
+            raise HTTPException(status_code=409, detail=blocker)
         eng_tag = ""
         if target in _VALID_AI_STAGES and (req.engine is not None or req.model is not None):
             eng_ov, smap_new, eng_changes = _apply_stage_engine_overrides(

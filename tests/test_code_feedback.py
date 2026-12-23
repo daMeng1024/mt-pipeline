@@ -266,3 +266,45 @@ def test_dingtalk_code_feedback_command(tmp_path: Path, monkeypatch: pytest.Monk
     assert captured[0]["fresh_session"] is True
     assert "日期空值别覆盖原值" in captured[0]["feedback"]
     bot.stop()
+
+
+def test_legacy_failed_selftest_blocks_web_dingtalk_and_forced_delivery(tmp_path):
+    from mt_pipeline.selftest_progress import set_item
+
+    _, slot1, slot2 = _init_bare_and_slots(tmp_path)
+    cfg = _make_app_cfg(tmp_path, slot1, slot2)
+    cfg.dingtalk_control.allow_group_deliver = True
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    client = TestClient(app)
+    bot = DingTalkControlPoller(cfg, ctx.db, ctx.runner, ShaniuNotifier(cfg), ctx.repo_pool, ctx.mr_poller)
+    task = ctx.db.create_task(zentao_id="20394", item_type="bug", zentao_url="https://example.org/20394",
+                              title="旧页面保存", project="trade_cloud", selftest_mode="auto_local")
+    tid = task["id"]
+    ws = TaskWorkspace(tmp_path / "ws", tmp_path / "ws" / "bugs" / "20394-test")
+    set_item(ws.selftest_progress_path, "1.1", "pass")
+    set_item(ws.selftest_progress_path, "3.4", "fail", "旧页覆盖")
+    ws.write_text(ws.selftest_report_path, "业务验证失败")
+    task = ctx.db.update_task(tid, status="WAIT_REVIEW_DECISION", current_stage="review",
+                              repo_slot="slot1", repo_path=str(slot1), workspace_dir=str(ws.dir))
+    url = f"/api/tasks/{tid}"
+    assert client.get(url).json()["task"]["selftest_gate"]["status"] == "fail"
+    for endpoint, data in [
+        ("review-decision", {"decision": "ignore"}),
+        ("review-decision", {"decision": "fix", "selftest_mode": "unit_only"}),
+        ("code-feedback", {"feedback": "核实", "selftest_mode": "unit_only"}),
+        ("mr-watch/fix", {"note_ids": [1], "selftest_mode": "unit_only"}),
+        ("retry", {"stage": "draft_mr"}), ("retry", {"stage": "deliver"}),
+    ]:
+        response = client.post(f"{url}/{endpoint}", json=data)
+        assert response.status_code == 409 and "3.4" in response.json()["detail"], (endpoint, response.text)
+    assert "3.4" in bot._cmd_review_decision(task, "ignore", "")
+    assert ctx.db.get_task(tid)["selftest_mode"] == "auto_local"
+    task = ctx.db.update_task(tid, status="FAILED", current_stage="selftest")
+    assert client.post(url + "/confirm-selftest", json={"evidence_note": "通过", "passed": True}).status_code == 409
+    response = client.post(url + "/approve-mr", json={"files": ["README.md"], "force_ignore_pow": True,
+                                                       "force_reason": "强制交付"})
+    assert response.status_code == 409 and "3.4" in response.json()["detail"]
+    assert "3.4" in bot._cmd_deliver_mr(task, dry_run_only=False, force_ignore_pow=True)
+    assert not ctx.db.list_step_runs(tid)
+    bot.stop()

@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-STATUSES = ("todo", "doing", "pass", "fail", "skip", "investigating")
+STATUSES = ("todo", "doing", "pass", "fail", "skip", "investigating", "blocked")
 FINISHED_STATUSES = {"pass", "fail", "skip"}
 ALERT_STATUSES = {"fail", "investigating"}
 STATUS_LABELS = {
@@ -34,6 +34,7 @@ STATUS_LABELS = {
     "fail": "失败",
     "skip": "跳过",
     "investigating": "排查中",
+    "blocked": "受阻",
 }
 TS_FMT = "%Y-%m-%d %H:%M:%S"
 
@@ -53,7 +54,7 @@ def load_progress(path: Path | str) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return None
-    if any(not isinstance(it, dict) or not it.get("id") for it in data["items"]):
+    if any(not isinstance(it, dict) or not isinstance(it.get("id"), str) or not it["id"] for it in data["items"]):
         return None
     return data
 
@@ -118,12 +119,8 @@ def init_progress(
             raise ValueError(f"检查点编号重复：{it['id']}")
         seen.add(it["id"])
         if it["id"] in preserved_by_id:
-            kept = preserved_by_id.pop(it["id"])
-            if it.get("scenario"):
-                kept["scenario"] = it["scenario"]
-            if it.get("title"):
-                kept["title"] = it["title"]
-            out_items.append(kept)
+            # 已通过的证据只能属于原来的检查点。
+            out_items.append(preserved_by_id.pop(it["id"]))
         else:
             out_items.append(
                 {
@@ -168,6 +165,7 @@ def _keep_on_resume(item: Dict[str, Any]) -> bool:
 
 def prepare_resume_progress(
     path: Path | str, *, implementation: Optional[Path] = None,
+    required: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """保留已通过和明确排除项，把可重试的跳过项、未完成项和失败项恢复为待测。
 
@@ -186,9 +184,20 @@ def prepare_resume_progress(
             return None
         if implementation.stat().st_mtime >= started + 1:
             return None
-    if not any(it.get("status") in ("pass", "skip", "fail") for it in data["items"]):
+    if not any(it.get("status") in ("pass", "skip", "fail", "blocked") for it in data["items"]):
         return None
     now = _now_str()
+    # 补回漏项，换题后的通过记录不能沿用。其他已经核实的场景仍可保留。
+    by_id = {it["id"]: it for it in data["items"]}
+    if len(by_id) != len(data["items"]):
+        return None
+    for case in required or []:
+        item = by_id.get(case["id"])
+        if item is None:
+            item = {"id": case["id"]}
+            data["items"].append(item)
+        if any(item.get(k) != case[k] for k in ("scenario", "title")):
+            item.update(scenario=case["scenario"], title=case["title"], status="todo", note="")
     for it in data["items"]:
         if not _keep_on_resume(it):
             it["status"] = "todo"

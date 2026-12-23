@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from mt_pipeline.config import AppConfig
 from mt_pipeline.db import Database
 from mt_pipeline.gates import evaluate_proof_of_work
+from mt_pipeline.stage_results import selftest_blocker
 from mt_pipeline.models import TaskStatus
 from mt_pipeline.mr_watch import format_mr_comments_brief
 from mt_pipeline.multi_repo import (
@@ -1764,6 +1765,8 @@ class DingTalkControlPoller:
         extra_instr = rest
         if tokens and tokens[0].lower() in ("unit_only", "auto_local", "manual_local"):
             selftest_mode = tokens[0].lower()
+            if selftest_mode == "unit_only" and (blocker := selftest_blocker(task)):
+                return blocker
             extra_instr = " ".join(tokens[1:]).strip()
             self.db.update_task(tid, selftest_mode=selftest_mode)
 
@@ -1918,6 +1921,8 @@ class DingTalkControlPoller:
         tid = int(task["id"])
         if self.runner.is_running(tid):
             return f"#{task['zentao_id']} 正在运行中。"
+        if decision == "ignore" and (blocker := selftest_blocker(task)):
+            return blocker
         merged_note, img_cnt = self._append_dingtalk_media(
             task,
             note,
@@ -1962,6 +1967,8 @@ class DingTalkControlPoller:
         if not ws:
             return f"#{task['zentao_id']} 缺少工作区目录，无法交付。"
 
+        if not dry_run_only and (blocker := selftest_blocker(task, ws)):
+            return blocker
         draft = ws.read_mr_draft()
         suggested = list(draft.get("suggested_files") or [])
         live_files = [
@@ -2104,6 +2111,8 @@ class DingTalkControlPoller:
             selftest_mode = "unit_only" if tok == "仅单测" else tok
             fb_text = (m_mode.group(2) or "").strip()
 
+        if selftest_mode == "unit_only" and (blocker := selftest_blocker(task)):
+            return blocker
         merged_fb, img_cnt = self._append_dingtalk_media(
             task,
             fb_text,
@@ -2126,7 +2135,7 @@ class DingTalkControlPoller:
         self.runner.submit_code_feedback(tid, feedback=merged_fb, fresh_session=True)
         return (
             f"✍️ #{zid} 已收到代码修改意见{img_tip}{mode_tip}，"
-            "已开启全新上下文定点修改（原槽位若已释放会自动续接原分支），完成后依次跑构建/自测/审查并停在闸门 B。"
+            "已开启全新上下文定点修改（原槽位若已释放会自动续接原分支），完成后按实际改动复测，交付前等待人工确认。"
         )
 
     def _cmd_fix_mr(
