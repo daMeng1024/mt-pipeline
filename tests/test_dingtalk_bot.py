@@ -172,10 +172,11 @@ def test_dingtalk_control_full_lifecycle_without_html(
 
     # 4. 引用回复「批准 unit_only」一路推进到闸门 B
     rep_approve = bot.handle_command(
-        text="批准 unit_only",
+        text="批准 unit_only 测试库已就绪",
         quoted_text="【待审批方案 · 闸门A】#18813 自拍图视频按钮权限",
     )
     assert "方案已批准" in rep_approve
+    assert ctx.db.get_task(tid)["extra_context"]["test_schema_ready"] is True
     ctx.runner.wait_for_idle(tid, timeout=15)
     assert ctx.db.get_task(tid)["status"] == "WAIT_MR_APPROVAL"
     assert any("待审批交付" in m["text"] and "交付证明" in m["text"] for m in sent_group_msgs)

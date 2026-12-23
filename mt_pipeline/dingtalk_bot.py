@@ -1767,6 +1767,9 @@ class DingTalkControlPoller:
             extra_instr = " ".join(tokens[1:]).strip()
             self.db.update_task(tid, selftest_mode=selftest_mode)
 
+        schema_ready = extra_instr.split(maxsplit=1)[:1] == ["测试库已就绪"]
+        if schema_ready:
+            extra_instr = extra_instr.removeprefix("测试库已就绪").strip()
         allow_ext_api = False
         ext_whitelist = ""
         m_ext = re.search(
@@ -1782,6 +1785,7 @@ class DingTalkControlPoller:
             ).strip()
 
         def _sync_dt_ext_policy(extra: Dict[str, Any]) -> None:
+            extra["test_schema_ready"] = schema_ready
             extra["allow_external_api"] = allow_ext_api
             extra["external_api_whitelist"] = ext_whitelist if allow_ext_api else ""
 
@@ -1804,7 +1808,7 @@ class DingTalkControlPoller:
         self.db.add_event(
             tid,
             "PLAN_APPROVED",
-            f"钉钉群控批准方案（闸门A通过，自测模式={mode_now}{ext_tip}{img_tip}）",
+            f"钉钉群控批准方案（闸门A通过，自测模式={mode_now}，测试库已确认={schema_ready}{ext_tip}{img_tip}）",
         )
         self.runner.approve_plan_and_continue(tid, extra_instructions=merged_extra)
         return (

@@ -117,7 +117,7 @@ def test_full_pipeline_lifecycle_with_gates(tmp_path: Path) -> None:
     # 3. 闸门 A 批准方案 -> 自动推进编码、自测、独立审查、起草 MR，停在闸门 B
     r_app = client.post(
         f"/api/tasks/{task_id}/approve-plan",
-        json={"extra_instructions": "保持最小改动"},
+        json={"extra_instructions": "保持最小改动", "test_schema_ready": True},
     )
     assert r_app.status_code == 200
     runner.wait_for_idle(task_id, timeout=10)
@@ -125,6 +125,7 @@ def test_full_pipeline_lifecycle_with_gates(tmp_path: Path) -> None:
     detail = client.get(f"/api/tasks/{task_id}").json()
     assert detail["task"]["status"] == "WAIT_MR_APPROVAL"
     assert detail["task"]["repo_slot"] == "trade_cloud_mock"
+    assert detail["task"]["extra_context"]["test_schema_ready"] is True
     assert "自测报告" in detail["artifacts"]["selftest_report_md"]
     assert "PASS" in detail["artifacts"]["review_report_md"]
     assert "首次提 MR: 是" in detail["artifacts"]["mr_draft"]["dry_run_output"]

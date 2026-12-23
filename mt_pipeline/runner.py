@@ -76,6 +76,7 @@ from mt_pipeline.product_qa import (
     resolve_product_and_tester,
 )
 from mt_pipeline.prompts import (
+    IMPLEMENT_RESULT_RULE,
     build_analyze_prompt,
     build_clarify_prompt,
     build_draft_mr_prompt,
@@ -88,6 +89,7 @@ from mt_pipeline.prompts import (
     build_review_prompt,
     build_selftest_prompt,
     build_selftest_resume_prompt,
+    build_retest_context,
     split_chat_reply_and_plan,
 )
 from mt_pipeline.repo_pool import (
@@ -107,6 +109,7 @@ from mt_pipeline.selftest_progress import (
     summarize as summarize_selftest_progress,
 )
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
+from mt_pipeline.stage_results import implementation_result, pending_schema_files, selftest_result
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline import requirement_sync
@@ -1127,6 +1130,7 @@ class PipelineRunner:
                     fresh_session=fresh_session,
                     skip_branch_prepare=True,
                     retry_reason_label="人工本地自测打回修复",
+                    retest_target=evidence_note,
                 )
                 self._continue_from_build_test(task_id)
                 return
@@ -1198,6 +1202,7 @@ class PipelineRunner:
                 fresh_session=fresh_session,
                 skip_branch_prepare=True,
                 retry_reason_label="独立代码审查打回修复",
+                retest_target=f"{note}\n{review_md}",
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -1252,6 +1257,7 @@ class PipelineRunner:
                 fresh_session=fresh_session,
                 skip_branch_prepare=True,
                 retry_reason_label="人工代码意见定点修改",
+                retest_target=fb_clean,
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -1474,6 +1480,7 @@ class PipelineRunner:
                 fresh_session=fresh_session,
                 skip_branch_prepare=True,
                 retry_reason_label=f"GitLab MR 评审意见修复（{len(note_ids)} 条）",
+                retest_target=f"{extra_note}\n{product_answers}\n{comments_text}",
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -1611,6 +1618,7 @@ class PipelineRunner:
                             task_id,
                             extra_instructions="" if resume_prompt else feedback,
                             resume_prompt=resume_prompt,
+                            retest_target=fb_clean or None,
                         )
                 self._continue_from_build_test(task_id)
             elif start_stage == "build_test":
@@ -2946,9 +2954,16 @@ class PipelineRunner:
         fresh_session: bool = False,
         skip_branch_prepare: bool = False,
         retry_reason_label: str = "",
+        continuation: int = 0,
+        retest_target: Optional[str] = None,
     ) -> None:
         task = self.db.get_task(task_id)
         assert task is not None
+        # 补齐、构建自动修复和失败续跑保留本次反馈，重新按方案编码才清空。
+        if retest_target is not None or not resume_prompt:
+            self.db.mutate_extra_context(
+                task_id, lambda extra: extra.update(retest_target=(retest_target or "").strip()[:5000])
+            )
         self.db.update_task(
             task_id,
             status=TaskStatus.IMPLEMENTING.value,
@@ -3003,8 +3018,9 @@ class PipelineRunner:
                 extra_instructions=extra_instructions,
             )
 
+        prompt += IMPLEMENT_RESULT_RULE
         before_mtime = (
-            ws.implement_report_path.stat().st_mtime
+            ws.implement_report_path.stat().st_mtime_ns
             if ws.implement_report_path.exists()
             else 0.0
         )
@@ -3048,22 +3064,51 @@ class PipelineRunner:
                 resume_session_id=None,
             )
         after_mtime = (
-            ws.implement_report_path.stat().st_mtime
+            ws.implement_report_path.stat().st_mtime_ns
             if ws.implement_report_path.exists()
             else 0.0
         )
         if after_mtime <= before_mtime and result.output_text.strip():
             ws.write_text(ws.implement_report_path, result.output_text.strip() + "\n")
 
+        report = ws.read_text(ws.implement_report_path) if after_mtime > before_mtime else result.output_text
         self._assert_ai_stage_ok(
             stage="implement",
             run_id=run_id,
             result=result,
-            report_text=ws.read_text(ws.implement_report_path),
+            report_text=report,
             require_non_empty=True,
         )
         if after_mtime > before_mtime:
             ws.touch_report_updated_at(ws.implement_report_path)
+        status, reason = implementation_result(report)
+        if status != "COMPLETE":
+            can_continue = status == "PARTIAL" and continuation < 2
+            detail = reason or "实施报告缺少有效的 IMPL_STATUS，请核实后重跑编码"
+            if status == "PARTIAL" and not can_continue:
+                detail = f"自动补齐 2 轮仍有缺项：{detail}"
+            self.db.finish_step_run(
+                run_id, status="FAILED", exit_code=result.exit_code,
+                summary=f"编码未完成：{detail}", command=result.command_display,
+                session_id=result.session_id, cost_usd=result.cost_usd, duration_ms=result.duration_ms,
+            )
+            if not can_continue:
+                raise RuntimeError(f"[implement] 编码未完成：{detail}")
+            self.db.add_event(
+                task_id, "IMPLEMENT_CONTINUED",
+                f"继续补齐已批准的编码缺项（第 {continuation + 1}/2 轮）：{detail}",
+            )
+            # 沿用原仓库和会话，不重新建分支或重复预造数据。失去会话时仍能核对原始范围。
+            next_prompt = (
+                f"继续本轮编码，仅补齐已批准但未实现的部分：{detail}\n"
+                f"先回读完整方案 {ws.plan_path}、实施报告 {ws.implement_report_path} 和当前 diff，保留已有改动。"
+                "保留前轮尚需补造的测试数据类型。禁止提交、推送、执行写 SQL 或新增无关功能。\n"
+                f"原始任务约束：\n{resume_prompt or extra_instructions}"
+            )
+            return self._stage_implement(
+                task_id, resume_prompt=next_prompt, skip_branch_prepare=True,
+                retry_reason_label=retry_reason_label or "编码缺项补齐", continuation=continuation + 1,
+            )
         self._clear_pending_implement_retry(task_id)
 
         touched_files: List[str] = []
@@ -3281,10 +3326,7 @@ class PipelineRunner:
         path = ws.selftest_progress_path
         if path.exists() and not preserve_existing:
             # 全新自测时旧进度另存，避免旧的失败状态被误报；续测时保留已有 pass 项
-            try:
-                path.replace(path.with_name("selftest-progress.prev.json"))
-            except OSError:
-                pass
+            path.replace(path.with_name("selftest-progress.prev.json"))
         head = f"#{task.get('zentao_id', '')} {task.get('title', '')}".strip()
         task_url = self._task_url(task_id)
 
@@ -3406,6 +3448,17 @@ class PipelineRunner:
 
         # auto_local 与 manual_local 进入自测前与后台测试数据准备协线程限时汇合（超时软降级不阻断）
         self._data_prep.join_before_selftest(task_id)
+        extra = task.get("extra_context") or {}
+        schema_files = pending_schema_files(ws)
+        schema_hint = ""
+        if schema_files:
+            confirmation = "审批时已确认" if extra.get("test_schema_ready") else "审批时未确认"
+            schema_hint = (
+                f"测试库表结构（{confirmation}）：{', '.join(schema_files)}。"
+                "先只读核对 sql/pending 中变更涉及的表、字段和索引，不执行变更。"
+                "缺失或无法核对时立即记录阻塞，暂停业务验证。\n"
+            )
+            self.db.add_event(task_id, "SELFTEST_SCHEMA_CHECK", schema_hint)
 
         if mode == SelftestMode.MANUAL_LOCAL.value:
             self.db.update_task(
@@ -3429,6 +3482,7 @@ class PipelineRunner:
                 task_id,
                 f"【待人工本地自测】#{task['zentao_id']} {task['title']}\n"
                 f"编译与单测硬门禁已通过，请在本地验证后操作：\n"
+                f"{schema_hint}"
                 f"{data_link_line}"
                 f"{format_next_actions_menu(TaskStatus.WAIT_MANUAL_SELFTEST.value, task['zentao_id'])}\n"
                 f"控制台：{self._task_url(task_id)}",
@@ -3454,7 +3508,8 @@ class PipelineRunner:
             raw_sid=raw_prev_sid,
         )
         resumed_prog = (
-            prepare_resume_progress(ws.selftest_progress_path) if resume else None
+            prepare_resume_progress(ws.selftest_progress_path, implementation=ws.implement_report_path)
+            if resume else None
         )
         if resumed_prog:
             prog_sum = summarize_selftest_progress(resumed_prog)
@@ -3490,8 +3545,23 @@ class PipelineRunner:
             )
             preserve_existing = False
 
+        target = extra.get("retest_target")
+        if target:
+            files = [f["path"] for f in collect_task_changed_files(task, self.config.git.ignored_untracked)]
+            prior = selftest_result(ws, ws.read_text(ws.selftest_report_path))
+            prompt += build_retest_context(
+                target, files, ws.read_text(ws.implement_report_path),
+                baseline_passed=prior[0] == "pass" and not schema_files, resume=preserve_existing,
+            )
+        if schema_hint:
+            prompt += (
+                f"\n## 业务自测前必做\n{schema_hint}"
+                "先打卡 0.ddl（测试库结构核对）并记录只读证据，核实后才标 pass。"
+                "若被阻塞，打卡 fail、写报告后立即停止，不启动服务或造数。\n"
+            )
+
         before_mtime = (
-            ws.selftest_report_path.stat().st_mtime
+            ws.selftest_report_path.stat().st_mtime_ns
             if ws.selftest_report_path.exists()
             else 0.0
         )
@@ -3541,14 +3611,14 @@ class PipelineRunner:
                     f"自动停止本槽位本地服务出现异常（请留意构建锁状态）: {str(stop_exc)[:200]}",
                 )
         after_mtime = (
-            ws.selftest_report_path.stat().st_mtime
+            ws.selftest_report_path.stat().st_mtime_ns
             if ws.selftest_report_path.exists()
             else 0.0
         )
         if after_mtime <= before_mtime and result.output_text.strip():
             ws.write_text(ws.selftest_report_path, result.output_text.strip() + "\n")
 
-        report_text = ws.read_text(ws.selftest_report_path)
+        report_text = ws.read_text(ws.selftest_report_path) if after_mtime > before_mtime else result.output_text
         self._assert_ai_stage_ok(
             stage="selftest",
             run_id=run_id,
@@ -3560,17 +3630,20 @@ class PipelineRunner:
             ws.touch_report_updated_at(ws.selftest_report_path)
             report_text = ws.read_text(ws.selftest_report_path)
 
+        status, detail = selftest_result(ws, report_text, require_schema=bool(schema_files))
         self.db.finish_step_run(
             run_id,
-            status="SUCCESS",
+            status="FAILED" if status == "fail" else "SUCCESS",
             exit_code=0,
-            summary="本地受管自测完成，报告已落盘",
+            summary=detail,
             command=result.command_display,
             session_id=result.session_id,
             cost_usd=result.cost_usd,
             duration_ms=result.duration_ms,
         )
-        self.db.add_event(task_id, "SELFTEST_DONE", "本地自测完成，进入独立代码审查")
+        if status == "fail":
+            raise RuntimeError(f"[selftest] {detail}")
+        self.db.add_event(task_id, "SELFTEST_DONE", f"本地自测结束，{detail}，进入独立代码审查")
         return False
 
     def _stage_review(self, task_id: int) -> bool:
@@ -3622,7 +3695,7 @@ class PipelineRunner:
             repo_path, self.config.git.ignored_untracked
         )
         before_mtime = (
-            ws.review_report_path.stat().st_mtime
+            ws.review_report_path.stat().st_mtime_ns
             if ws.review_report_path.exists()
             else 0.0
         )
@@ -3636,22 +3709,25 @@ class PipelineRunner:
             workspace=ws,
         )
         after_mtime = (
-            ws.review_report_path.stat().st_mtime
+            ws.review_report_path.stat().st_mtime_ns
             if ws.review_report_path.exists()
             else 0.0
         )
         if after_mtime <= before_mtime and result.output_text.strip():
             ws.write_text(ws.review_report_path, result.output_text.strip() + "\n")
 
-        review_md = ws.read_text(ws.review_report_path)
+        review_md = ws.read_text(ws.review_report_path) if after_mtime > before_mtime else result.output_text
         self._assert_ai_stage_ok(
             stage="review",
             run_id=run_id,
             result=result,
             report_text=review_md,
-            require_non_empty=True,
+            require_non_empty=False,
         )
-        if after_mtime > before_mtime:
+        if not review_md.strip():
+            review_md = "本轮审查未返回报告，请重跑审查或人工核对。"
+            ws.write_text(ws.review_report_path, review_md)
+        elif after_mtime > before_mtime:
             ws.touch_report_updated_at(ws.review_report_path)
             review_md = ws.read_text(ws.review_report_path)
 

@@ -146,6 +146,7 @@ class ApprovePlanRequest(BaseModel):
         default=None,
         description="可选：按项目指定希望锁定的具体仓库槽位（project -> slot_name）",
     )
+    test_schema_ready: bool = Field(default=False, description="已确认本方案依赖的测试库表结构就绪，不授权执行 SQL")
     allow_external_api: bool = Field(
         default=False,
         description="显式授权开关：默认 false（严禁造数/自测调用或间接触发任何外部三方 API）；仅勾选并填写白名单后按范围放行",

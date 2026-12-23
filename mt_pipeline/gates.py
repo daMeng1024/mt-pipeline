@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from mt_pipeline.config import AppConfig, ProjectHarnessConfig
 from mt_pipeline.repo_pool import inspect_repo, list_changed_relative_paths
+from mt_pipeline.stage_results import selftest_proof
 from mt_pipeline.trace import TraceWriter
 
 
@@ -318,71 +319,8 @@ def evaluate_proof_of_work(task: Dict[str, Any], workspace: Any) -> Dict[str, An
         )
 
     # 2. 自测实证证据
-    mode = (task.get("selftest_mode") or "auto_local").lower()
-    selftest_md = workspace.read_text(workspace.selftest_report_path)
-    ev_files = [p.name for p in workspace.list_real_evidence_files() if not p.name.startswith("acceptance-")]
-    if mode == "unit_only":
-        items.append(
-            {
-                "key": "selftest",
-                "label": "自测实证证据",
-                "status": "pass",
-                "detail": "模式为 unit_only，以 BUILD_TEST 单测结果作为验证证明",
-            }
-        )
-    elif not selftest_md.strip():
-        items.append(
-            {
-                "key": "selftest",
-                "label": "自测实证证据",
-                "status": "fail",
-                "detail": "缺少 selftest-report.md 自测报告",
-            }
-        )
-    else:
-        evidence_signals = (
-            "traceuuid",
-            "trace_id",
-            "traceid",
-            "http 200",
-            "status=200",
-            "code=200",
-            "\"code\":0",
-            "\"code\": 0",
-            "回读",
-            "核对",
-            "证据",
-            "evidence/",
-            ".png",
-            ".jpg",
-            "mock-trace",
-            "人工自测记录与证据",
-        )
-        low_st = selftest_md.lower()
-        has_hard_ev = bool(ev_files) or any(sig in low_st for sig in evidence_signals)
-        has_unverified_only = (
-            any(w in selftest_md for w in ("未执行自测", "暂未验证", "未通过，打回修复"))
-            and not ev_files
-        )
-        if has_unverified_only or not has_hard_ev:
-            items.append(
-                {
-                    "key": "selftest",
-                    "label": "自测实证证据",
-                    "status": "warn",
-                    "detail": "自测报告未检测到 traceUUID / 截图 / 回读核对等硬证据标识，建议复核",
-                }
-            )
-        else:
-            ev_desc = f"含 {len(ev_files)} 个截图/附件" if ev_files else "含文本/日志/回读证据"
-            items.append(
-                {
-                    "key": "selftest",
-                    "label": "自测实证证据",
-                    "status": "pass",
-                    "detail": f"自测报告已留痕（{ev_desc}）",
-                }
-            )
+    status, detail = selftest_proof(task, workspace)
+    items.append({"key": "selftest", "label": "自测实证证据", "status": status, "detail": detail})
 
     # 3. 独立审查与需求漂移
     review_md = workspace.read_text(workspace.review_report_path)
@@ -1102,6 +1040,33 @@ def _clean_md_line(text: str) -> str:
     return s
 
 
+def _review_conclusion(text: str) -> str:
+    """兼容旧报告的显式结论。正文引用、格式损坏、互相矛盾的结论均不放行。"""
+    declarations = set()
+    for line in text.splitlines()[:15]:
+        if line.strip().startswith("```"):
+            break
+        match = re.fullmatch(
+            r"(?:(?:审查结论|结论|Verdict)\s*[:：]\s*)?(PASS_WITH_NOTES|NEEDS_FIX|PASS)(?:\s*[（(].*[）)])?",
+            line.strip(" \t#*-").replace("`", "").replace("**", ""),
+        )
+        if match:
+            declarations.add(match[1])
+    if "```review-verdict" in text:
+        blocks = re.findall(r"(?ms)^```review-verdict[ \t]*\n(.*?)^```\s*\Z", text)
+        if len(blocks) != 1 or text.count("```review-verdict") != 1:
+            return ""
+        try:
+            value = json.loads(blocks[0])
+        except ValueError:
+            return ""
+        verdict = value.get("verdict") if isinstance(value, dict) else None
+        if verdict not in ("PASS", "PASS_WITH_NOTES", "NEEDS_FIX"):
+            return ""
+        declarations.add(verdict)
+    return declarations.pop() if len(declarations) == 1 else ""
+
+
 def parse_review_verdict(markdown: str) -> ReviewVerdict:
     """结构化解析独立审查报告的结论、P0/P1/P2 计数、需求覆盖/范围漂移阻断及具体问题清单。
 
@@ -1236,13 +1201,10 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
     p2 = len(p2_items)
     scope_drift = len(drift_items)
 
-    # 仅在前 15 行（报告声明区）识别 NEEDS_FIX / PASS_WITH_NOTES / PASS，避免正文引用触发误判
-    head_txt = "\n".join(txt.splitlines()[:15])
-    has_needs_fix = bool(re.search(r"\bNEEDS_FIX\b", head_txt))
-    has_notes = bool(re.search(r"\bPASS_WITH_NOTES\b", head_txt))
-    has_explicit_pass = (
-        bool(re.search(r"\b(?:PASS|PASS_WITH_NOTES)\b", head_txt)) and not has_needs_fix
-    )
+    declared = _review_conclusion(txt)
+    has_needs_fix = declared == "NEEDS_FIX"
+    has_notes = declared == "PASS_WITH_NOTES"
+    has_explicit_pass = declared in ("PASS", "PASS_WITH_NOTES")
 
     # 若报告顶部明确给出了 PASS / PASS_WITH_NOTES 且无硬性 [缺失]、P0、越界阻断，
     # 说明正文中的 [偏离] 已被审查员判定为可放行关注项，不再强行篡改为 NEEDS_FIX 死循环阻断
@@ -1263,6 +1225,11 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
         verdict = "NEEDS_FIX"
         needs_decision = True
         summary = f"独立审查发现阻断问题（NEEDS_FIX: P0={p0}, P1={p1}, P2={p2}{drift_tail}），已暂停等待你决策"
+    elif not declared:
+        verdict = "NEEDS_FIX"
+        needs_decision = True
+        summary = "审查结论缺失、冲突或格式无效，已暂停。请重跑审查或人工核对原报告。"
+        issues.insert(0, summary)
     elif p1 > 0 or has_notes:
         verdict = "PASS_WITH_NOTES"
         needs_decision = False

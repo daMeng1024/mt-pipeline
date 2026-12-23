@@ -1827,6 +1827,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             ctx.db.update_task(task_id, **updates)
 
         def _sync_ext_api_policy(extra: Dict[str, Any]) -> None:
+            extra["test_schema_ready"] = req.test_schema_ready
             extra["allow_external_api"] = bool(req.allow_external_api)
             extra["external_api_whitelist"] = (
                 ext_whitelist if req.allow_external_api else ""
@@ -1868,6 +1869,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             {
                 "extra_instructions": merged_extra,
                 "images": valid_imgs,
+                "test_schema_ready": req.test_schema_ready,
                 "allow_external_api": bool(req.allow_external_api),
                 "external_api_whitelist": ext_whitelist if req.allow_external_api else "",
             },
