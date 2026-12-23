@@ -10,7 +10,8 @@ function releaseFollowupHtml(t, rel) {
     `<button class="mini-btn" ${disabled} onclick="runReleaseFollowup(${id}, '${action}', this)">${esc(label)}</button>`;
   const buttons = [btn('refresh', '刷新上线状态')];
   const ready = state.configured && rows.length === 2;
-  if (ready && rows.some(([, j]) => !j.running)) buttons.push(btn('start', '一键开启 EP / MX'));
+  const blocked = state.tickets?.some(t => t.terminal && t.status !== 'EXECUTION_SUCCEEDED');
+  if (ready && !blocked && rows.some(([, j]) => !j.running)) buttons.push(btn('start', '一键开启 EP / MX'));
   if (ready && rows.some(([, j]) => j.running)) buttons.push(btn('pause', '暂停 EP / MX'));
   if (state.auto_at) buttons.push(btn('cancel', '取消自动开启'));
   if (state.merged && state.can_reply && !state.reply) {
@@ -24,7 +25,7 @@ function releaseFollowupHtml(t, rel) {
       <span class="cron-badge ${j.running ? 'on' : 'off'}">${j.running ? '已开启' : '已暂停'}</span>
       ${j.running && j.next ? '下次执行 ' + esc(j.next) : ''}
       ${j.first ? '首次运行' + esc(j.first) : ''}</div>`).join('')}
-    ${state.auto_at ? `<div>计划于 <b>${esc(state.auto_at.slice(0, 16))}</b> 核验通过后开启，不立即执行</div>` : ''}
+    ${blocked ? '<div>ODC 工单未成功，定时任务保持暂停</div>' : state.auto_at ? `<div>计划于 <b>${esc(state.auto_at.slice(0, 16))}</b> 核验通过后开启，不立即执行</div>` : ''}
     ${state.cancelled ? '<div>已取消自动开启</div>' : ''}
     ${!ready ? `<div class="row" style="gap:8px;flex-wrap:wrap">
       <label>任务名称 <input id="jobName-${id}" maxlength="80" value="${esc(spec.name || '')}" placeholder="[模块]业务名称"></label>
@@ -55,7 +56,7 @@ async function runReleaseFollowup(id, action, button) {
     req.deployed = true;
   } else if (action === 'pause' && !confirm('暂停两边任务并取消自动开启？')) return;
   else if (action === 'cancel' && !confirm('取消次日自动开启，保留现有任务配置？')) return;
-  else if (action === 'reply' && !confirm('核实全部 Master MR 合并后，发送上线通知到「个人工作消息处理」？')) return;
+  else if (action === 'reply' && !confirm('核实全部 Master MR 合并后，由傻妞1号发送上线通知到「个人工作消息处理」？')) return;
   button.disabled = true;
   const label = button.textContent;
   button.textContent = '处理中…';

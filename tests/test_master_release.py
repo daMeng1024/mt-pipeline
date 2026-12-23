@@ -181,6 +181,9 @@ class _FakeOdc:
     def __init__(self) -> None:
         self.submitted: List[Any] = []
 
+    def get_flow_instance(self, fid, *, zentao_id):
+        return dict(id=fid, url=f"https://odc.example/{fid}", status="APPROVING")
+
     def find_related_flow_instances(self, zid, *, strict=False):
         return []
 

@@ -6,9 +6,12 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from mt_pipeline.release_reply import WorkChatUnavailable, jobs_started, send_reply, send_work_message, sql_summary
+from mt_pipeline.release_reply import WorkChatUnavailable, jobs_started, send_reply, send_work_message, sql_summary, ticket_text
 from mt_pipeline.release_deployment import verify_handler, verify_registration
-from mt_pipeline.release_odc import approved_batch_plan, submission_plan, submit_after_merge
+from mt_pipeline.release_odc import (
+    FAILED_STATUSES, approved_batch_plan, needs_ticket_poll, refresh_tickets,
+    status_label, submission_plan, submit_after_merge, ticket_notice_due, ticket_views,
+)
 from mt_pipeline.sql_risk import build_sql_release_plan, make_ep_mysql_query_runner, remaining_release_todos
 from mt_pipeline.workspace import stamp_markdown_updated_at
 from mt_pipeline.xxl_job import ENVS, ROUTES, SHANGHAI, TIME, FollowupError, XxlAdmin, parse_job
@@ -35,8 +38,18 @@ def ticket_list(rel):
     return list(by_id.values())
 
 
-def summary(s):
+def summary(s, *, links=False):
     result = [sql_summary(s)]
+    for t in s["tickets"]:
+        name = f"[ODC 工单 #{t['id']}]({t['url']})" if links else f"ODC #{t['id']}"
+        info = [f"{name} · {status_label(t['status'])}"]
+        if t.get("check_error"):
+            info.append(t["check_error"])
+        if t.get("notice"):
+            info.append("状态通知" + t["notice"])
+        if t["status"] in FAILED_STATUSES and s.get("auto_at"):
+            info.append("定时任务保持暂停")
+        result.append("，".join(info))
     if s.get("approved_batch"):
         result.append(f"定稿附件 · {s['approved_batch']['rows']} 条，按整批核验")
     spec = s["spec"]
@@ -52,7 +65,7 @@ def summary(s):
             if job.get("first"):
                 text += f"，首次运行{job['first']}"
             result.append(text)
-        if s.get("auto_at"):
+        if s.get("auto_at") and not any(t["status"] in FAILED_STATUSES for t in s["tickets"]):
             result.append(f"计划于 {s['auto_at'][:16]}（北京时间）核验通过后开启，不立即触发")
         elif s.get("cancelled"):
             result.append("已取消自动开启")
@@ -72,9 +85,7 @@ def report_markdown(s):
     for mr in s["mrs"] + s.get("extra_mrs", []):
         status = "已合并" if mr.get("already_merged") else "待合并"
         lines.append(f"- [{mr['project_path']}!{mr['mr_iid']}]({mr['web_url']}) · {status}")
-    lines.extend("- " + line for line in summary(s))
-    for tk in s["tickets"]:
-        lines.append(f"- [ODC 工单 #{tk['id']}]({tk['url']}) · {tk['status']}")
+    lines.extend("- " + line for line in summary(s, links=True))
     for row in s.get("sql_rows", []):
         lines.append("- " + row)
     if s["todos"]:
@@ -127,6 +138,7 @@ class ReleaseFollowups:
         view = {k: s.get(k) for k in ("spec", "jobs", "configured", "auto_at", "cancelled",
                                      "checked_at", "reply", "start_reply", "error", "tickets", "started_at", "merged", "odc_stage")}
         view["batch_rows"] = (s.get("approved_batch") or {}).get("rows")
+        view["tickets"] = ticket_views(s)
         view["summary"] = summary(s)
         view["can_reply"] = bool(s.get("merged") and not s["reply"])
 
@@ -185,15 +197,6 @@ class ReleaseFollowups:
                 env.upper() + (" 已生效" if env in i.executed_envs else " 待核实") for env in i.target_envs)
                 for i in plan.items]
             s["pending"] = sum(not i.is_fully_executed for i in plan.items)
-            if s["tickets"]:
-                flows = self.co._odc_client_factory().find_related_flow_instances(s["zid"])
-                current = {int(f["id"]): f for f in flows}
-                for tk in s["tickets"]:
-                    item = current.get(int(tk["id"]))
-                    if item:
-                        tk.update(status=item["status"], url=item["url"])
-                    elif tk["status"] != "EXECUTION_SUCCEEDED":
-                        tk["status"] = "状态待核实"
         self._verify_mrs(s, task)
         return plan
 
@@ -316,7 +319,7 @@ class ReleaseFollowups:
                 job["first"] = api.first_run(job["id"], s["started_at"])
                 if job["first"] == "失败":
                     self._save(s)
-                    send_work_message(self.co.config, s, f"first-failed/{env}/{job['id']}", "定时任务首次运行失败",
+                    send_work_message(self.co.config, s, "定时任务首次运行失败",
                                       f"#{s['zid']} {s['spec']['name']} {env.upper()} #{job['id']} 首次运行失败，请检查调度日志。")
 
     def _reply(self, s, *, started=False):
@@ -343,6 +346,32 @@ class ReleaseFollowups:
     @staticmethod
     def _waiting_for_notice(s):
         return bool(s.get("notify_on_merge") and s["mrs"] and not s["reply"])
+
+    def _check_tickets(self, s, action):
+        """工单独立于 SQL 核验。等待期间只查工单，全部成功后再核验生产效果。"""
+        if not s["tickets"]:
+            return False
+        refresh_tickets(self.co, s, self.clock())
+        if action != "tick" or not s.get("merged") or s["reply"] != "已发送":
+            return False
+        for ticket in s["tickets"]:
+            if not ticket_notice_due(ticket):
+                continue
+            previous = ticket["reported_status"]
+            text = ticket_text(s, ticket, previous, base_url=self.co.config.paths.zentao_base_url)
+            # 自定义机器人不支持消息 UUID。发送前写入状态，超时或进程退出后不重发。
+            ticket.update(reported_status=ticket["status"], notice="发送中，勿重复发送")
+            self._save(s)
+            try:
+                send_work_message(self.co.config, s, f"ODC #{ticket['id']} {status_label(ticket['status'])}", text)
+            except WorkChatUnavailable:
+                ticket.update(reported_status=previous, notice="未发送，稍后重试")
+            except Exception:
+                ticket["notice"] = "发送结果待核实"
+            else:
+                ticket["notice"] = "已发送"
+            self._save(s)
+        return any(t["status"] != "EXECUTION_SUCCEEDED" for t in s["tickets"])
 
     def run(self, tid, action, *, name="", daily="", route="", deployed=False, origin=None, plan=None):
         """调用者持有 coordinator._exec_lock。refresh 只读外部系统，不回复、不提单。"""
@@ -385,6 +414,9 @@ class ReleaseFollowups:
                 self._save(s)
                 if action == "pause":
                     self._switch(s, query, False)
+            elif self._check_tickets(s, action):
+                # 未完成或失败的变更不得启动生产任务。
+                pass
             elif (action == "tick" and not due and s.get("started_at")
                   and s.get("start_reply") != "" and not self._waiting_for_notice(s)):
                 self._inspect(s, query, check_first=True)
@@ -406,11 +438,13 @@ class ReleaseFollowups:
             check_error = True
             s["error"] = str(exc) if isinstance(exc, FollowupError) else f"上线核验失败（{type(exc).__name__}），请重查"
         nxt = str(self.clock() + timedelta(minutes=5))
+        if action == "refresh" and s.get("poll_at"):
+            nxt = min(nxt, s["poll_at"])  # 手动刷新不能推迟下一次自动通知
         s["poll_at"] = min(nxt, s["auto_at"]) if s["auto_at"] and not due else nxt
         view = self._publish(s, task, action)
         if action == "tick" and s.get("merged") and check_error and previous != s["error"]:
             try:
-                send_work_message(self.co.config, s, "check/" + s["error"], "上线后核验需处理",
+                send_work_message(self.co.config, s, "上线后核验需处理",
                                   f"#{s['zid']} {s['error']}")
             except Exception:
                 # 群不可达时保留台账错误，不能影响其余任务核验。
@@ -435,8 +469,9 @@ class ReleaseFollowups:
     def _check_external(self, s, plan=None):
         s["error"] = ""
         try:
-            plan = self._verify(s, self.query(), plan)
-            self._after_merge(s, plan, "tick")
+            if not self._check_tickets(s, "release" if plan else "tick"):
+                plan = self._verify(s, self.query(), plan)
+                self._after_merge(s, plan, "tick")
         except Exception as exc:
             s["error"] = str(exc) if isinstance(exc, FollowupError) else f"外部 MR 上线核验失败（{type(exc).__name__}）"
         s["poll_at"] = str(self.clock() + timedelta(minutes=5))
@@ -450,15 +485,18 @@ class ReleaseFollowups:
             with self.co._exec_lock:
                 s = self._get(tid)
                 waiting = self._waiting_for_notice(s) or s.get("odc_stage") == "waiting"
+                watch_orders = needs_ticket_poll(s)
                 if tid.startswith("external/"):
-                    if now >= s.get("poll_at", "") and (waiting or s.get("pending") and s.get("odc_stage") == "submitted"):
+                    if now >= s.get("poll_at", "") and (waiting or watch_orders):
                         self._check_external(s)
                     continue
-                due = bool(s.get("auto_at") and now >= s["auto_at"])
+                due = bool(s.get("auto_at") and now >= s["auto_at"]
+                           and not any(t["status"] in FAILED_STATUSES for t in s["tickets"]))
                 first = s.get("started_at") and any(
                     job["running"] and job.get("first") not in ("成功", "失败") for job in s["jobs"].values())
                 notify = waiting or (s.get("start_reply") == "" and jobs_started(s))
-                if now >= s.get("poll_at", "") and (due or first or s["pending"] or notify):
+                check_sql = s["pending"] and not s["tickets"]
+                if now >= s.get("poll_at", "") and (due or first or check_sql or watch_orders or notify):
                     try:
                         self.run(int(tid), "tick")
                     except FollowupError:

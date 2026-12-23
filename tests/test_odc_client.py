@@ -273,3 +273,23 @@ def test_before_create_checks_later_pages_and_fails_closed(monkeypatch):
     monkeypatch.setattr(client, "_request_json", lambda *_a, **_k: {"data": {}})
     with pytest.raises(OdcError, match="不完整"):
         client.find_related_flow_instances("18906", strict=True)
+
+
+def test_ticket_detail_only_returns_matching_order_and_no_sql(monkeypatch):
+    client = OdcClient(base_url="https://example.test", username="test", password="test")
+    monkeypatch.setattr(client, "ensure_login", lambda: None)
+    row = dict(id=2002016, type="MULTIPLE_ASYNC", status="APPROVING", description="#18906 译文", parameters={"sqlContent": "private"})
+
+    def get(method, path):
+        assert (method, path) == ("GET", "/api/v2/flow/flowInstances/2002016")
+        return {"data": row}
+
+    monkeypatch.setattr(client, "_request_json", get)
+    result = client.get_flow_instance(2002016, zentao_id="18906")
+    assert set(result) == {"id", "url", "status"} and result["status"] == "APPROVING"
+    for change in (dict(description="#189060"), dict(id=999), dict(status=""), dict(type="EXPORT")):
+        with monkeypatch.context() as m:
+            for key, value in change.items():
+                m.setitem(row, key, value)
+            with pytest.raises(OdcError, match="不完整"):
+                client.get_flow_instance(2002016, zentao_id="18906")

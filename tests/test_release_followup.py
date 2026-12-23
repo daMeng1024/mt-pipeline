@@ -266,8 +266,8 @@ def test_refresh_old_ticket_requires_matching_sql_and_production(flow):
     f.co._collect_zentao_delivery_note = Mock(return_value=("test", note))
     f.co._odc_client_factory = Mock()
     url = "https://odc.example/#/task?taskId=123"
-    f.co._odc_client_factory.return_value.find_related_flow_instances.return_value = [
-        dict(id=123, url=url, status="EXECUTION_SUCCEEDED")]
+    f.co._odc_client_factory.return_value.get_flow_instance.return_value = dict(
+        id=123, url=url, status="EXECUTION_SUCCEEDED")
     f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(
         sql_count=1, pending_sql_count=1, execution_strategy="AUTO",
         odc_tickets=[dict(flow_instance_ids=[123], ticket_urls=[url])]))
@@ -302,33 +302,36 @@ def test_personal_markdown_links_and_timer(tmp_path, monkeypatch, kind, label):
     assert "[ODC #12](https://odc.example/#/task?taskId=12)" in text
     assert "**影响：** 可能影响业务\n\n**处理：** 审核通过后定于 2026-12-23 22:00 执行" in text
     assert all("\n" not in paragraph for paragraph in text.split("\n\n"))
-    def dws(config, args):
-        if args[1] == "+chat-search":
-            assert args[-1] == "个人工作消息处理"
-            return {"result": {"groups": [group]}}
-        return {"result": True}
-    send = Mock(side_effect=dws)
-    monkeypatch.setattr(release_reply, "_run_dws", send)
+    cfg.paths.agent_root_dir = str(tmp_path)
+    path = tmp_path / "config/dingtalk/daily-review-webhook.json"
+    path.parent.mkdir(parents=True)
+    lookup = Mock(return_value={"result": {"groups": [group]}})
+    send = Mock(return_value=(True, "ok"))
+    monkeypatch.setattr(release_reply, "_run_dws", lookup)
     monkeypatch.setattr(release_reply, "get_self_dingtalk_info", lambda _: {"open_id": "me"})
+    monkeypatch.setattr(release_reply.ShaniuNotifier, "send_robot_markdown", send)
+    with pytest.raises(release_reply.WorkChatUnavailable, match="傻妞1号"):
+        release_reply.send_reply(cfg, state)
+    send.assert_not_called()
+    path.write_text(json.dumps(dict(accessToken="work-test", secret="test")))
+    cfg.notifications.enabled = False
+    cfg.dingtalk_control.enabled = True
+    cfg.paths.shaniu_config = str(tmp_path / "other.json")
     release_reply.send_reply(cfg, state)
-    args = send.call_args.args[1]
-    assert args[:5] == ["chat", "message", "send", "--group", "private"]
-    assert "--at-open-dingtalk-ids" not in args and args[args.index("--text")+1] == text
-    assert "orders" not in args and "tester" not in str(args)
-    release_reply.send_reply(cfg, state)
-    assert args == send.call_args.args[1]
+    assert send.call_args.args[:2] == ("work-test", "test")
+    assert send.call_args.args[3] == text and "orders" not in text and "tester" not in text
     state.update(spec=parse_job([FULL]), configured=True, started_at="2026-12-24 09:00:00",
                  jobs={"ep": {"running": True}, "mx": {"running": True}})
     release_reply.send_reply(cfg, state, started=True)
-    started = send.call_args.args[1]
-    assert started[:5] == args[:5] and "--at-open-dingtalk-ids" not in started
-    assert started[started.index("--uuid")+1] != args[args.index("--uuid")+1]
-    assert "定时任务已开启" in started[started.index("--text")+1]
-    assert "PrimeHandler" in started[started.index("--text")+1]
+    assert "定时任务已开启" in send.call_args.args[3]
+    send.return_value = (False, "未确认")
+    with pytest.raises(FollowupError, match="未确认"):
+        release_reply.send_reply(cfg, state)
     group["openConversationId"] = "another"
     with pytest.raises(FollowupError, match="未核实"):
         release_reply.send_reply(cfg, state)
-    assert send.call_args.args[1][1] == "+chat-search"
+    assert send.call_count == 3
+    assert all(c.args[1] == ["chat", "+chat-search", "--keyword", "个人工作消息处理"] for c in lookup.call_args_list)
     group["openConversationId"] = "private"
     state["tickets"][0]["status"] = "WAIT_FOR_CONFIRM"
     assert release_reply.reply_text(state).startswith("⚠️ **上线变更需要人工处理**")
@@ -682,3 +685,173 @@ def test_job_waits_until_day_after_last_merge(flow):
     f.now = datetime(2026, 12, 25, 9)
     f.runner.tick()
     assert len(f.sent) == 2 and all(j["running"] for j in f.jobs.values())
+
+
+@pytest.fixture
+def watching(sql_flow):
+    f = sql_flow
+    assert f.run("release")["odc_stage"] == "submitted"
+    f.client.find_related_flow_instances = Mock(side_effect=AssertionError("按编号核验，禁止翻列表"))
+    f.statuses = {9001: "APPROVING"}
+
+    def get(fid, *, zentao_id):
+        assert zentao_id == "18980"
+        if isinstance(f.statuses[fid], Exception):
+            raise f.statuses[fid]
+        return dict(id=fid, url=f"https://odc.example/{fid}", status=f.statuses[fid])
+
+    f.detail = f.client.get_flow_instance = Mock(side_effect=get)
+    f.prod = Mock(return_value=[])
+    f.runner.query = lambda: f.prod
+
+    def step(minutes=5):
+        f.now += timedelta(minutes=minutes)
+        f.runner.tick()
+        return f.runner._get(f.tid)
+
+    f.step = step
+    return f
+
+
+def test_order_changes_independent_of_sql_and_stop_at_success(watching):
+    f = watching
+    f.step(4)
+    f.detail.assert_not_called()
+    assert f.step(1)["tickets"][0]["status"] == "APPROVING"
+    f.alert.assert_not_called()
+    f.prod.assert_not_called()
+    s = f.runner._get(f.tid)
+    s["pending"] = 0  # SQL 已生效也要继续等 ODC 状态
+    f.runner._save(s)
+    f.statuses[9001] = "WAIT_FOR_EXECUTION"
+    f.step()
+    f.alert.assert_called_once()
+    msg = f.alert.call_args.args[-1]
+    assert all(t in msg for t in ("审核中 → 等待执行", "#18980", "[#9001](https://odc.example/9001)", "EP、MX"))
+    f.co._state = f.co._load_state()
+    f.step()
+    f.alert.assert_called_once()
+    f.statuses[9001] = "EXECUTING"
+    f.step()
+    f.prod.assert_not_called()
+    f.prod.return_value = [{"TABLE_NAME": "shipment_info"}]
+    f.statuses[9001] = "EXECUTION_SUCCEEDED"
+    done = f.step()
+    assert not done["pending"] and f.prod.call_count == 2 and f.alert.call_count == 3
+    assert "执行中 → 执行成功" in f.alert.call_args.args[-1]
+    f.co._state = f.co._load_state()
+    f.step(60)
+    assert f.detail.call_count == 5 and f.alert.call_count == 3 and f.prod.call_count == 2
+    f.client.find_related_flow_instances.assert_not_called()
+    assert len(f.sent) == len(f.client.submitted) == 1
+
+
+@pytest.mark.parametrize("terminal", ["EXECUTION_FAILED", "REJECTED", "CANCELLED", "WAIT_FOR_EXECUTION_EXPIRED"])
+def test_terminal_order_stops_even_if_sql_pending_and_job_due(watching, terminal):
+    f = watching
+    s = f.runner._get(f.tid)
+    s["auto_at"] = str(f.now + timedelta(minutes=5))
+    f.runner._save(s)
+    f.statuses[9001] = terminal
+    s = f.step()
+    assert s["pending"] and s["tickets"][0]["notice"] == "已发送"
+    assert follow.status_label(terminal) in f.alert.call_args.args[-1]
+    f.co._state = f.co._load_state()
+    f.step(60)
+    f.detail.assert_called_once()
+    f.alert.assert_called_once()
+    f.prod.assert_not_called()
+    assert not f.jobs
+
+
+def test_refresh_records_change_without_consuming_notice(watching):
+    f = watching
+    f.step()
+    f.statuses[9001] = "REJECTED"
+    assert f.run("refresh")["tickets"][0]["status"] == "REJECTED"
+    f.alert.assert_not_called()
+    f.co._state = f.co._load_state()
+    f.step()
+    f.step()
+    assert f.detail.call_count == 2 and f.alert.call_count == 1
+    assert "审核中 → 审批驳回" in f.alert.call_args.args[-1]
+
+
+def test_order_timeouts_and_independent_terminal_tickets(watching):
+    f = watching
+    s = f.runner._get(f.tid)
+    s["tickets"].append(dict(id=9002, url="https://odc.example/9002", status="APPROVING"))
+    f.runner._save(s)
+    f.statuses.update({9001: TimeoutError(), 9002: "EXECUTION_FAILED"})
+    first = f.step()
+    assert first["tickets"][0]["check_error"] and first["tickets"][0]["status"] == "已提交"
+    assert "#9002" in f.alert.call_args.args[-1]
+    f.statuses[9001] = "EXECUTION_SUCCEEDED"
+    second = f.step()
+    assert not second["tickets"][0].get("check_error")
+    f.step()
+    assert [c.args[0] for c in f.detail.call_args_list] == [9001, 9002, 9001]
+    assert f.alert.call_count == 2 and "#9001" in f.alert.call_args.args[-1]
+
+
+def test_terminal_notice_retry_only_before_dispatch(watching):
+    f = watching
+    f.statuses[9001] = "EXECUTION_FAILED"
+    f.alert.side_effect = [release_reply.WorkChatUnavailable("群未核验"), TimeoutError()]
+    assert "稍后重试" in f.step()["tickets"][0]["notice"]
+    f.co._state = f.co._load_state()
+    assert "待核实" in f.step()["tickets"][0]["notice"]
+    f.co._state = f.co._load_state()
+    f.step()
+    assert f.alert.call_count == 2 and f.detail.call_count == 1
+
+
+def test_existing_approval_is_baseline_even_across_restart(watching):
+    f = watching
+    s = f.runner._get(f.tid)
+    s["tickets"][0]["status"] = "APPROVING"
+    f.runner._save(s)
+    f.co._state = f.co._load_state()
+    f.step()
+    f.alert.assert_not_called()
+    f.statuses[9001] = "EXECUTING"
+    f.now += timedelta(minutes=4)
+    view = f.run("refresh")
+    assert view["tickets"][0]["label"] == "执行中"
+    f.alert.assert_not_called()
+    f.step(1)
+    f.alert.assert_called_once()
+    assert "审核中 → 执行中" in f.alert.call_args.args[-1]
+    f.co._state = f.co._load_state()
+    f.step()
+    f.alert.assert_called_once()
+
+
+def test_external_order_stops_without_local_sql_or_scheduled_job(watching):
+    f = watching
+    s = f.runner._get(f.tid)
+    s.update(tid="external/task/18980", pending=0)
+    s["tickets"][0]["status"] = "APPROVING"
+    f.runner._save(s)
+    f.co._state["release_followups"].pop(str(f.tid))
+    f.statuses[9001] = "CANCELLED"
+    f.step()
+    assert f.runner._get(s["tid"])["tickets"][0]["notice"] == "已发送"
+    f.step()
+    f.detail.assert_called_once()
+    f.alert.assert_called_once()
+    assert "审核中 → 已取消" in f.alert.call_args.args[-1]
+    assert not f.jobs and len(f.client.submitted) == 1
+
+
+def test_ticket_dispatch_record_survives_process_exit(watching):
+    f = watching
+    f.statuses[9001] = "EXECUTION_FAILED"
+    f.alert.side_effect = SystemExit
+    with pytest.raises(SystemExit):
+        f.step()
+    f.co._state = f.co._load_state()
+    f.step()
+    f.alert.assert_called_once()
+    f.detail.assert_called_once()
+    assert "勿重复" in f.runner._get(f.tid)["tickets"][0]["notice"]

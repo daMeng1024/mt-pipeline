@@ -117,6 +117,14 @@ async function runReleaseByInput(dryRun, explicitRef = '') {
 }
 
 function _renderOdcStage(rel) {
+  const tickets = rel.live_tickets || rel.followup?.tickets || [];
+  if (tickets.length) {
+    return tickets.map(t => {
+      const progress = t.terminal == null ? '' : t.terminal ? '已停止监控' : '每 5 分钟查询';
+      const details = [t.label || t.status, progress, t.check_error, t.notice && '状态通知' + t.notice].filter(Boolean);
+      return `<span class="hint">ODC #${esc(t.id)} · ${esc(details.join(' · '))}</span>`;
+    }).join('<br>');
+  }
   const label = {
     waiting: '待全部合并并通知后提单', submitting: '提交结果待核实，勿重复提单',
     submitted: 'ODC 已提单', existing: '已有关联工单', verified: '核验已生效，无需提单',
@@ -453,16 +461,14 @@ function renderTaskReleaseStageHtml(t, d) {
       const links = ids.map((fid, i) => {
         const live = mrRel.followup?.tickets?.find(x => String(x.id) === String(fid));
         const url = live?.url || urls[i];
-        const status = live?.status === 'EXECUTION_SUCCEEDED' ? '执行成功' : live?.status;
-        const link = url ? `<a href="${esc(url)}" target="_blank" rel="noopener">ODC #${esc(fid)} ↗</a>` : `ODC #${esc(fid)}`;
-        return link + (status ? ' ' + esc(status) : '');
+        return url ? `<a href="${esc(url)}" target="_blank" rel="noopener">ODC #${esc(fid)} ↗</a>` : `ODC #${esc(fid)}`;
       }).join(' / ');
       return `<span>上线工单：${links} <span class="hint">(${esc(tk.database_summary || '')})</span></span>`;
     }).join(' · ');
 
     const existFlows = (mrRel.existing_odc_flows || []).map(f => {
       const fid = f.id || '';
-      const st = f.status || '-';
+      const st = mrRel.followup?.tickets?.find(t => String(t.id) === String(fid))?.label || f.status || '-';
       const url = f.url || f.web_url || '';
       const envLbl = f.env_label || '';
       return url
@@ -560,7 +566,7 @@ function renderTaskReleaseStageHtml(t, d) {
       </div>
 
       <div class="hint" style="margin-bottom:10px;">
-        测试在「订单组代码提交通知群」<code>@你</code> 提 master 后，自动核验 SQL、转正 MR。全部 Master MR 合并后只通知「个人工作消息处理」，再按需提 ODC 工单，默认勾选生成回滚备份 SQL。新增定时任务先暂停，合并和配置完成后的次日 09:00 核验通过才开启，EP、MX 均开启后另发一条。
+        测试在「订单组代码提交通知群」<code>@你</code> 提 master 后，自动核验 SQL、转正 MR。全部 Master MR 合并后由傻妞1号通知「个人工作消息处理」，再按需提 ODC 工单，默认勾选生成回滚备份 SQL。每 5 分钟核验工单，仅在状态变化时通知，结束后停止查询。新增定时任务先暂停，合并和配置完成后的次日 09:00 核验通过才开启，EP、MX 均开启后另发一条。
       </div>
 
       ${acceptanceNotice}

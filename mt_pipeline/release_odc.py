@@ -9,6 +9,61 @@ from mt_pipeline.sql_risk import SqlItem, SqlReleasePlan, compute_next_schedule_
 from mt_pipeline.xxl_job import ENVS, SHANGHAI, FollowupError
 
 
+FAILED_STATUSES = {
+    "EXECUTION_FAILED": "执行失败", "REJECTED": "审批驳回", "CANCELLED": "已取消",
+    "CANCELED": "已取消", "EXPIRED": "已过期", "WAIT_FOR_EXECUTION_EXPIRED": "等待执行超时",
+    "TERMINATED": "已终止",
+}
+TERMINAL_STATUSES = set(FAILED_STATUSES) | {"EXECUTION_SUCCEEDED"}
+STATUS_LABELS = {
+    **FAILED_STATUSES, "CREATED": "已创建", "APPROVING": "审核中", "APPROVED": "已通过审核",
+    "WAIT_FOR_EXECUTION": "等待执行", "WAIT_FOR_CONFIRM": "等待人工确认", "EXECUTING": "执行中",
+    "EXECUTION_SUCCEEDED": "执行成功",
+}
+
+
+def status_label(status):
+    return STATUS_LABELS.get(status, status)
+
+
+def ticket_views(state):
+    return [dict(t, label=status_label(t["status"]), terminal=t["status"] in TERMINAL_STATUSES)
+            for t in state.get("tickets", [])]
+
+
+def ticket_notice_due(ticket):
+    return ticket.get("reported_status", ticket["status"]) != ticket["status"]
+
+
+def needs_ticket_poll(state):
+    # 刷新页面只更新观察值，终态也要等自动轮询把最后一次变化通知出去。
+    return any(t["status"] not in TERMINAL_STATUSES or (state.get("reply") == "已发送" and ticket_notice_due(t))
+               for t in state["tickets"])
+
+
+def refresh_tickets(co, state, now):
+    """分单查询，查不到时保留上次可信状态，不能把接口故障当成业务失败。"""
+    client = None
+    for ticket in state["tickets"]:
+        previous = ticket["status"]
+        if previous in TERMINAL_STATUSES:
+            continue
+        try:
+            client = client or co._odc_client_factory()
+            current = client.get_flow_instance(ticket["id"], zentao_id=state["zid"])
+        except Exception:
+            ticket["check_error"] = "本次未查到可信状态，稍后再查"
+            continue
+        # 首次读到创建/审核中只记基线。首次读到执行结果时仍然要通知。
+        if previous in {"已提交", "状态待核实"} and current["status"] in {"CREATED", "APPROVING"}:
+            previous = current["status"]
+        ticket.setdefault("reported_status", previous)
+        if current["status"] != ticket["status"]:
+            ticket.pop("notice", None)
+        ticket.update(current, checked_at=str(now))
+        ticket.pop("check_error", None)
+
+
 def approved_batch_plan(workspace, batch, query, schema):
     """人工确认替换的整批 DML 与只读核验附件成对锁定。只接受本地台账指定的文件。"""
     root = (Path(workspace) / "sql").resolve()

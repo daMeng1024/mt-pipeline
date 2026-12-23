@@ -1,17 +1,19 @@
-"""使用 dws 当前用户身份，仅向个人工作消息处理群发送上线和定时任务开启通知。"""
+"""由傻妞1号向个人工作消息处理群发送上线、工单和定时任务通知。"""
 from __future__ import annotations
 
+import json
 import re
-import uuid
+from pathlib import Path
 
+from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.product_qa import _run_dws, get_self_dingtalk_info
+from mt_pipeline.release_odc import FAILED_STATUSES, status_label
 from mt_pipeline.xxl_job import ENVS, ROUTES, WORK_GROUP, FollowupError, work_chat
 from mt_pipeline.zentao import parse_zentao_ref
 
 
 def _needs_manual_sql(state):
-    manual = {"EXECUTION_FAILED", "REJECTED", "CANCELED", "CANCELLED", "EXPIRED",
-              "WAIT_FOR_CONFIRM", "TERMINATED"}
+    manual = FAILED_STATUSES.keys() | {"WAIT_FOR_CONFIRM"}
     if state.get("odc_stage") == "waiting":
         return False
     return bool(state["pending"] and (not state["tickets"] or any(
@@ -121,6 +123,20 @@ def started_text(state, *, base_url=""):
     ])
 
 
+def ticket_text(state, ticket, previous, *, base_url=""):
+    kind, zid, url = parse_zentao_ref(str(state["zid"]), state.get("kind"), base_url=base_url)
+    status = ticket["status"]
+    icon = "✅" if status == "EXECUTION_SUCCEEDED" else "⚠️" if status in FAILED_STATUSES else "📋"
+    envs = next(("、".join(e.upper() for e in t["env_keys"]) for t in state.get("odc_tickets", [])
+                 if ticket["id"] in t["flow_instance_ids"]), "")
+    return "\n\n".join([
+        f"{icon} **ODC 工单{status_label(status)}**",
+        f"**{'缺陷' if kind == 'bug' else '任务'}：** [#{zid}]({url}) {_short_title(state)}".rstrip(),
+        f"**工单：** [#{ticket['id']}]({ticket['url']}) {envs}".rstrip(),
+        f"**状态：** {status_label(previous)} → {status_label(status)}",
+    ])
+
+
 class WorkChatUnavailable(FollowupError):
     """尚未调用发送接口，可在下一轮重新核验。"""
 
@@ -140,31 +156,41 @@ def _work_group(config, state):
     return group
 
 
-def send_work_message(config, state, event, title, text):
+def _work_robot(config):
+    # 与每日夸夸、记忆整理共用傻妞1号。paths.shaniu_config 属于个人测试群。
+    root = Path(config.paths.agent_root_dir or "/mnt/d/agent").expanduser()
+    try:
+        data = json.loads((root / "config/dingtalk/daily-review-webhook.json").read_text(encoding="utf-8-sig"))
+        token, secret = data["accessToken"].strip(), data["secret"].strip()
+        if token and secret and not token.lower().startswith("http"):
+            return token, secret
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    raise WorkChatUnavailable("傻妞1号配置不完整，本轮未发送")
+
+
+def send_work_message(config, state, title, text):
     tracked = state["mrs"] + state.get("extra_mrs", [])
     if not state.get("merged") or not state["mrs"] or not all(m.get("already_merged") for m in tracked):
         raise FollowupError("Master MR 尚未全部合并")
     try:
-        group = _work_group(config, state)
+        _work_group(config, state)
     except FollowupError as exc:
         raise WorkChatUnavailable(str(exc)) from None
     except Exception:
         raise WorkChatUnavailable(f"无法核实{WORK_GROUP}群，本轮未发送") from None
-    mrs = sorted(f"{m['project_path']}!{m['mr_iid']}" for m in tracked)
-    key = f"mt-release/{group}/{state['kind']}/{state['zid']}/{','.join(mrs)}/{event}"
-    dedup = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
-    out = _run_dws(config, ["chat", "message", "send", "--group", group, "--title", title,
-                            "--uuid", dedup, "--text", text])
-    if out.get("success") is False or out.get("result") is False or not out or out.get("dry_run"):
+    token, secret = _work_robot(config)
+    sent, _ = ShaniuNotifier.send_robot_markdown(token, secret, title, text)
+    if not sent:
         raise FollowupError(f"{WORK_GROUP}群通知未确认成功，请先检查群记录")
 
 
 def send_reply(config, state, *, started=False):
     if started and not jobs_started(state):
         raise FollowupError("未确认 EP、MX 定时任务均已开启")
-    event, label, render = ("start", "定时任务已开启", started_text) if started else ("merge", "Master 已合并", reply_text)
+    label, render = ("定时任务已开启", started_text) if started else ("Master 已合并", reply_text)
     title = f"{'Bug' if state.get('kind') == 'bug' else 'Task'} #{state['zid']} {label}"
-    send_work_message(config, state, event, title, render(state, base_url=config.paths.zentao_base_url))
+    send_work_message(config, state, title, render(state, base_url=config.paths.zentao_base_url))
 
 
 def jobs_started(state):

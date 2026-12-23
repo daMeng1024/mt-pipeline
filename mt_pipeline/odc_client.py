@@ -502,6 +502,18 @@ class OdcClient:
         )
         return f"{self.base_url}/#/task?taskId={flow_instance_id}&taskType={task_type}{org_qs}"
 
+    def get_flow_instance(self, flow_id: int, *, zentao_id: str) -> Dict[str, Any]:
+        """只读精确核验已登记的工单，返回通知需要的字段，避免保留工单内的 SQL 和人员资料。"""
+        self.ensure_login()
+        data = self._request_json("GET", f"/api/v2/flow/flowInstances/{int(flow_id)}").get("data") or {}
+        status = str(data.get("status") or "").strip().upper()
+        task_type = data.get("type")
+        if (str(data.get("id")) != str(flow_id) or task_type not in ("ASYNC", "MULTIPLE_ASYNC")
+                or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", status)
+                or not re.search(rf"(?<!\d){re.escape(str(zentao_id))}(?!\d)", str(data.get("description") or ""))):
+            raise OdcError("ODC 工单详情不完整或与本次上线不匹配")
+        return dict(id=int(flow_id), status=status, url=self.ticket_web_url(int(flow_id), task_type))
+
     def find_related_flow_instances(
         self, zentao_id: str, *, size: int = 30, strict: bool = False
     ) -> List[Dict[str, Any]]:

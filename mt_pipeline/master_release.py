@@ -41,7 +41,7 @@ from mt_pipeline.acceptance_policy import acceptance_mode
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
 from mt_pipeline.release_followup import ReleaseFollowups, plan_hashes
-from mt_pipeline.release_odc import approved_batch_plan
+from mt_pipeline.release_odc import approved_batch_plan, ticket_views
 from mt_pipeline.xxl_job import FollowupError
 from mt_pipeline.engines import run_engine
 from mt_pipeline.gates import run_build_and_test_gate
@@ -1580,6 +1580,7 @@ class MasterReleaseCoordinator:
                     hist[i] = dict(row, non_sql_todos=follow["todos"], mrs=follow["mrs"],
                                    pending_sql_count=follow["pending"], sql_count=follow["sql_count"],
                                    odc_tickets=follow.get("odc_tickets", row.get("odc_tickets", [])),
+                                   live_tickets=ticket_views(follow),
                                    odc_stage=follow.get("odc_stage"), execution_strategy=follow["strategy"],
                                    scheduled_time_str=follow.get("scheduled"),
                                    batch_rows=(follow.get("approved_batch") or {}).get("rows"),

@@ -68,7 +68,12 @@ class ShaniuNotifier:
     ) -> Tuple[bool, str]:
         """通过钉钉群自定义机器人 Webhook 发送 Markdown 消息（左侧机器人气泡，绝不自触发）。"""
         dc = self.config.dingtalk_control
-        url = _build_signed_webhook_url(dc.webhook_url, dc.webhook_secret)
+        return self.send_robot_markdown(dc.webhook_url, dc.webhook_secret, title, body)
+
+    @staticmethod
+    def send_robot_markdown(webhook_url: str, secret: str, title: str, body: str) -> Tuple[bool, str]:
+        """仅投递到指定的机器人。调用方决定是否允许其他通道。"""
+        url = _build_signed_webhook_url(webhook_url, secret)
         if not url:
             return False, "未配置 webhook_url"
         payload = json.dumps(
@@ -93,10 +98,9 @@ class ShaniuNotifier:
             data = json.loads(raw) if raw else {}
             if data.get("errcode") == 0:
                 return True, "群机器人消息已发送"
-            err = data.get("errmsg") or raw[:200]
-            return False, f"群机器人发送失败(errcode={data.get('errcode')}): {err}"
+            return False, "群机器人未确认发送成功"
         except Exception as exc:
-            return False, f"群机器人发送异常: {exc}"
+            return False, f"群机器人发送异常（{type(exc).__name__}）"
 
     def send_to_control_group(
         self,
