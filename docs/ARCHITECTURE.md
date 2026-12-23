@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TB
   subgraph UI["交互入口层（双端等效控制）"]
-    WEB["Web 控制台 (web/index.html + app.js + cron.js + memory.js)\n任务工作台 · 流转图 · 定时任务 · 记忆库 页签\nSSE 实时轨迹 · 双闸门审批 · 贴图回复"]
+    WEB["Web 控制台 (web/index.html + workbench.js + app.js + cron.js + memory.js)\n任务工作台 · 流转图 · 定时任务 · 记忆库 页签\nSSE 实时轨迹 · 双闸门审批 · 贴图回复"]
     READER["极简全文阅读页\nGET /api/tasks/{id}/docs/{kind}"]
     DT_GRP["钉钉专属控制群\n左侧自定义机器人 Webhook 回复\n右侧用户指令/引用/贴图"]
   end
@@ -203,7 +203,8 @@ sequenceDiagram
 | `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |
 | `mt_pipeline/cron_ai.py` | 定时任务单条 AI 助手：分析给建议（只读引擎 `cron_admin.ai`）→ 用户编辑计划与可改文件清单 → 后台执行（`cron_admin.ai_exec`，claude 工具白名单：只编辑已有文件 + 语法检查类命令）→ 校验 crontab 工作副本并经 `CronAdmin.apply` 安装 → 脚本/crontab diff、计划外变动提示、一键回滚；同一时间只允许一个执行任务；`/api/cron/ai*` 路由 |
 | `mt_pipeline/memory_web.py` | 本地记忆库看板页签（`memory_web.enabled` 控制显隐与路由挂载）：按需拉起本机 `mem web` 子进程并同源反代（`/api/memory/*`，自动改写 API 前缀与亮色嵌入样式，0 AI 额度），只读检测 Claude / AGY / Codex 记忆开关与 Hook 状态 |
-| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「📋 任务工作台 / 🚀 Master 上线 / 🗺️ 任务流程流转图 / ⏰ 定时任务 / 🧠 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；11 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
+| `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「任务工作台 / Master 上线 / 流程图 / 定时任务 / 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；11 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
+| `web/static/workbench.js` | 前台提交通过原生模态对话框防止重复操作，响应、异常或等待超时后解锁。后台读请求与启动时的额度同步不锁屏。提供刷新按钮反馈、详情加载占位、失败重试和窄屏队列切换 |
 | `web/static/release.js` | 任务工作台「11.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验/提单与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听与 ODC 连通状态巡检、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转 |
 | `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |
 | `web/static/memory.js` | 「🧠 记忆库」页签前端：展示 Claude / AGY / Codex 记忆开关与本地 Hook 状态徽标，并同源内嵌完整 `mem web` 看板 |

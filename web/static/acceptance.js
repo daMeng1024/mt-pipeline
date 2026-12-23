@@ -29,7 +29,7 @@ async function loadAcceptancePolicy(task) {
 }
 
 function acceptanceLabel(mode) {
-  return ({required: '本人必测', optional: '选测', unknown: '测试人待确认 · 选测', loading: '正在核对测试人'})[mode] || '';
+  return ({required: '本人必测', optional: '选测', unknown: '测试人待确认 · 选测', loading: '正在核对测试人', inactive: '历史记录'})[mode] || '';
 }
 
 function openAcceptance(taskId) {
@@ -83,19 +83,21 @@ function acceptanceCard(detail, run, history) {
   const current = run && report.startsWith(`# 测试环境验收 · 第 ${run.id} 次执行\n`);
   const shot = `acceptance-${run?.id}.png`;
   const running = task.is_running && run?.status === 'RUNNING';
-  const ready = mode !== 'inactive';
+  const ready = mode !== 'inactive' && mode !== 'loading';
   const showShot = !running && art.evidence_files?.includes(shot);
   return `<section class="section-card acceptance-card">
     <div class="row acceptance-head">
       <div>
         <h4>公共测试环境验收 <span class="status-badge ${mode === 'required' ? 'st-WAIT_PLAN_APPROVAL' : 'st-QUEUED'}">${esc(acceptanceLabel(mode))}</span></h4>
-        <div class="muted-sm">${!ready ? '当前任务无需验收。' : mode === 'required'
+        <div class="muted-sm">${mode === 'loading' ? '正在核对测试负责人…' : !ready ? '当前任务无需验收。'
+          : running ? '正在测试环境中逐项核对，请在下方查看实时画面。'
+          : review?.status === 'sent' ? '本轮已确认，重新验收需要再次确认报告。' : mode === 'required'
           ? '验收通过后需要你确认报告。确认后写入禅道并执行上线流程。'
           : '确认部署后可手动启动。验收不会自动触发上线。'}</div>
       </div>
       ${running
         ? `<button class="danger mini-btn" onclick="stopTask(${task.id})">中止验收</button>`
-        : `<button class="primary mini-btn" onclick="openAcceptance(${task.id})" ${!ready || task.is_running ? 'disabled' : ''}>${run ? '重新验收' : '开始验收'}</button>`}
+        : `<button class="${review?.status === 'sent' ? '' : 'primary'} mini-btn" onclick="openAcceptance(${task.id})" ${!ready || task.is_running ? 'disabled' : ''}>${run ? '重新验收' : '开始验收'}</button>`}
     </div>
     ${running ? `<div class="acceptance-live">
       <span class="pulse-dot"></span><strong id="acceptanceFeed">连接画面中</strong>
@@ -103,11 +105,11 @@ function acceptanceCard(detail, run, history) {
       <span id="liveSummaryText">${esc(live?.summary || run.summary || '正在启动浏览器')}</span>
     </div>
     <div class="acceptance-frame" id="acceptanceFrame" data-url="/api/tasks/${task.id}/acceptance/${run.id}/preview">
-      <span class="muted-sm">正在等待测试环境页面…</span>
+      <span class="muted-sm"><i class="busy-ring"></i> 正在等待测试环境页面…</span>
       <img alt="AI 正在操作的测试环境页面" hidden>
     </div>` : ''}
-    ${run ? history : ''}
     ${current && mode === 'required' && review ? confirmationPanel(detail, run) : ''}
+    ${run ? history : ''}
     <div class="${showShot && current ? 'acceptance-result' : ''}">
     ${showShot ? `<figure class="acceptance-frame"><figcaption>本轮结束画面 · #${run.id} · 点击放大</figcaption>
       <img src="/api/tasks/${task.id}/evidence/file?path=${esc(shot)}" alt="本轮验收截图" onclick="openImageLightbox(this.src, this.alt)">
@@ -124,7 +126,7 @@ function confirmationPanel(detail, run) {
   const record = runs.find(r => r.stage === 'acceptance_confirm' && r.id > run.id);
   const result = record ? `<span class="muted-sm">${esc(record.summary || '正在处理确认请求')}</span>` : '';
   if (review.status === 'sent') {
-    return `<div class="gate-jump-bar"><span>已确认报告，禅道备注已回读。 ${result}</span>
+    return `<div class="gate-jump-bar ${record?.status === 'FAILED' ? '' : 'note-verified'}"><span>报告已确认 · ${result || '禅道备注已回读'}</span>
       <button class="mini-btn" onclick="switchTab('release')">查看上线记录</button></div>`;
   }
   const retry = review.status === 'unverified';

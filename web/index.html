@@ -4,34 +4,36 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261222-4" />
+  <link rel="stylesheet" href="/static/style.css?v=20261222-6" />
 </head>
 <body>
   <header>
-    <div class="row" style="gap:16px;">
-      <h1>
-        mt-pipeline 研发自动化流水台
-        <span class="badge-ver">v0.4 · 11阶段流水线 · 流程图 · 硬门禁</span>
-      </h1>
-      <nav class="top-page-tabs" id="topPageTabs">
-        <button type="button" class="top-tab-btn active" data-page="workbench" onclick="switchMainPage('workbench')">📋 任务工作台</button>
-        <button type="button" class="top-tab-btn" id="tabBtnRelease" data-page="release" onclick="switchMainPage('release')">🚀 Master 上线</button>
-        <button type="button" class="top-tab-btn" data-page="flowmap" onclick="switchMainPage('flowmap')">🗺️ 任务流程流转图</button>
-        <button type="button" class="top-tab-btn" id="tabBtnCron" data-page="cron" onclick="switchMainPage('cron')">⏰ 定时任务</button>
-        <button type="button" class="top-tab-btn" id="tabBtnMemory" data-page="memory" style="display:none;" onclick="switchMainPage('memory')">🧠 记忆库</button>
-      </nav>
-    </div>
+    <h1 title="mt-pipeline 研发自动化流水台">
+      <svg class="brand-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="9" fill="#3977f9"/>
+        <path d="M8 22V10l8 8 8-8v12" stroke="white" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="16" cy="23" r="2" fill="#93e4ff"/>
+      </svg>
+      mt-pipeline
+    </h1>
+    <nav class="top-page-tabs" id="topPageTabs" aria-label="主导航">
+      <button type="button" class="top-tab-btn active" data-page="workbench" onclick="switchMainPage('workbench')">任务工作台</button>
+      <button type="button" class="top-tab-btn" id="tabBtnRelease" data-page="release" onclick="switchMainPage('release')">Master 上线</button>
+      <button type="button" class="top-tab-btn" data-page="flowmap" onclick="switchMainPage('flowmap')">流程图</button>
+      <button type="button" class="top-tab-btn" id="tabBtnCron" data-page="cron" onclick="switchMainPage('cron')">定时任务</button>
+      <button type="button" class="top-tab-btn" id="tabBtnMemory" data-page="memory" style="display:none;" onclick="switchMainPage('memory')">记忆库</button>
+    </nav>
     <div class="header-actions" id="headerActions">
-      <button class="warn" id="btnZentaoInbox" onclick="openInboxModal()">📥 禅道待办 <span class="inbox-badge" id="inboxBadge">-</span></button>
-      <button class="ghost" onclick="openGlobalEngineModal()" title="配置全局默认各阶段 AI 引擎、模型、思考强度与预算（即时热生效，不动 config.yaml）">⚙️ 全局引擎</button>
-      <button class="ghost" onclick="refreshAll()">刷新</button>
-      <button class="primary" onclick="openCreateModal()">+ 手工录单</button>
+      <button class="ghost" id="btnZentaoInbox" onclick="openInboxModal()">禅道待办 <span class="inbox-badge" id="inboxBadge">-</span></button>
+      <button class="ghost" onclick="refreshButton(this, openGlobalEngineModal)" title="配置全局默认引擎、模型和预算">全局引擎</button>
+      <button class="ghost" onclick="refreshButton(this, refreshAll)" aria-label="刷新工作台" title="刷新工作台">刷新</button>
+      <button class="primary" onclick="openCreateModal()">＋ <span class="desktop-word">手工</span>录单</button>
     </div>
   </header>
 
   <!-- AI 套餐额度：固定在标题栏下一行，所有页签可见（0 AI 额度，低频缓存） -->
   <div class="quota-strip" id="quotaOverviewSection">
-    <span class="quota-strip-label">AI 套餐额度</span>
+    <span class="quota-strip-label">AI 额度</span>
     <div class="overview-preview-strip" id="quotaPreviewStrip"></div>
     <span class="muted-sm" id="quotaMetaText" style="white-space:nowrap;">加载中...</span>
     <div class="quota-strip-actions">
@@ -62,7 +64,7 @@
         <div class="overview-preview-strip" id="repoPreviewStrip"></div>
       </div>
       <div class="row" style="flex-shrink:0;" onclick="event.stopPropagation()">
-        <button class="mini-btn" onclick="loadRepos()">刷新 git 状态</button>
+        <button class="mini-btn" onclick="refreshButton(this, loadRepos)">刷新仓库</button>
         <button class="mini-btn" id="btnToggleRepoOverview" onclick="toggleRepoOverview()">展开</button>
       </div>
     </div>
@@ -70,31 +72,38 @@
   </div>
 
   <div class="main-grid" id="workbenchGrid">
-    <div class="panel">
+    <div class="mobile-switch">
+      <button id="queueToggle" aria-expanded="false" aria-controls="queuePanel" onclick="showTaskQueue(this.getAttribute('aria-expanded') !== 'true')">任务队列</button>
+      <button onclick="refreshButton(this, refreshAll)">刷新</button>
+    </div>
+    <div class="panel" id="queuePanel">
       <div class="panel-head">
         <span>任务队列</span>
         <span class="muted-sm" id="taskCountText">0 条</span>
       </div>
+      <label class="task-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6"/></svg>
+        <input type="search" id="taskSearch" placeholder="搜索编号、标题或项目" aria-label="搜索任务" oninput="renderTaskList()" />
+      </label>
       <div class="filters" id="filterBar">
         <span class="chip active" data-filter="all" onclick="setFilter('all')">全部</span>
         <span class="chip" data-filter="wait" onclick="setFilter('wait')">待处理</span>
         <span class="chip" data-filter="running" onclick="setFilter('running')">运行中</span>
-        <span class="chip" data-filter="failed" onclick="setFilter('failed')">中断失败</span>
+        <span class="chip" data-filter="failed" onclick="setFilter('failed')">失败</span>
         <span class="chip" data-filter="delivered" onclick="setFilter('delivered')">已交付</span>
       </div>
-      <div class="task-list" id="taskList"></div>
+      <div class="task-list" id="taskList" aria-busy="true">
+        <div class="loading-lines" role="status" aria-label="正在读取队列"><i></i><i></i><i></i><i></i></div>
+      </div>
     </div>
 
-    <div class="panel">
+    <div class="panel" id="detailPanel">
       <div class="panel-head">
         <span id="detailHeaderTitle" class="detail-header-title">任务详情与审批工作区</span>
         <div class="row" id="detailHeaderActions"></div>
       </div>
-      <div class="detail-body" id="detailBody">
-        <div class="empty-state">
-          <div class="empty-title">还没有选中任务</div>
-          <div>点击右上角「+ 录入禅道任务」或从上方仓库卡片点「用此仓录单」启动流水线。</div>
-        </div>
+      <div class="detail-body" id="detailBody" aria-busy="true">
+        <div class="loading-lines" role="status" aria-label="工作台加载中"><i></i><i></i><i></i></div>
       </div>
     </div>
   </div>
@@ -257,7 +266,7 @@
       <div class="modal-head">
         <span>独立仓库池实时状态</span>
         <div class="row">
-          <button onclick="loadRepos()">刷新 git 状态</button>
+          <button onclick="refreshButton(this, loadRepos)">刷新仓库</button>
           <button onclick="closeModal('repoModal')">关闭</button>
         </div>
       </div>
@@ -468,12 +477,22 @@
     <img id="imgLightboxImg" src="" alt="" onclick="event.stopPropagation()" />
   </div>
 
-  <div class="toast" id="toast"></div>
+  <template id="detailSkeleton">
+    <div class="loading-lines" role="status" aria-label="任务详情加载中"><i></i><i></i><i></i><i></i><i></i></div>
+  </template>
+  <dialog id="submitDialog" aria-labelledby="submitTitle" aria-describedby="submitElapsed">
+    <div class="submit-content">
+      <span class="busy-ring" aria-hidden="true"></span>
+      <div><strong id="submitTitle"></strong><p id="submitElapsed"></p></div>
+    </div>
+  </dialog>
+  <div class="toast" id="toast" role="status"></div>
 
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/acceptance.js?v=20261222-5"></script>
+  <script src="/static/workbench.js?v=20261222-6"></script>
+  <script src="/static/acceptance.js?v=20261222-6"></script>
   <script src="/static/app.js?v=20261222-4"></script>
   <script src="/static/release.js?v=20261222-4"></script>
   <script src="/static/cron.js?v=20261216-5"></script>

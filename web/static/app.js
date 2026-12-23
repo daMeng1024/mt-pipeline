@@ -358,7 +358,15 @@ function fmtElapsed(sec) {
   return `${m}:${r}`;
 }
 
-async function api(url, opts = {}) {
+function api(url, {background = false, ...opts} = {}) {
+  const send = () => requestData(url, opts);
+  if (background || /^(GET|HEAD)$/i.test(opts.method || 'GET')) return send();
+  // 限制浏览器等待时间，不重试也不停止已受理的后台任务。
+  if (!opts.signal && AbortSignal.timeout) opts.signal = AbortSignal.timeout(600000);
+  return withSubmission(url, opts, send);
+}
+
+async function requestData(url, opts) {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
@@ -694,10 +702,11 @@ function renderQuotaOverview() {
   const ttl = Number(data.cache_ttl_sec || 0);
   const ttlText = ttl === 0 ? '仅手动' : `${Math.round(ttl / 60)} 分钟缓存`;
   const sourceText = data.from_cache ? '命中缓存' : '实时刷新';
-  meta.textContent = data.fetched_at
+  meta.title = data.fetched_at
     ? `上次刷新 ${data.fetched_at} · ${sourceText} · ${ttlText}`
     : `0 AI 额度 · ${ttlText}`;
 
+  meta.textContent = data.fetched_at ? `更新于 ${String(data.fetched_at).slice(-8)}` : ttlText;
   const providers = data.providers || [];
   if (!providers.length) {
     strip.innerHTML = '<span class="muted-sm">暂未配置额度提供商</span>';
@@ -774,11 +783,13 @@ async function loadRepos() {
   renderRepoOverview();
   renderRepoModalBody();
   renderRepoSlotOptions();
+  if (state.tasks.some(t => t.repo_slot && t.extra_context?.released_repo_slots?.length)) renderTaskList();
 }
 
 async function loadTasks() {
   const data = await api('/api/tasks');
   state.tasks = data.tasks || [];
+  document.getElementById('taskList').removeAttribute('aria-busy');
   const runCnt = state.tasks.filter(t => t.is_running).length;
   const waitCnt = state.tasks.filter(t => WAIT_STATUSES.includes(t.status)).length;
   const doneCnt = state.tasks.filter(t => t.status === 'DELIVERED').length;
@@ -905,6 +916,7 @@ function renderRepoOverview() {
 
 function toggleKpiFilter(f) {
   setFilter(state.filter === f ? 'all' : f);
+  if (matchMedia('(max-width: 900px)').matches) showTaskQueue(true);
 }
 
 function setFilter(f) {
@@ -919,7 +931,10 @@ function setFilter(f) {
 }
 
 function renderTaskList() {
+  const query = document.getElementById('taskSearch').value.trim().toLowerCase();
   const list = state.tasks.filter(t => {
+    if (query && ![`#${t.zentao_id}`, t.title, t.project, ...(t.extra_context?.target_projects || [])]
+      .some(value => String(value || '').toLowerCase().includes(query))) return false;
     if (state.filter === 'wait') return WAIT_STATUSES.includes(t.status);
     if (state.filter === 'running') return t.is_running || RUN_STATUSES.includes(t.status);
     if (state.filter === 'failed') return t.status === 'FAILED';
@@ -933,27 +948,18 @@ function renderTaskList() {
     return;
   }
   container.innerHTML = list.map(t => {
-    const tTargets = (Array.isArray(t.extra_context?.target_projects) && t.extra_context.target_projects.length)
-      ? t.extra_context.target_projects
-      : [t.project];
-    const tBound = Array.isArray(t.extra_context?.bound_repos) ? t.extra_context.bound_repos : [];
-    const projBadge = tTargets.map(p => esc(p)).join(' + ');
-    const slotBadge = tBound.length > 1
-      ? tBound.map(b => esc(b.repo_slot)).join(', ')
-      : (t.repo_slot ? esc(t.repo_slot) : '');
     return `
-    <div class="task-item ${t.id === state.selectedTaskId ? 'active' : ''}" onclick="selectTask(${t.id})">
+    <button type="button" class="task-item ${t.id === state.selectedTaskId ? 'active' : ''}" aria-current="${t.id === state.selectedTaskId}" onclick="selectTask(${t.id})">
       <div class="task-item-top">
         <span style="font-family:var(--mono);font-size:12px;color:var(--muted);">#${esc(t.zentao_id)} · ${esc(t.item_type)}</span>
         <span class="status-badge ${taskStatusBadgeClass(t)}">${t.is_running ? '● ' : ''}${esc(taskStatusLabel(t))}</span>
       </div>
       <div class="task-title">${esc(t.title)}</div>
       <div class="task-meta">
-        <span>${projBadge}</span>
-        ${slotBadge ? `<span>${slotBadge}</span>` : ''}
+        <span>${esc(taskRepoLabel(t, state.repos))}</span>
         ${t.total_cost_usd > 0 ? `<span>$${Number(t.total_cost_usd).toFixed(3)}</span>` : ''}
       </div>
-    </div>
+    </button>
   `;
   }).join('');
 }
@@ -994,10 +1000,12 @@ function defaultStageForTask(task, liveStage) {
   return 'analyze';
 }
 
+let detailRequest = 0;
 async function reloadSelectedDetail(preserveTab = true) {
   if (!state.selectedTaskId) return;
+  const request = ++detailRequest;
   const detail = await api(`/api/tasks/${state.selectedTaskId}`);
-  if (state.selectedTaskId !== detail.task.id) return;
+  if (request !== detailRequest || state.selectedTaskId !== detail.task.id) return;
   state.selectedDetail = detail;
   loadAcceptancePolicy(detail.task);
   if (detail.live_progress) {
@@ -1032,10 +1040,16 @@ async function reloadSelectedDetail(preserveTab = true) {
   }
 }
 
+let selectionRequest = 0;
 async function selectTask(taskId, preserveTab = false) {
-  const switching = state.selectedTaskId !== taskId;
+  showTaskQueue(false);
+  const switching = state.selectedTaskId !== taskId || !state.selectedDetail;
+  const selection = ++selectionRequest;
   state.selectedTaskId = taskId;
   if (switching) {
+    closeSSE();
+    state.selectedDetail = null;
+    showDetailLoading();
     stopLiveVisualTimers();
     state.userPinnedTab = false;
     state.reqEditMode = false;
@@ -1077,8 +1091,17 @@ async function selectTask(taskId, preserveTab = false) {
   }
   location.hash = `task-${taskId}`;
   renderTaskList();
-  await reloadSelectedDetail(preserveTab);
-  if (switching) {
+  try {
+    await reloadSelectedDetail(preserveTab);
+  } catch (error) {
+    if (selection !== selectionRequest) return;
+    if (!state.selectedDetail) showDetailError();
+    else toast('刷新任务失败。' + error.message);
+    return;
+  } finally {
+    if (selection === selectionRequest) document.getElementById('detailBody').removeAttribute('aria-busy');
+  }
+  if (switching && selection === selectionRequest && state.selectedDetail?.task.id === taskId) {
     const db = document.getElementById('detailBody');
     if (db) db.scrollTop = 0;
     openSSE(taskId);
@@ -1150,8 +1173,8 @@ function renderDetail() {
   const keepMoreOpen = state.lastHeaderTaskId === t.id && Boolean(document.querySelector('#detailHeaderActions details.more-menu[open]'));
   state.lastHeaderTaskId = t.id;
   document.getElementById('detailHeaderActions').innerHTML = `
-    ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="直接对当前分支代码提修改意见，改完走构建/自测/审查停在闸门 B（绝不自动 push）" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
-    <button type="button" class="mini-btn icon-btn" title="刷新当前任务详情和测试人" onclick="acceptancePolicy = null; reloadSelectedDetail(true)">⟳</button>
+    ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="直接对当前分支代码提修改意见，改完走构建/自测/审查停在闸门 B（绝不自动 push）" onclick="openCodeFeedbackModal(${t.id})">提意见改代码</button>` : ''}
+    <button type="button" class="mini-btn icon-btn" aria-label="刷新当前任务" title="刷新当前任务详情和测试人" onclick="acceptancePolicy = null; refreshButton(this, () => reloadSelectedDetail(true))">⟳</button>
     <details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
       <summary class="mini-btn">⋯ 更多</summary>
       <div class="more-menu-list">
@@ -1173,22 +1196,23 @@ function renderDetail() {
         let cls = stepClass(t, s.key, runs);
         if (s.key === 'acceptance' && d.acceptance_confirmation?.status !== 'sent' && mode === 'required' && (!cls || cls === 'done')) cls = 'wait';
         const selCls = activeStage === s.key ? ' selected' : '';
-        const label = s.key === 'acceptance' && mode === 'required' ? '10.验收(必测)' : s.label;
-        const stepLbl = cls === 'done' ? `✓${label}` : label;
-        return `<div class="step-box ${cls}${selCls}" onclick="switchTab('${esc(s.key)}')" title="${esc('点击查看「' + s.label + '」做了什么 · ' + s.short)}">
+        const [number, name] = s.label.split('.');
+        const stepLbl = s.key === 'acceptance' && mode === 'required' ? '验收·必测' : name;
+        return `<button type="button" class="step-box ${cls}${selCls}" aria-label="${esc(s.label)}" aria-pressed="${Boolean(selCls)}" onclick="switchTab('${esc(s.key)}')" title="${esc('点击查看「' + s.label + '」做了什么 · ' + s.short)}">
+           <span class="step-no">${esc(number)}</span>
            <span class="step-label">${esc(stepLbl)}</span>
            <div class="step-tip">
              <div class="step-tip-title">${esc(s.label)}（<code>${esc(s.key)}</code>）· 点击查看本节点</div>
              <div>${esc(s.desc)}</div>
              <div class="step-tip-tag">${esc(s.mode)}</div>
            </div>
-         </div>`;
+         </button>`;
       }).join('')}</div>
       <button type="button" class="step-logs-btn ${activeStage === 'flow' ? 'selected' : ''}" onclick="switchTab('flow')" title="查看本任务在 11 阶段双闸门全链路中的实时流转位置与回炉闭环图">
-        🗺️ 流转图
+        流转图
       </button>
       <button type="button" class="step-logs-btn ${activeStage === 'logs' ? 'selected' : ''}" onclick="switchTab('logs')" title="查看全流程阶段执行记录与审计事件流">
-        📜 轨迹 (${runs.length})
+        轨迹 (${runs.length})
       </button>
     </div>
   `;
@@ -1236,8 +1260,8 @@ function renderDetail() {
       <span title="${esc(costTip)}" style="cursor:help;${budgetWarn ? 'color:var(--danger);font-weight:600;' : ''}">费用 ${esc(costText)}</span>
       ${(activeTakeoverCmd || t.workspace_dir) ? `
         <span class="meta-line-actions">
-          ${activeTakeoverCmd ? `<button type="button" class="mini-btn" data-copy="${esc(activeTakeoverCmd)}" onclick="copyText(this.dataset.copy, '已复制终端接管命令')" title="${esc('终端无缝接管' + (takeoverStageLabel ? '（' + takeoverStageLabel + '）' : '') + '：' + activeTakeoverCmd)}">⌨ 接管命令</button>` : ''}
-          ${t.workspace_dir ? `<button type="button" class="mini-btn" data-copy="${esc(t.workspace_dir)}" onclick="copyText(this.dataset.copy, '已复制产物目录')" title="${esc('产物目录（点击复制）：' + t.workspace_dir)}">📁 产物目录</button>` : ''}
+          ${activeTakeoverCmd ? `<button type="button" class="mini-btn" data-copy="${esc(activeTakeoverCmd)}" onclick="copyText(this.dataset.copy, '已复制终端接管命令')" title="${esc('终端无缝接管' + (takeoverStageLabel ? '（' + takeoverStageLabel + '）' : '') + '：' + activeTakeoverCmd)}">接管命令</button>` : ''}
+          ${t.workspace_dir ? `<button type="button" class="mini-btn" data-copy="${esc(t.workspace_dir)}" onclick="copyText(this.dataset.copy, '已复制产物目录')" title="${esc('产物目录（点击复制）：' + t.workspace_dir)}">产物目录</button>` : ''}
         </span>` : ''}
     </div>
   `;
@@ -1904,7 +1928,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           <h4 style="margin:0;">7. 独立代码审查与需求覆盖核对（docs/code-review.md）</h4>
           <div class="row" style="gap:6px;">
             ${revDone ? nodeBadge(rRev) : ''}
-            ${canCodeFeedback ? `<button type="button" class="mini-btn warn" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
+            ${canCodeFeedback ? `<button type="button" class="mini-btn warn" onclick="openCodeFeedbackModal(${t.id})">提意见改代码</button>` : ''}
             ${art.review_report_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/review" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
           </div>
         </div>
@@ -2021,7 +2045,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         </div>` : ''}
         <div class="row" style="flex-wrap:wrap;gap:8px;">
           <button onclick="saveDraft(${t.id})">仅保存草稿修改</button>
-          <button class="warn" onclick="openCodeFeedbackModal(${t.id})" ${t.is_running?'disabled':''}>✍️ 提意见改代码</button>
+          <button class="warn" onclick="openCodeFeedbackModal(${t.id})" ${t.is_running?'disabled':''}>提意见改代码</button>
           <button onclick="approveMr(${t.id}, true)" ${t.is_running?'disabled':''}>再跑一次 Dry-Run 预检</button>
           <button class="success" onclick="approveMr(${t.id}, false)" ${t.is_running?'disabled':''}>✓ 确认批准并执行 mr-create.sh 交付</button>
         </div>
@@ -2086,7 +2110,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
           <h4 style="margin:0;">9. mr-create.sh 正式交付回读结果</h4>
           <div class="row" style="gap:6px;">
-            ${canCodeFeedback ? `<button type="button" class="mini-btn warn" onclick="openCodeFeedbackModal(${t.id})">✍️ 提意见改代码</button>` : ''}
+            ${canCodeFeedback ? `<button type="button" class="mini-btn warn" onclick="openCodeFeedbackModal(${t.id})">提意见改代码</button>` : ''}
             ${deliveredBadge}
           </div>
         </div>
@@ -6280,7 +6304,7 @@ function openCodeFeedbackModal(taskId) {
   const t = state.selectedDetail?.task;
   const titleEl = document.getElementById('codeFeedbackModalTitle');
   if (titleEl) {
-    titleEl.textContent = t ? `✍️ 提意见改代码 · #${t.zentao_id}` : `✍️ 提意见改代码 · 任务 #${taskId}`;
+    titleEl.textContent = t ? `提意见改代码 · #${t.zentao_id}` : `提意见改代码 · 任务 #${taskId}`;
   }
   const hintBox = document.getElementById('codeFeedbackHintBox');
   if (hintBox) {
@@ -6506,7 +6530,7 @@ async function refreshAll() {
   await Promise.all([loadTasks(), loadRepos()]);
   loadZentaoInbox(true).catch(() => {});
   loadQuotas(false).catch(() => {});
-  if (state.selectedTaskId) {
+  if (state.selectedTaskId && state.selectedDetail) {
     await reloadSelectedDetail(true);
   }
 }
@@ -6521,13 +6545,14 @@ async function boot() {
       const curTtl = Number(state.health?.quotas?.cache_ttl_sec ?? 600);
       if (!Number.isNaN(ttlNum) && ttlNum !== curTtl) {
         await api('/api/quotas/config', {
-          method: 'POST',
+          method: 'POST', background: true,
           body: JSON.stringify({ cache_ttl_sec: ttlNum }),
         }).catch(() => {});
       }
     }
   } catch (_) {}
-  await Promise.all([loadTasks(), loadRepos()]);
+  loadRepos().catch(() => toast('仓库状态获取失败，可点击刷新仓库重试'));
+  await loadTasks();
   // 静默拉取指派给我的禅道待办计数和 AI 套餐额度，不阻塞首屏
   loadZentaoInbox(false).catch(() => {});
   loadQuotas(false).catch(() => {});
@@ -6595,7 +6620,20 @@ async function boot() {
     await selectTask(Number(m[1]));
   } else if (state.tasks.length) {
     await selectTask(state.tasks[0].id);
+  } else {
+    document.getElementById('detailHeaderTitle').textContent = '任务详情';
+    document.getElementById('detailBody').removeAttribute('aria-busy');
+    document.getElementById('detailBody').innerHTML = '<div class="empty-state">暂无任务，点击「手工录单」开始。</div>';
   }
 }
 
-boot().catch(e => alert('初始化失败：' + e.message));
+showDetailLoading();
+boot().catch(() => {
+  const list = document.getElementById('taskList');
+  list.removeAttribute('aria-busy');
+  list.textContent = '任务队列暂时不可用';
+  const detail = document.getElementById('detailBody');
+  detail.removeAttribute('aria-busy');
+  document.getElementById('detailHeaderTitle').textContent = '工作台加载失败';
+  detail.innerHTML = '<div class="empty-state" role="alert">无法连接控制台，请检查服务后 <button onclick="location.reload()">重新加载</button></div>';
+});
