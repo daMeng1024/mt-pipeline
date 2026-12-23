@@ -68,7 +68,9 @@ def test_build_engine_commands(tmp_path: Path) -> None:
     assert c1.cmd[:5] == ["claude", "-p", "hello", "--output-format", "stream-json"]
     assert "--verbose" in c1.cmd
     assert "--permission-mode" in c1.cmd and "plan" in c1.cmd
-    assert "--allowedTools" in c1.cmd
+    read_tools = c1.cmd[c1.cmd.index("--allowedTools") + 1].split(",")
+    assert "Bash(codegraph *)" in read_tools
+    assert [tool for tool in read_tools if tool.startswith("mcp__")] == ["mcp__codegraph__*"]
     assert "--add-dir" in c1.cmd and str(ws_dir) in c1.cmd
 
     # claude 写阶段 -> acceptEdits + 完整 Bash/Edit/Write 放行
@@ -79,7 +81,7 @@ def test_build_engine_commands(tmp_path: Path) -> None:
         add_dirs=[ws_dir],
     )
     assert "acceptEdits" in c1w.cmd
-    assert "Read,Edit,Write,Glob,Grep,Bash,mcp__*" in c1w.cmd
+    assert c1w.cmd[c1w.cmd.index("--allowedTools") + 1] == "Read,Edit,Write,Glob,Grep,Bash,mcp__codegraph__*"
 
     # agy 关键约束：带 --dangerously-skip-permissions、--output-format stream-json、--print 在最后
     c2 = build_engine_command(
@@ -101,6 +103,16 @@ def test_build_engine_commands(tmp_path: Path) -> None:
     assert c3.cmd[:2] == ["codex", "exec"]
     assert "workspace-write" in c3.cmd
     assert c3.cmd[-1] == "-" and "fix bug" not in c3.cmd and "--json" in c3.cmd
+
+
+def test_claude_custom_allowed_tools_stay_restricted(tmp_path: Path) -> None:
+    for readonly in (True, False):
+        command = build_engine_command(
+            StageEngineConfig(engine="claude", readonly=readonly, allowed_tools="Read,Glob,Grep"),
+            prompt="check",
+            cwd=tmp_path,
+        )
+        assert command.cmd[command.cmd.index("--allowedTools") + 1] == "Read,Glob,Grep"
 
 
 def test_parse_stream_line() -> None:

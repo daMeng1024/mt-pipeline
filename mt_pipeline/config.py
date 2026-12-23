@@ -9,12 +9,13 @@ from typing import Dict, List, Optional
 import yaml
 from pydantic import BaseModel, Field
 
+# Claude 的 --allowedTools 要求 MCP 通配符指定服务名，跨服务的 mcp__* 会被忽略。
 DEFAULT_CLAUDE_READONLY_TOOLS = (
     "Read,Glob,Grep,"
     "Bash(git *),Bash(codegraph *),Bash(python3 *),Bash(python *),Bash(ls *),Bash(cat *),Bash(head *),Bash(tail *),Bash(wc *),"
-    "mcp__*"
+    "mcp__codegraph__*"
 )
-DEFAULT_CLAUDE_WRITE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash,mcp__*"
+DEFAULT_CLAUDE_WRITE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash,mcp__codegraph__*"
 # 定时任务 AI 执行：只能编辑已有文件（无 Write）+ 无副作用的检查命令
 DEFAULT_CRON_EXEC_TOOLS = (
     "Read,Edit,Glob,Grep,"
