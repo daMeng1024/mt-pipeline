@@ -1,4 +1,4 @@
-"""上线后的生产核验、暂停建单、到点启用与个人群通知。与提单 / MR 写入路径隔离。"""
+"""合并核验、个人群通知、ODC 防重提单与定时任务启停。不修改 MR。"""
 from __future__ import annotations
 
 import copy
@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mt_pipeline.release_reply import WorkChatUnavailable, jobs_started, send_reply, send_work_message, sql_summary
 from mt_pipeline.release_deployment import verify_handler, verify_registration
+from mt_pipeline.release_odc import approved_batch_plan, submission_plan, submit_after_merge
 from mt_pipeline.sql_risk import build_sql_release_plan, make_ep_mysql_query_runner, remaining_release_todos
 from mt_pipeline.workspace import stamp_markdown_updated_at
 from mt_pipeline.xxl_job import ENVS, ROUTES, SHANGHAI, TIME, FollowupError, XxlAdmin, parse_job
@@ -36,6 +37,8 @@ def ticket_list(rel):
 
 def summary(s):
     result = [sql_summary(s)]
+    if s.get("approved_batch"):
+        result.append(f"定稿附件 · {s['approved_batch']['rows']} 条，按整批核验")
     spec = s["spec"]
     if spec.get("blocked"):
         result.append(spec["blocked"])
@@ -102,12 +105,18 @@ class ReleaseFollowups:
 
     def _new(self, task, rel):
         todos = rel.get("non_sql_todos") or []
+        # 只有新版本的正式上线记录授权自动提单，重启不追补历史待执行/已取消工单。
+        deferred = rel.get("defer_odc") and rel["pending_sql_count"]
+        tickets = ticket_list(rel)
+        if deferred:
+            tickets = [t for t in tickets if t["status"] != "EXECUTION_SUCCEEDED"]
         return dict(tid=task["id"], zid=str(task["zentao_id"]), kind=task["item_type"],
                     title=task["title"], mrs=rel.get("mrs") or [], source=rel.get("trigger_source", ""),
                     strategy=rel.get("execution_strategy"), scheduled=rel.get("scheduled_time_str"),
                     sql_count=rel["sql_count"], pending=rel["pending_sql_count"], sql_types=[],
                     hashes=rel.get("sql_hashes"), high_risk=rel.get("high_risk", False),
-                    original_todos=todos, tickets=ticket_list(rel), spec=parse_job(todos), jobs={},
+                    original_todos=todos, tickets=tickets, spec=parse_job(todos), jobs={},
+                    odc_stage=("existing" if tickets else "waiting") if deferred else "",
                     reply="", notify_on_merge=False, error="", auto_at="", configured=False, origin={}, todos=todos)
 
     def _publish(self, s, task, action):
@@ -116,14 +125,19 @@ class ReleaseFollowups:
                                              managed_job=s["spec"].get("source", "") if s["configured"] else "")
         self._save(s)
         view = {k: s.get(k) for k in ("spec", "jobs", "configured", "auto_at", "cancelled",
-                                     "checked_at", "reply", "start_reply", "error", "tickets", "started_at", "merged")}
+                                     "checked_at", "reply", "start_reply", "error", "tickets", "started_at", "merged", "odc_stage")}
+        view["batch_rows"] = (s.get("approved_batch") or {}).get("rows")
         view["summary"] = summary(s)
-        view["can_reply"] = bool(s.get("merged") and not s["reply"] and (not s["spec"] or s["configured"]))
+        view["can_reply"] = bool(s.get("merged") and not s["reply"])
 
         def update(extra):
             rel = extra["master_release"]
             rel.update(pending_sql_count=s["pending"], non_sql_todos=s["todos"],
                        updated_at=s["checked_at"], followup=view, mrs=s["mrs"])
+            if s.get("odc_stage"):
+                rel.update(odc_stage=s["odc_stage"], sql_count=s["sql_count"], sql_hashes=s["hashes"],
+                           execution_strategy=s["strategy"], scheduled_time_str=s.get("scheduled"),
+                           high_risk=s["high_risk"], odc_tickets=s.get("odc_tickets", []))
             if s.get("merged") and not s["pending"]:
                 rel["phase"] = "merged"
         self.co.db.mutate_extra_context(s["tid"], update)
@@ -148,10 +162,14 @@ class ReleaseFollowups:
         if s["sql_count"]:
             if plan is None:
                 _, ws = self.co._find_local_task_and_workspace(s["zid"], s["kind"])
-                _, note = self.co._collect_zentao_delivery_note(item_type=s["kind"], zentao_id=s["zid"],
-                                                               ws_dir=ws, author_names=["mengtian", "孟田"])
-                plan = build_sql_release_plan(zentao_note_text=note, sql_pending_dir=ws / "sql/pending" if ws else None,
-                                              prod_query=query, default_schema=self.co.config.master_release.default_schema)
+                cfg = self.co.config.master_release
+                if s.get("approved_batch"):
+                    plan = approved_batch_plan(ws, s["approved_batch"], query, cfg.default_schema)
+                else:
+                    _, note = self.co._collect_zentao_delivery_note(item_type=s["kind"], zentao_id=s["zid"],
+                                                                   ws_dir=ws, author_names=["mengtian", "孟田"])
+                    plan = build_sql_release_plan(zentao_note_text=note, sql_pending_dir=ws / "sql/pending" if ws else None,
+                                                  prod_query=query, default_schema=cfg.default_schema)
             hashes = plan_hashes(self.co, s["zid"], plan)
             if not s["hashes"]:
                 # 旧台账没有完整指纹，必须与提交记录及其 ODC 工单号双重匹配。
@@ -177,6 +195,7 @@ class ReleaseFollowups:
                     elif tk["status"] != "EXECUTION_SUCCEEDED":
                         tk["status"] = "状态待核实"
         self._verify_mrs(s, task)
+        return plan
 
     def _verify_mrs(self, s, task):
         # 保留原上线清单用于核对任务归属。后补 MR 单独记录，即使被关闭也不能当成已合并。
@@ -202,7 +221,7 @@ class ReleaseFollowups:
         if not s["mrs"] or not all(m["already_merged"] for m in tracked.values()):
             return
         # 最终只读核验覆盖同单其他提交人。提单、转正和指派仍只操作本人 MR。
-        if not s["reply"] or (s["configured"] and not s.get("start_reply")):
+        if not s["reply"] or s.get("odc_stage") == "waiting" or (s["configured"] and not s.get("start_reply")):
             opened, _ = self.co._discover_target_master_mrs(
                 s["zid"], local_task=task, author_username="", opened_only=True)
             for project, mr in opened:
@@ -234,16 +253,29 @@ class ReleaseFollowups:
                 s["jobs"][env] = api.create_paused()
                 self._save(s)
         s["configured"] = True
-        if not s.get("cancelled"):
-            s["auto_at"] = str((self.clock() + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0))
         self._save(s)
+
+    def _after_merge(self, s, plan, action):
+        if not s.get("merged"):
+            return
+        if s["configured"] and not s.get("cancelled") and not s.get("started_at") and not s.get("auto_at"):
+            # 未合并时仅暂停建单。跨天合并不能在核验通过当天就自动启用。
+            s["auto_at"] = str((self.clock() + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0))
+            self._save(s)
+        submit = action in ("release", "tick") and s.get("odc_stage") == "waiting"
+        if submit:
+            plan = submission_plan(self.co, s, plan, self.clock())
+        if self._waiting_for_notice(s):
+            self._reply(s)
+        if submit and s.get("reply") == "已发送":
+            submit_after_merge(self.co, s, plan, self._save, self.clock())
 
     def _switch(self, s, query, running, *, deployed=False):
         if not s["configured"]:
             raise FollowupError("请先完成 EP、MX 暂停配置")
         clients = self._clients(s, query)
         if running:
-            if not s.get("merged") or s["pending"] or any(
+            if not s.get("merged") or s["pending"] or s.get("odc_stage") in ("waiting", "submitting") or any(
                     t["status"] != "EXECUTION_SUCCEEDED" for t in s["tickets"]):
                 raise FollowupError("Master 未全部合并或 SQL / ODC 未全部核实，暂不开启")
             if not all(api.online() for api in clients.values()):
@@ -288,7 +320,7 @@ class ReleaseFollowups:
                                       f"#{s['zid']} {s['spec']['name']} {env.upper()} #{job['id']} 首次运行失败，请检查调度日志。")
 
     def _reply(self, s, *, started=False):
-        if not s.get("merged") or (s["spec"] and not s["configured"]):
+        if not s.get("merged"):
             return
         field = "start_reply" if started else "reply"
         if s.get(field) or (started and not jobs_started(s)):
@@ -310,8 +342,7 @@ class ReleaseFollowups:
 
     @staticmethod
     def _waiting_for_notice(s):
-        return bool(s.get("notify_on_merge") and s["mrs"] and not s["reply"]
-                    and (not s["spec"] or s["configured"]))
+        return bool(s.get("notify_on_merge") and s["mrs"] and not s["reply"])
 
     def run(self, tid, action, *, name="", daily="", route="", deployed=False, origin=None, plan=None):
         """调用者持有 coordinator._exec_lock。refresh 只读外部系统，不回复、不提单。"""
@@ -342,6 +373,8 @@ class ReleaseFollowups:
             spec.update(time=daily, name=name.strip(), route=route)
         if action in ("release", "configure", "reply", "start"):
             s["notify_on_merge"] = True
+        if action == "release":
+            self._save(s)
         query = self.query()
         previous = s.get("error")
         check_error = False
@@ -356,20 +389,17 @@ class ReleaseFollowups:
                   and s.get("start_reply") != "" and not self._waiting_for_notice(s)):
                 self._inspect(s, query, check_first=True)
             else:
-                self._verify(s, query, plan, task=task)
+                plan = self._verify(s, query, plan, task=task)
                 starting = action == "start" or (action == "tick" and due)
-                if starting:
-                    if self._waiting_for_notice(s):
-                        self._reply(s)
-                    self._switch(s, query, True, deployed=action == "start" and deployed)
-                elif action in ("release", "configure") and spec and not s["configured"]:
+                if action in ("release", "configure") and spec and not s["configured"]:
                     if not spec.get("blocked") and spec.get("time") and spec.get("name"):
                         self._configure(s, query)
-                elif s.get("jobs"):
+                elif not starting and s.get("jobs"):
                     self._inspect(s, query, check_first=action == "tick")
                 if action != "refresh":
-                    if not starting and self._waiting_for_notice(s):
-                        self._reply(s)
+                    self._after_merge(s, plan, action)
+                    if starting:
+                        self._switch(s, query, True, deployed=action == "start" and deployed)
                     if s.get("start_reply") == "" and not self._waiting_for_notice(s):
                         self._reply(s, started=True)
         except Exception as exc:
@@ -388,11 +418,11 @@ class ReleaseFollowups:
         return view
 
     def track_external(self, entry, plan, origin):
-        """未在流水台录单的 MR 只跟踪合并和通知，不创建或启停任务。"""
+        """外部 MR 跟踪合并、通知与已登记的 ODC 提单，不创建或启停定时任务。"""
         tid = f"external/{entry['item_type']}/{entry['zentao_id']}"
         prior = self._get(tid)
         keys = {(m["project_path"], m["mr_iid"]) for m in entry["mrs"]}
-        if not keys or (prior and keys == {(m["project_path"], m["mr_iid"]) for m in prior["mrs"]}):
+        if not keys or (prior and keys <= {(m["project_path"], m["mr_iid"]) for m in prior["mrs"]}):
             return
         task = dict(id=tid, **entry)
         rel = dict(copy.deepcopy(entry), pending_sql_count=sum(not i.is_fully_executed for i in plan.items),
@@ -405,10 +435,10 @@ class ReleaseFollowups:
     def _check_external(self, s, plan=None):
         s["error"] = ""
         try:
-            self._verify(s, self.query(), plan)
-            self._reply(s)
+            plan = self._verify(s, self.query(), plan)
+            self._after_merge(s, plan, "tick")
         except Exception as exc:
-            s["error"] = f"外部 MR 上线核验失败（{type(exc).__name__}）"
+            s["error"] = str(exc) if isinstance(exc, FollowupError) else f"外部 MR 上线核验失败（{type(exc).__name__}）"
         s["poll_at"] = str(self.clock() + timedelta(minutes=5))
         self._save(s)
 
@@ -419,14 +449,15 @@ class ReleaseFollowups:
         for tid in keys:
             with self.co._exec_lock:
                 s = self._get(tid)
+                waiting = self._waiting_for_notice(s) or s.get("odc_stage") == "waiting"
                 if tid.startswith("external/"):
-                    if now >= s.get("poll_at", "") and self._waiting_for_notice(s):
+                    if now >= s.get("poll_at", "") and (waiting or s.get("pending") and s.get("odc_stage") == "submitted"):
                         self._check_external(s)
                     continue
                 due = bool(s.get("auto_at") and now >= s["auto_at"])
                 first = s.get("started_at") and any(
                     job["running"] and job.get("first") not in ("成功", "失败") for job in s["jobs"].values())
-                notify = self._waiting_for_notice(s) or (s.get("start_reply") == "" and jobs_started(s))
+                notify = waiting or (s.get("start_reply") == "" and jobs_started(s))
                 if now >= s.get("poll_at", "") and (due or first or s["pending"] or notify):
                     try:
                         self.run(int(tid), "tick")

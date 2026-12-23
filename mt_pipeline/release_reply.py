@@ -12,6 +12,8 @@ from mt_pipeline.zentao import parse_zentao_ref
 def _needs_manual_sql(state):
     manual = {"EXECUTION_FAILED", "REJECTED", "CANCELED", "CANCELLED", "EXPIRED",
               "WAIT_FOR_CONFIRM", "TERMINATED"}
+    if state.get("odc_stage") == "waiting":
+        return False
     return bool(state["pending"] and (not state["tickets"] or any(
         t.get("status") in manual for t in state["tickets"])))
 
@@ -29,6 +31,16 @@ def _sql_fields(state):
         if success and auto:
             return [("变更", f"{label} 已自动执行，{envs} 已全部生效（评估不影响业务）")]
         return [("变更", f"{label} 已在 {envs} 全部生效")]
+    if state.get("odc_stage") == "waiting":
+        change = f"{label} 待提交 ODC 工单"
+        if state.get("approved_batch"):
+            change += f"（{state['approved_batch']['rows']} 条）"
+        execution = "审核通过后立即执行" if state["strategy"] == "AUTO" else "按合并后的排期执行"
+        if state.get("merged") and state["strategy"] == "TIMER" and state.get("scheduled"):
+            execution = f"审核通过后定于 {state['scheduled']} 执行"
+        return [("变更", change), ("处理", ("通知后提单，" if state.get("merged") else "合并后提单，") + execution)]
+    if state.get("odc_stage") == "submitting":
+        return [("变更", f"{label} 工单提交结果待核实"), ("处理", "请核对 ODC，未自动重复提单")]
     if not tickets:
         return [("变更", f"{label} 尚未核实生效"), ("处理", "需要人工确认")]
     if _needs_manual_sql(state):
@@ -76,6 +88,8 @@ def reply_text(state, *, base_url=""):
             heading = "⚠️ **上线变更需要人工处理**" + ("（代码已合并至 master）" if state.get("merged") else "")
         fields.extend(_sql_fields(state))
     job = state.get("spec")
+    if job and not state.get("configured"):
+        fields.append(("调度", "待确认定时任务配置，尚未开启"))
     if job and state.get("configured"):
         running = [e for e in ENVS if state["jobs"][e]["running"]]
         if len(running) == len(ENVS):

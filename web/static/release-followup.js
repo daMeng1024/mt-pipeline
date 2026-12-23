@@ -13,7 +13,7 @@ function releaseFollowupHtml(t, rel) {
   if (ready && rows.some(([, j]) => !j.running)) buttons.push(btn('start', '一键开启 EP / MX'));
   if (ready && rows.some(([, j]) => j.running)) buttons.push(btn('pause', '暂停 EP / MX'));
   if (state.auto_at) buttons.push(btn('cancel', '取消自动开启'));
-  if (state.merged && state.can_reply && !state.reply && (!state.spec?.handler || ready) && !state.spec?.blocked) {
+  if (state.merged && state.can_reply && !state.reply) {
     buttons.push(btn('reply', '通知个人工作消息处理'));
   }
   const task = spec.handler ? `
@@ -49,7 +49,7 @@ async function runReleaseFollowup(id, action, button) {
     req.daily = document.getElementById('jobTime-' + id).value;
     req.route = document.getElementById('jobRoute-' + id).value;
     if (!req.name || !req.daily) return alert('请先填写任务名称和每天的执行时间。');
-    if (!confirm(`确认 EP 和 MX 每天 ${req.daily} 执行「${req.name}」？\n先建为暂停，次日 09:00 核验通过后开启。全部 Master MR 合并后仅通知「个人工作消息处理」，两边开启后另发一条。`)) return;
+    if (!confirm(`确认 EP 和 MX 每天 ${req.daily} 执行「${req.name}」？\n先建为暂停。全部 Master MR 合并且配置完成后的次日 09:00 核验通过后开启。合并和两边开启后分别通知「个人工作消息处理」。`)) return;
   } else if (action === 'start') {
     if (!confirm('请确认 EP 和 MX 均已部署此处理器。确认后仍会核验 Master、SQL、工单和执行器，开启后按计划运行，不立即触发。')) return;
     req.deployed = true;

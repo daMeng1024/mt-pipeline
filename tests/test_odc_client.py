@@ -238,6 +238,7 @@ def test_odc_client_login_resolve_db_and_submit_tickets() -> None:
         assert len(res_multi) == 1
         assert recorded_flows[2]["taskType"] == "MULTIPLE_ASYNC"
         assert recorded_flows[2]["parameters"]["orderedDatabaseIds"] == [[101, 102]]
+        assert all(flow["parameters"]["generateRollbackPlan"] is True for flow in recorded_flows)
     finally:
         server.shutdown()
 
@@ -255,3 +256,20 @@ def test_odc_resolve_database_rejects_ambiguous_candidates() -> None:
             keywords=["亿品"],
             cached_databases=ambiguous,
         )
+
+
+def test_before_create_checks_later_pages_and_fails_closed(monkeypatch):
+    client = OdcClient(base_url="https://example.test", username="test", password="test")
+    monkeypatch.setattr(client, "ensure_login", lambda: None)
+
+    def get(_method, _path, *, params):
+        n = params["page"]
+        return {"data": {"page": dict(number=n, totalElements=2, totalPages=2),
+                         "contents": [dict(id=n, status="APPROVING", description=f"任务 #{18904 + n}")]}}
+
+    monkeypatch.setattr(client, "_request_json", get)
+    assert client.find_related_flow_instances("18906") == []
+    assert [r["id"] for r in client.find_related_flow_instances("18906", strict=True)] == [2]
+    monkeypatch.setattr(client, "_request_json", lambda *_a, **_k: {"data": {}})
+    with pytest.raises(OdcError, match="不完整"):
+        client.find_related_flow_instances("18906", strict=True)

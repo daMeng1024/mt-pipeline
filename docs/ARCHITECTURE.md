@@ -106,7 +106,7 @@ flowchart LR
 
   GB -->|"批准交付"| S8["9. DELIVER\n执行 mr-create.sh\npush + 建 dev/master MR + 写禅道"]
   S8 -.->|"已部署后手动启动"| SA["10. ACCEPTANCE\n内嵌实时画面 · 截图与报告"]
-  S8 -->|"通知或手动触发，本人必测须确认报告并核实禅道备注"| S9["11. RELEASE\n生产库只读核验提 ODC 工单\nMaster MR 去 Draft 指派组长"]
+  S8 -->|"通知或手动触发，本人必测须确认报告并核实禅道备注"| S9["11. RELEASE\n核验生产 SQL 并转正 Master MR\n全部合并后通知并按需提 ODC"]
   SA -.->|"仅本人必测，人工确认报告并回读禅道备注"| S9
   S9 --> DONE(["DELIVERED 已上线"])
 
@@ -174,7 +174,7 @@ sequenceDiagram
 1. **主进程（`uvicorn mt_pipeline.app:app`）**：提供 HTTP API、静态控制台、极简阅读页与 SSE 推流。
 2. **4 个后台 0 额度轮询守护线程**（随 FastAPI 启动，日常空跑 0 AI 额度）：
    - `mt-dingtalk-control-poller`：每 15 秒轮询钉钉控制群新消息并路由指令；
-   - `mt-master-release-poller`：每 30 秒轮询钉钉「订单组代码提交通知群」测试 `@本人` 的提 master 通知，自动完成冲突自愈、生产 SQL 风险分级提 ODC 工单与 Master MR 去 Draft 指派组长；
+   - `mt-master-release-poller`：每 30 秒轮询钉钉「订单组代码提交通知群」测试 `@本人` 的提 master 通知，自动完成冲突自愈、生产 SQL 风险分级与 Master MR 去 Draft 指派组长。全部合并后通知并按需提 ODC 工单。
    - `mt-product-qa-poller`：每 5 分钟轮询产品专项群/私聊回复并自动吸收；
    - `mt-mr-watch-poller` 每 5 分钟按仓库轮询评审意见。交付后按 `bound_repos` 中各自的分支登记 MR，旧任务在轮询时补查缺失仓库。`mr_watch.checked_slots` 记录查询成功的仓库槽位，避免将查询失败当作没有 MR。
      MR 以 `project_path + iid` 区分，评论携带所属项目和槽位，核实与修复轮次按任务汇总。闸门 B 仅自动回复本次交付仓库的评论，并使用对应提交号。全部仓库查询成功且 MR 均已合并或关闭后，才允许自动回收干净槽位。
@@ -214,13 +214,14 @@ sequenceDiagram
 | `mt_pipeline/mr_deliver.py` | 工作区新增行尾空白自动清理与 `git diff --check` 预检、`mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
 | `mt_pipeline/sql_risk.py` | 生产上线 SQL 提取（禅道【相关SQL】+ `sql/pending/` 防测试造数/回退注释污染，区分亿品 `ep` / 梦旋 `mx`）、非 SQL 人工待办提取（定时任务/授权/配置），以及语法 + `ep-mysql-search` 生产表真实行数风险分级（立即执行 `AUTO` vs 晚上 22:00 定时 `TIMER`） |
 | `mt_pipeline/odc_client.py` | OceanBase Developer Center（ODC 4.4.x）纯标准库客户端：SPKI 公钥解析与 RSA PKCS#1 v1.5 密码加密、XSRF 会话管理、生产库自动发现、单库(`ASYNC`)/多库(`MULTIPLE_ASYNC`)工单提交与 `--check` CLI 只读自检 |
-| `mt_pipeline/master_release.py` | 轮询提交通知群，识别提 master 消息。负责跨仓 MR 检索、冲突处理、ODC 防重提单、Master MR 转正及报告留存。自动监听和网页触发均不向源群或控制群推送进度 |
-| `mt_pipeline/release_followup.py`、`web/static/release-followup.js` | 「11.上线」正式执行后的回读与操作共用 `POST /api/tasks/{id}/release-followup`。以原 SQL 指纹、工单 ID 和 MR 核验，刷新任务、台账和 `docs/master-release.md`。原执行日志留在轨迹。每五分钟复查尚未通知的合并记录，包括无 SQL、无定时任务的记录。发送前逐仓只读复核已知 Master MR 和同单其他提交人后补的 MR，关闭或查询失败不视为合并。转正、指派仍只操作本人 MR。外部单仅跟踪通知。轮询器从 `master_release.state_file` 恢复排期及两次发送状态 |
+| `mt_pipeline/master_release.py` | 轮询提交通知群，识别提 master 消息。负责跨仓 MR 检索、冲突处理、SQL 预检、Master MR 转正及报告留存。自动监听和网页触发均不向源群或控制群推送进度 |
+| `mt_pipeline/release_odc.py` | 只处理正式登记的待提单批次。全部 Master MR 合并、个人群通知成功后复用已确认的执行策略，定时时间按提单时刻重算。按库核验 SQL 指纹和历史工单，提交前落盘，结果不明时不自动重试。单库和多库请求均默认生成回滚备份 SQL。人工替换整批 DML 时仅使用本地台账指定的 DML 与只读核验附件，逐个校验文件摘要。 |
+| `mt_pipeline/release_followup.py`、`web/static/release-followup.js` | 「11.上线」正式执行后的回读与操作共用 `POST /api/tasks/{id}/release-followup`。以原 SQL 指纹、工单 ID 和 MR 核验，刷新任务、台账和 `docs/master-release.md`。原执行日志留在轨迹。每五分钟复查尚未通知的合并记录，包括无 SQL、无定时任务的记录。发送前逐仓只读复核已知 Master MR 和同单其他提交人后补的 MR，关闭或查询失败不视为合并。转正、指派仍只操作本人 MR。外部单跟踪通知和已登记的 ODC 提单，不操作定时任务。轮询器从 `master_release.state_file` 恢复排期及两次发送状态 |
 | `mt_pipeline/delivery_jobs.py` | 正式交付成功后，使用交付备注及本轮 trade_cloud 的 dev MR 核实新增 Handler、分支和分片能力。公共测试执行器与 `mttest` 共用 test 账号，按执行器和 Handler 串行查重，已有任务不改。新建任务始终暂停，结果写入交付回读、轨迹和交付通知。单个执行器失败不阻断另一个或重跑交付。 |
-| `mt_pipeline/xxl_job.py`、`mt_pipeline/release_deployment.py` | 仅自动配置明确新增的每日空参数任务。调度中心登录读取公共 Agent 目录的 XXL-JOB 配置。新建时从工作区根目录下的 `ongoing/xxl-job/chooseChat.json` 读取「个人工作消息处理」的 `result.chatId`，群配置无效时不新建。建单后回读邮箱、群和暂停状态。仅 EP / MX 参与次日北京时间 09:00 的开启检查，包括合并、SQL、工单、执行器心跳及两边注册日志。未通过保持暂停，五分钟后重查。人工确认部署可替代注册日志，其余检查仍执行。只启停，不立即触发。首跑失败通知「个人工作消息处理」。 |
+| `mt_pipeline/xxl_job.py`、`mt_pipeline/release_deployment.py` | 仅自动配置明确新增的每日空参数任务。调度中心登录读取公共 Agent 目录的 XXL-JOB 配置。新建时从工作区根目录下的 `ongoing/xxl-job/chooseChat.json` 读取「个人工作消息处理」的 `result.chatId`，群配置无效时不新建。建单后回读邮箱、群和暂停状态。全部合并并完成暂停配置后，EP / MX 于次日北京时间 09:00 进行开启检查，包括合并、SQL、工单、执行器心跳及两边注册日志。未通过保持暂停，五分钟后重查。人工确认部署可替代注册日志，其余检查仍执行。只启停，不立即触发。首跑失败通知「个人工作消息处理」。 |
 | `mt_pipeline/release_reply.py` | 使用当前账号，只向「个人工作消息处理」发送 Markdown。校验 `chooseChat.json` 的 `openConversationId` 与实时群名，核验失败不发送。合并通知与 EP、MX 均开启后的通知独立防重，发送前持久化，结果不明时不重发。旧版已发待合并进度的任务继续等待实际合并，已合并历史记录不重放 |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
-| `mt_pipeline/acceptance_confirmation.py` | `POST /api/tasks/{id}/acceptance/confirm` 校验最新真实通过的执行 ID、报告摘要和人工确认。只给本人必测任务提供确认入口。使用任务互斥和上线锁，`acceptance_confirm` 记录执行状态。发送前后用 `ACCEPTANCE_NOTE` 事件持久化 `unverified` / `sent`，保存报告与附件摘要，调用 `acceptance_zentao.py` 发送。结果不明时只核实已有备注和附件，兼容旧版纯文本回读。按现有策略处理 ODC 后才转正并指派 `wupy`，不合并 MR |
+| `mt_pipeline/acceptance_confirmation.py` | `POST /api/tasks/{id}/acceptance/confirm` 校验最新真实通过的执行 ID、报告摘要和人工确认。只给本人必测任务提供确认入口。使用任务互斥和上线锁，`acceptance_confirm` 记录执行状态。发送前后用 `ACCEPTANCE_NOTE` 事件持久化 `unverified` / `sent`，保存报告与附件摘要，调用 `acceptance_zentao.py` 发送。结果不明时只核实已有备注和附件，兼容旧版纯文本回读。核验生产 SQL 后转正并指派 `wupy`，不合并 MR。全部合并后按需提 ODC |
 | `mt_pipeline/acceptance_zentao.py` | 独立进程复用配置的禅道 API 脚本登录并上传本轮脱敏 Markdown 快照。仅模板生成富文本，报告文本转义。验收确认回读备注并按禅道文件编号下载，SHA-256 与预览一致才允许上线 |
 | `mt_pipeline/acceptance_policy.py` | `GET /api/tasks/{id}/acceptance/policy` 只读匹配项目表任务号和测试人员 ID。本人必测，其他人从「更多」选测，缺失或查询失败标记待确认。正式上线在 `MasterReleaseCoordinator` 统一重新核对，取最近编码、交付或验收记录，最新为真实引擎验收成功、人工确认且禅道已回读才满足必测条件。只读预检、已上线任务和无本地任务的外部单号不受影响 |
 | `mt_pipeline/acceptance.py`、`acceptance_login.cjs`、`acceptance_preview.cjs`、`web/static/acceptance.js` | 独立「10.验收」。确认部署后，`POST /api/tasks/{id}/acceptance` 使用自测引擎、预算、任务锁和中止机制启动无头 Chrome。Playwright 仅在临时目录保留最近一帧，`GET /api/tasks/{id}/acceptance/{run_id}/preview` 按任务和执行轮次展示画面。结束后关闭会话并清理预览，截图和报告在原处查看。验收保留交付状态，不触发上线 |

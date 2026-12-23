@@ -503,7 +503,7 @@ class OdcClient:
         return f"{self.base_url}/#/task?taskId={flow_instance_id}&taskType={task_type}{org_qs}"
 
     def find_related_flow_instances(
-        self, zentao_id: str, *, size: int = 30
+        self, zentao_id: str, *, size: int = 30, strict: bool = False
     ) -> List[Dict[str, Any]]:
         """只读检索当前用户在 ODC 中创建的与该禅道单号关联的历史/在途变更工单。"""
         zid = str(zentao_id or "").strip()
@@ -514,22 +514,39 @@ class OdcClient:
         seen_ids: set[int] = set()
         matched: List[Dict[str, Any]] = []
         for ttype in ("MULTIPLE_ASYNC", "ASYNC"):
-            try:
-                resp = self._request_json(
-                    "GET",
-                    "/api/v2/flow/flowInstances/",
-                    params={
-                        "page": 1,
-                        "size": size,
-                        "taskType": ttype,
-                        "createdByCurrentUser": "true",
-                        "approveByCurrentUser": "false",
-                        "containsAll": "false",
-                    },
-                )
-            except Exception:
-                continue
-            contents = ((resp.get("data") or {}).get("contents")) or []
+            page = 1
+            contents = []
+            while True:
+                try:
+                    resp = self._request_json(
+                        "GET", "/api/v2/flow/flowInstances/",
+                        params={
+                            "page": page, "size": max(size, 100) if strict else size,
+                            "taskType": ttype, "createdByCurrentUser": "true",
+                            "approveByCurrentUser": "false", "containsAll": "false",
+                        },
+                    )
+                except Exception:
+                    if strict:
+                        raise OdcError("ODC 工单查询失败，未创建工单") from None
+                    break
+                data = resp.get("data") or {}
+                rows = data.get("contents")
+                if not strict:
+                    contents = rows or []
+                    break
+                # 提单前必须翻完全部在途和历史记录，不能把空响应或第一页当作完整记录。
+                meta = data.get("page") or {}
+                if (not isinstance(rows, list) or meta.get("number") != page
+                        or not isinstance(meta.get("totalPages"), int)
+                        or any(not isinstance(r, dict) or not r.get("id") or not r.get("status") for r in rows)):
+                    raise OdcError("ODC 工单查询结果不完整，未创建工单")
+                contents.extend(rows)
+                if page >= meta["totalPages"]:
+                    if len({r["id"] for r in contents}) != meta.get("totalElements"):
+                        raise OdcError("ODC 工单列表发生变化，请重新核验")
+                    break
+                page += 1
             for item in contents:
                 if not isinstance(item, dict) or item.get("id") is None:
                     continue

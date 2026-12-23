@@ -181,6 +181,9 @@ class _FakeOdc:
     def __init__(self) -> None:
         self.submitted: List[Any] = []
 
+    def find_related_flow_instances(self, zid, *, strict=False):
+        return []
+
     def list_databases(self) -> List[Dict[str, Any]]:
         return [
             {"id": 101, "name": "trade_online", "dataSource": {"name": "亿品生产"}},
@@ -302,8 +305,11 @@ def _make_test_env(tmp_path: Path, slot_path: Optional[Path] = None) -> Tuple[Ap
     return cfg, db, RepoPoolManager(cfg, db)
 
 
-def test_release_submits_odc_idempotently_and_promotes_mr(tmp_path: Path) -> None:
+def test_release_promotes_mr_then_notifies_and_submits_odc_once(tmp_path: Path, monkeypatch) -> None:
     cfg, db, pool = _make_test_env(tmp_path)
+    cfg.master_release.enabled = True
+    order = []
+    monkeypatch.setattr("mt_pipeline.release_followup.send_reply", lambda *a, **kw: order.append("notice"))
     task_ws = Path(cfg.paths.agent_workspace_root) / "tasks" / "18813-自拍图" / "docs"
     task_ws.mkdir(parents=True)
     (task_ws / "zentao-note.txt").write_text(
@@ -337,10 +343,12 @@ def test_release_submits_odc_idempotently_and_promotes_mr(tmp_path: Path) -> Non
         zentao_fetcher=lambda *a, **k: {"task": {"name": "自拍图新增视频"}},
     )
 
+    fake_gl.mr_data["target_branch"] = "master"
+    coord.followups.query = lambda: (lambda *_: [])
     rep1 = coord.execute_release(zentao_id="18813", trigger_source="测试群通知")
     assert rep1.ok
     assert rep1.sql_plan.execution_strategy == "AUTO"
-    assert len(fake_odc.submitted) == 1
+    assert not fake_odc.submitted and not order
     assert len(fake_gl.update_calls) == 1
     assert fake_gl.update_calls[0] == {
         "title": "feat(#18813): 自拍图视频",
@@ -349,11 +357,18 @@ def test_release_submits_odc_idempotently_and_promotes_mr(tmp_path: Path) -> Non
     assert rep1.mrs[0].assignee_username == "wupy"
     assert "绑角色" in rep1.sql_plan.non_sql_todos[0]
 
-    # 第二次重跑：ODC 工单按指纹幂等跳过，绝不重复提单
-    rep2 = coord.execute_release(zentao_id="18813", trigger_source="重试")
-    assert rep2.ok
-    assert len(fake_odc.submitted) == 1
-    assert len(rep2.skipped_existing_odc) == 2
+    assert coord.execute_release(zentao_id="18813", trigger_source="重试").ok
+    assert not fake_odc.submitted and not order
+    fake_gl.mr_data["state"] = "merged"
+    coord._state = coord._load_state()
+    key = "external/task/18813"
+    coord._state["release_followups"][key]["poll_at"] = ""
+    coord.followups.tick()
+    assert order == ["notice"] and len(fake_odc.submitted) == 1
+    assert fake_odc.submitted[0][1]["generate_rollback_plan"] is True
+    assert coord.followups._get(key)["odc_stage"] == "submitted"
+    assert coord.execute_release(zentao_id="18813", trigger_source="重试").ok
+    assert len(fake_odc.submitted) == 1 and len(order) == 1
 
 
 def test_release_blocks_mr_un_draft_when_odc_credentials_missing(tmp_path: Path) -> None:
@@ -734,6 +749,7 @@ def test_confirm_acceptance_note_before_odc_and_mr(tmp_path, monkeypatch, odc_bl
     cfg.paths.zentao_api_script = str(tmp_path / "zentao_api.py")
     Path(cfg.paths.zentao_api_script).touch()
     cfg.master_release.project_assignees = {}
+    cfg.master_release.enabled = True
     cfg.odc.enabled = not odc_blocked
     app = create_app(cfg)
     ctx = app.state.ctx
@@ -812,10 +828,14 @@ def test_confirm_acceptance_note_before_odc_and_mr(tmp_path, monkeypatch, odc_bl
         assert client.post(path, json=payload).status_code == 409
         cfg.odc.enabled = True
         assert ctx.master_release.execute_release(zentao_id="19053").ok
-    assert order == ["note", "download", "odc", "mr"]
+    assert order == ["note", "download", "mr"]
     assert fake_gl.update_calls == [{"title": "feat(#19053): 验收", "assignee_ids": [16]}]
     assert client.get(f"/api/tasks/{tid}").json()["acceptance_confirmation"]["status"] == "sent"
     assert client.post(path, json=payload).status_code == 409
     assert ctx.master_release.execute_release(zentao_id="19053").ok
-    assert order.count("note") == 1
-    assert order.count("odc") == 1
+    assert order.count("note") == 1 and not fake_odc.submitted
+    monkeypatch.setattr("mt_pipeline.release_followup.send_reply", lambda *a, **kw: order.append("notice"))
+    ctx.master_release.followups.query = lambda: (lambda *_: [])
+    fake_gl.mr_data.update(state="merged", target_branch="master")
+    ctx.master_release.followups.run(tid, "tick")
+    assert order == ["note", "download", "mr", "notice", "odc"]

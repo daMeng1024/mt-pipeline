@@ -141,9 +141,9 @@ const STEPS = [
   {
     key: 'release',
     label: '11.上线',
-    short: '测试通过后 · 生产 SQL 核验提 ODC 工单 + Master MR 去 Draft 指派组长',
+    short: '测试通过后 · 核验 SQL 并转正 Master MR，全部合并后通知、提单',
     mode: '通知群 0 额度监听自动触发 · 支持只读预检与一键执行',
-    desc: '常驻监听订单组代码提交通知群测试 @你 提 master 消息（也可手动触发）：自动检查/合入最新 master 消解冲突、只读核验生产库 SQL 是否已执行并按表行数风险提 ODC 工单（立即 vs 22:00 定时）、将 Master MR 去 Draft 指派组长。',
+    desc: '监听订单组代码提交通知群的提 master 消息，也可手动触发。先处理冲突、核验生产 SQL 并转正 MR。全部合并后只通知「个人工作消息处理」，再按需提 ODC 工单。',
     canRetry: false,
   },
 ];
@@ -3792,7 +3792,7 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
     '  B_mr_triage -- "需问产品项" --> B_mr_pqa["钉钉问产品确认口径"]',
     '  B_mr_pqa --> B_mr_triage',
     '  B_mr_triage -- "合并修复待改项 (Fresh Context, 停闸门B)" --> S_implement',
-    `  S_deliver -- "测试通过 (@提master / 手动触发)" --> S_release["11.上线 (release)\\n生产SQL核验提ODC · Master去Draft指组长${stageStats('release')}"]`,
+    `  S_deliver -- "测试通过 (@提master / 手动触发)" --> S_release["11.上线 (release)\\n转正 Master MR · 全部合并后通知并按需提单${stageStats('release')}"]`,
     '',
     classLines,
   ].join('\n');
@@ -4792,11 +4792,11 @@ async function triggerMasterRelease(taskId, dryRun) {
   const strategyOverride = selEl ? selEl.value : '';
   if (!dryRun) {
     const stratTip = strategyOverride === 'AUTO'
-      ? '【强制立即执行 SQL】'
+      ? '【审核通过后立即执行 SQL】'
       : strategyOverride === 'TIMER'
         ? '【强制晚上 22:00 定时执行 SQL】'
         : '【自动按生产库核验与表行数判定立即 / 22:00 定时】';
-    if (!confirm(`确认执行 11.上线 自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• 生产 SQL & ODC 工单：${stratTip}\n• GitLab Master MR：去掉 Draft 并指派组长 wupy`)) {
+    if (!confirm(`确认执行 11.上线 自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• Master MR 去掉 Draft 并指派组长 wupy\n• 全部合并后通知个人群，再按需提交 ODC 工单 ${stratTip}`)) {
       return;
     }
   }
@@ -4804,7 +4804,7 @@ async function triggerMasterRelease(taskId, dryRun) {
   if (box) {
     box.style.display = 'block';
     box.style.borderColor = '#cbd5e1';
-    box.innerHTML = `<div class="hint">${dryRun ? '正在只读核验 Master MR、亿品/梦旋生产库 SQL 执行状态与 ODC 工单...' : '正在执行冲突检查、ODC 提单与 Master MR 转正...'}</div>`;
+    box.innerHTML = `<div class="hint">${dryRun ? '正在只读核验 Master MR、亿品/梦旋生产库 SQL 执行状态与 ODC 工单...' : '正在检查冲突、核验 SQL 并转正 Master MR...'}</div>`;
   }
   try {
     const res = await api(`/api/tasks/${taskId}/master-release`, {
@@ -5549,7 +5549,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
           ${triageNeedsSync ? `<button class="mini-btn" onclick="syncMrWatchTriage(${t.id})">同步解析核实结论</button>` : ''}
           <button class="mini-btn" ${t.is_running ? 'disabled' : ''} onclick="pollMrWatch(${t.id})">立即拉取评审评论</button>
           <button class="mini-btn" onclick="toggleMrWatch(${t.id}, ${mw?.enabled ? 'false' : 'true'})">${mw?.enabled ? '暂停监听' : '开启监听'}</button>
-          <button class="mini-btn" onclick="switchTab('release')" title="前往 11.上线 阶段核验生产 SQL、提 ODC 工单并转正 Master MR">前往 11.上线 →</button>
+          <button class="mini-btn" onclick="switchTab('release')" title="前往 11.上线 阶段核验生产 SQL、转正 Master MR，全部合并后通知并按需提单">前往 11.上线 →</button>
         </div>
       </h4>
       <div class="hint" style="margin-bottom:8px;">

@@ -124,10 +124,12 @@ def flow(tmp_path, monkeypatch):
 def test_recovery_approval_live_report_and_first_run(flow, tmp_path):
     f = flow
     events = f.co.event_bus.subscribe(f.tid)
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "opened"
     assert not f.run("release", origin=REF)["configured"]
     assert events.get_nowait() == {"event": "state", "data": {
         "task_id": f.tid, "current_stage": "release", "status": "DELIVERED"}}
     assert not f.issued and not f.sent
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "merged"
     view = f.configure()
     assert view["auto_at"] == "2026-12-24 09:00:00" and not any(j["running"] for j in f.jobs.values())
     assert len(f.sent) == 1
@@ -565,3 +567,118 @@ def test_old_client_cannot_forward_report_to_control_group(tmp_path):
         result = client.post(path, json={"notify_control_group": True})
         assert result.status_code == 200 and result.json()["markdown"]
     ctx.notifier.send_to_control_group.assert_not_called()
+
+
+@pytest.fixture
+def sql_flow(flow):
+    from tests.test_master_release import _FakeOdc
+
+    f = flow
+    f.client = _FakeOdc()
+    f.co._odc_client_factory = lambda: f.client
+    note = "【相关SQL】\nCREATE TABLE shipment_info (id bigint PRIMARY KEY);"
+    plan = build_sql_release_plan(zentao_note_text=note)
+    f.co._collect_zentao_delivery_note = Mock(return_value=("test", note))
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(
+        sql_count=1, pending_sql_count=1, execution_strategy="AUTO", defer_odc=True,
+        sql_hashes=follow.plan_hashes(f.co, "18980", plan), non_sql_todos=[]))
+    f.runner.query = lambda: lambda *_: []
+    return f
+
+
+def test_wait_every_repo_then_notify_and_order_once(sql_flow):
+    f = sql_flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"]["mrs"].append(
+        dict(project_path="root/app", mr_iid=1, web_url="https://example.test/app/1")))
+    opened = True
+    f.co.gitlab.get_mr_fresh.side_effect = lambda project, *_a, **_k: dict(
+        state="opened" if project == "root/app" and opened else "merged", target_branch="master")
+    assert f.run("release")["odc_stage"] == "waiting"
+    opened = False
+    assert f.run("refresh")["merged"]
+    assert not f.sent and not f.client.submitted
+    f.co._state = f.co._load_state()
+    f.now += timedelta(days=1)
+    f.runner.tick()
+    assert "通知后提单，审核通过后立即执行" in f.sent[0] and "已提交" not in f.sent[0]
+    assert f.runner._get(f.tid)["odc_stage"] == "submitted"
+    f.co._state = f.co._load_state()
+    f.now += timedelta(days=1)
+    f.runner.tick()
+    assert len(f.sent) == len(f.client.submitted) == 1
+    assert f.client.submitted[0][1]["generate_rollback_plan"] is True
+    assert not f.issued and not f.runner._get(f.tid)["auto_at"]
+
+
+def test_unknown_submission_persisted_before_request_and_never_replayed(sql_flow):
+    f = sql_flow
+
+    def timeout(*_a, **_k):
+        assert f.co._load_state()["release_followups"][str(f.tid)]["odc_stage"] == "submitting"
+        assert len(f.sent) == 1
+        raise TimeoutError
+
+    f.client.submit_sql_plan = Mock(side_effect=timeout)
+    view = f.run("release")
+    assert view["odc_stage"] == "submitting" and "未自动重复提单" in view["error"]
+    f.co._state = f.co._load_state()
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    f.run("release")
+    assert len(f.sent) == f.client.submit_sql_plan.call_count == 1
+
+
+def test_no_orders_before_notification_or_when_in_flight(sql_flow, monkeypatch):
+    f = sql_flow
+    monkeypatch.setattr(follow, "send_reply", Mock(side_effect=[release_reply.WorkChatUnavailable("群待确认"), None]))
+    assert f.run("release")["odc_stage"] == "waiting"
+    assert not f.client.submitted
+    lookup = Mock(return_value=[dict(id=8, status="APPROVING", url="url", in_flight=True)])
+    f.client.find_related_flow_instances = lookup
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    lookup.assert_called_once_with("18980", strict=True)
+    assert f.runner._get(f.tid)["odc_stage"] == "existing" and not f.client.submitted
+
+
+def test_legacy_and_already_effective_sql_do_not_submit(sql_flow):
+    f = sql_flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].pop("defer_odc"))
+    assert not f.run("release")["odc_stage"]
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert not f.client.submitted
+
+
+def test_recheck_executed_sql_before_order(sql_flow):
+    f = sql_flow
+    f.runner.query = lambda: lambda *_: [{"TABLE_NAME": "shipment_info"}]
+    assert f.run("release")["odc_stage"] == "verified"
+    assert not f.client.submitted and "全部生效" in f.sent[0]
+
+
+def test_timer_recomputed_relative_to_merge(sql_flow):
+    f = sql_flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(
+        execution_strategy="TIMER", scheduled_time_str="2026-12-23 22:00:00"))
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "opened"
+    f.run("release")
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "merged"
+    f.now = datetime(2026, 12, 24, 23)
+    f.runner.tick()
+    assert f.client.submitted[0][0].scheduled_time_str == "2026-12-25 22:00:00"
+    assert "2026-12-25 22:00" in f.sent[0]
+
+
+def test_job_waits_until_day_after_last_merge(flow):
+    f = flow
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "opened"
+    assert not f.configure()["auto_at"] and not f.sent
+    f.now += timedelta(days=1)
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "merged"
+    f.runner.tick()
+    assert f.runner._get(f.tid)["auto_at"] == "2026-12-25 09:00:00"
+    assert len(f.sent) == 1 and not any(j["running"] for j in f.jobs.values())
+    f.now = datetime(2026, 12, 25, 9)
+    f.runner.tick()
+    assert len(f.sent) == 2 and all(j["running"] for j in f.jobs.values())

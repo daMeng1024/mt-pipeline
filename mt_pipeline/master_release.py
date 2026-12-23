@@ -8,12 +8,12 @@
    - 第一级：校验落后提交数 < 190（避开 GitLab 200 commit hook）后尝试 `git merge -X ignore-space-at-eol origin/master`；
    - 第二级：若是 <= 5 个文件的轻量移位/相邻行冲突，调用受限预算 AI 引擎解冲突，并强制通过「无冲突标记 + 零越界改文件 + 全局构建锁编译单测硬门禁」校验后推送；
    - 第三级：任何一步无把握或编译未过，立即 `merge --abort` / `reset --hard` 还原干净现场，暂停提单并在上线报告中提示人工介入。
-4. 生产 SQL 提取与 ODC 提单：
+4. 生产 SQL 提取与 ODC 预检：
    - 提取禅道最新交付备注【相关SQL】与工作区 `sql/pending/`（剔除测试脚本与回退注释）；
-   - 按语法 + `ep-mysql-search` 只读查生产表行数判定 `AUTO`（立即执行）或 `TIMER`（22:00 定时），提交 ODC 工单并按 `(zentao_id, env, sql_hash)` 幂等防重；
-   - 若存在生产 SQL 但 ODC 凭据未配置或提单失败，保留 Master MR 为 Draft（防止组长先合代码导致线上缺表/缺列报错）并在上线报告中提示。
+   - 按语法 + `ep-mysql-search` 只读查生产表行数判定 `AUTO`（立即执行）或 `TIMER`（22:00 定时），登记定稿指纹；
+   - 待执行 SQL 未配置 ODC 或未启用上线轮询时保留 Draft。
 5. Master MR 去 Draft + 指派组长（`trade_cloud` / `trade-web` 指派 `wupy`）并回读校验。
-6. 全部 Master MR 合并后才向「个人工作消息处理」发送摘要，EP、MX 定时任务开启后单独通知。
+6. 全部 Master MR 合并后才向「个人工作消息处理」发送摘要，再按本次 SQL 指纹防重提单。EP、MX 定时任务开启后单独通知。
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from mt_pipeline.acceptance_policy import acceptance_mode
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
 from mt_pipeline.release_followup import ReleaseFollowups, plan_hashes
+from mt_pipeline.release_odc import approved_batch_plan
 from mt_pipeline.xxl_job import FollowupError
 from mt_pipeline.engines import run_engine
 from mt_pipeline.gates import run_build_and_test_gate
@@ -50,9 +51,7 @@ from mt_pipeline.multi_repo import get_task_bound_repos
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.odc_client import (
     OdcClient,
-    OdcError,
     OdcTicketResult,
-    ResolvedOdcDatabase,
 )
 from mt_pipeline.product_qa import _run_dws, get_self_dingtalk_info
 from mt_pipeline.repo_pool import RepoPoolError, RepoPoolManager, _run_git, inspect_repo
@@ -1322,7 +1321,7 @@ class MasterReleaseCoordinator:
         strategy_override: str = "",  # "" | "AUTO" | "TIMER"
         acceptance: Optional[Tuple[int, ConfirmAcceptanceRequest]] = None,
     ) -> MasterReleaseReport:
-        """执行完整的『冲突自愈 -> SQL 分级与 ODC 提单 -> Master MR 去 Draft 指派组长 -> 上线核验』流程。"""
+        """执行完整的『冲突自愈 -> SQL 预检 -> Master MR 转正 -> 合并后通知与 ODC 提单』流程。"""
         with self._exec_lock:
             if hasattr(self._prod_query, "clear_cache"):
                 self._prod_query.clear_cache()
@@ -1412,6 +1411,7 @@ class MasterReleaseCoordinator:
             "execution_strategy": report.sql_plan.execution_strategy,
             "scheduled_time_str": report.sql_plan.scheduled_time_str,
             "sql_hashes": plan_hashes(self, report.zentao_id, report.sql_plan),
+            "defer_odc": bool(report.ok and not dry_run and report.sql_plan.has_pending_sql),
             "high_risk": any(it.risk_level == "HIGH" for it in report.sql_plan.items if it.pending_envs),
             "sql_count": len(report.sql_plan.items),
             "pending_sql_count": sum(
@@ -1445,6 +1445,14 @@ class MasterReleaseCoordinator:
             ],
             "existing_odc_flows": list(report.existing_odc_flows),
         }
+
+        # 重复提 master 时 GitLab 只返回仍打开的 MR，不能因此丢掉先合并的仓库。
+        prior = self.followups._get(tid)
+        if prior and report.ok and not dry_run and prior["zid"] == report.zentao_id and prior["kind"] == report.item_type:
+            registered = {(m["project_path"], m["mr_iid"]) for m in prior["mrs"]}
+            current = {(m.project_path, m.mr_iid) for m in report.mrs}
+            if current < registered:
+                extra["master_release"]["mrs"] = prior["mrs"]
 
         update_kwargs: Dict[str, Any] = {"extra_context": extra}
         if (
@@ -1514,6 +1522,7 @@ class MasterReleaseCoordinator:
         )
         entry = {
             "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "defer_odc": bool(report.ok and report.sql_plan.has_pending_sql),
             "zentao_id": report.zentao_id,
             "item_type": report.item_type,
             "zentao_url": zt_url,
@@ -1569,7 +1578,11 @@ class MasterReleaseCoordinator:
                         and row.get("item_type") == follow["kind"]
                         and row.get("trigger_source") == follow["source"]):
                     hist[i] = dict(row, non_sql_todos=follow["todos"], mrs=follow["mrs"],
-                                   pending_sql_count=follow["pending"],
+                                   pending_sql_count=follow["pending"], sql_count=follow["sql_count"],
+                                   odc_tickets=follow.get("odc_tickets", row.get("odc_tickets", [])),
+                                   odc_stage=follow.get("odc_stage"), execution_strategy=follow["strategy"],
+                                   scheduled_time_str=follow.get("scheduled"),
+                                   batch_rows=(follow.get("approved_batch") or {}).get("rows"),
                                    job_name=follow["spec"].get("name") if follow["configured"] else "")
                     break
         promoted_zids = sorted(
@@ -1706,17 +1719,23 @@ class MasterReleaseCoordinator:
         )
 
         sql_pending_dir = (ws_dir / "sql" / "pending") if ws_dir else None
-        sql_plan = build_sql_release_plan(
-            zentao_note_text=note_text,
-            sql_pending_dir=sql_pending_dir,
-            trigger_message=trigger_message,
-            row_counter=self._row_counter,
-            prod_query=self._prod_query,
-            small_table_max_rows=self.config.master_release.small_table_max_rows,
-            schedule_hour=self.config.master_release.schedule_hour,
-            schedule_minute=self.config.master_release.schedule_minute,
-            default_schema=self.config.master_release.default_schema,
-        )
+        prior = self.followups._get(local_task["id"]) if local_task else {}
+        if prior.get("approved_batch") and prior["zid"] == zentao_id and prior["kind"] == item_type:
+            # 对已确认替换的批次，预检及重入均不得回退到历史备注或旧稿。
+            sql_plan = approved_batch_plan(ws_dir, prior["approved_batch"], self._prod_query,
+                                           self.config.master_release.default_schema)
+        else:
+            sql_plan = build_sql_release_plan(
+                zentao_note_text=note_text,
+                sql_pending_dir=sql_pending_dir,
+                trigger_message=trigger_message,
+                row_counter=self._row_counter,
+                prod_query=self._prod_query,
+                small_table_max_rows=self.config.master_release.small_table_max_rows,
+                schedule_hour=self.config.master_release.schedule_hour,
+                schedule_minute=self.config.master_release.schedule_minute,
+                default_schema=self.config.master_release.default_schema,
+            )
         if strategy_override in ("AUTO", "TIMER") and sql_plan.has_pending_sql:
             sql_plan.execution_strategy = strategy_override
             if strategy_override == "TIMER" and not sql_plan.scheduled_time_ms:
@@ -1860,132 +1879,20 @@ class MasterReleaseCoordinator:
                 )
             return report
 
-        # 3. 若有【尚未在生产执行】的 SQL，先提交 ODC 工单（若生产已全部执行或线上已有在途工单则自动跳过提单）
-        in_flight_flows = [f for f in report.existing_odc_flows if f.get("in_flight")]
+        # 3. 合并前只校验提单条件，不创建工单。正式上线记录才允许轮询器合并后提单。
         if sql_plan.has_pending_sql:
-            if in_flight_flows:
-                for f in in_flight_flows:
-                    report.skipped_existing_odc.append(
-                        f"ODC 线上已有在途工单 #{f['id']} ({f['status']})"
-                    )
-            else:
-                if not odc_cfg.enabled:
-                    report.blocked_reason = (
-                        f"检测到 {len(sql_plan.items)} 条待执行生产 SQL，但 config.yaml 中 odc.enabled=false；"
-                        "为防止先合代码漏执行 SQL，已暂停将 Master MR 去 Draft，请启用 ODC 配置或手工提完 SQL 后处理。"
-                    )
-                    return report
-                if not odc_cfg.username or not odc_cfg.password:
-                    report.blocked_reason = (
-                        f"检测到待执行生产 SQL，但尚未在 config.yaml 填写 odc.username / odc.password；"
-                        f"已保留 Master MR 为 Draft，请补全配置后在控制群发 `#{zentao_id} 提master`。"
-                    )
-                    return report
-
-                # 过滤本地台账已提交过的同指纹环境 SQL（防重试时重复提单）
-                with self._state_lock:
-                    submitted_map = dict(
-                        self._state.get("submitted_odc_fingerprints") or {}
-                    )
-
-                pending_envs: List[str] = []
-                for env_k in sql_plan.envs_with_sql(pending_only=True):
-                    env_sql = sql_plan.build_sql_for_env(env_k, pending_only=True)
-                    fp = self._sql_odc_fingerprint(zentao_id, env_k, env_sql)
-                    if fp in submitted_map:
-                        prev = submitted_map[fp]
-                        report.skipped_existing_odc.append(
-                            f"{ENV_LABELS.get(env_k, env_k)}(已提单 id={prev.get('flow_ids')})"
-                        )
-                    else:
-                        pending_envs.append(env_k)
-
-                if pending_envs:
-                    try:
-                        odc = self._odc_client_factory()
-                        dbs = odc.list_databases()
-                        resolved_targets: Dict[str, ResolvedOdcDatabase] = {}
-                        for env_k in pending_envs:
-                            t_cfg = odc_cfg.targets.get(env_k)
-                            if not t_cfg or not t_cfg.enabled:
-                                raise OdcError(
-                                    f"待执行 SQL 涉及 {ENV_LABELS.get(env_k, env_k)} ({env_k})，但 config.yaml 中未启用 odc.targets.{env_k}"
-                                )
-                            resolved_targets[env_k] = odc.resolve_database(
-                                env_k,
-                                explicit_database_id=t_cfg.database_id,
-                                explicit_project_id=t_cfg.project_id,
-                                schema_name=t_cfg.schema_name,
-                                keywords=t_cfg.keywords,
-                                cached_databases=dbs,
-                            )
-
-                        # 构造仅包含尚未在生产执行且未提过单的环境子计划
-                        filtered_plan = SqlReleasePlan(
-                            items=[
-                                SqlItem_copy
-                                for it in sql_plan.items
-                                for SqlItem_copy in [
-                                    type(it)(
-                                        sql=it.sql,
-                                        stmt_type=it.stmt_type,
-                                        table_name=it.table_name,
-                                        schema_name=it.schema_name,
-                                        target_envs=[
-                                            e
-                                            for e in it.pending_envs
-                                            if e in pending_envs
-                                        ],
-                                        source=it.source,
-                                        purpose=it.purpose,
-                                        risk_level=it.risk_level,
-                                        risk_reason=it.risk_reason,
-                                        table_rows=dict(it.table_rows),
-                                    )
-                                ]
-                                if SqlItem_copy.target_envs
-                            ],
-                            execution_strategy=sql_plan.execution_strategy,
-                            scheduled_time_ms=sql_plan.scheduled_time_ms,
-                            scheduled_time_str=sql_plan.scheduled_time_str,
-                        )
-                        tickets = odc.submit_sql_plan(
-                            filtered_plan,
-                            zentao_id=zentao_id,
-                            title=title,
-                            resolved_targets=resolved_targets,
-                            ticket_mode=odc_cfg.ticket_mode,
-                            error_strategy=odc_cfg.error_strategy,
-                            timeout_hours=odc_cfg.timeout_hours,
-                            generate_rollback_plan=odc_cfg.generate_rollback_plan,
-                        )
-                        report.odc_tickets.extend(tickets)
-
-                        with self._state_lock:
-                            sub_store = self._state.setdefault(
-                                "submitted_odc_fingerprints", {}
-                            )
-                            now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            for tk in tickets:
-                                for env_k in tk.env_keys:
-                                    env_sql = sql_plan.build_sql_for_env(
-                                        env_k, pending_only=True
-                                    )
-                                    fp = self._sql_odc_fingerprint(
-                                        zentao_id, env_k, env_sql
-                                    )
-                                    sub_store[fp] = {
-                                        "flow_ids": tk.flow_instance_ids,
-                                        "urls": tk.ticket_urls,
-                                        "strategy": tk.execution_strategy,
-                                        "at": now_iso,
-                                    }
-                            self._save_state()
-                    except Exception as exc:
-                        report.blocked_reason = (
-                            f"提交 ODC 生产 SQL 工单失败：{exc}。为安全起见暂未将 Master MR 去 Draft，处理后发 `#{zentao_id} 提master` 可幂等续跑。"
-                        )
-                        return report
+            if not odc_cfg.enabled:
+                report.blocked_reason = "存在待执行生产 SQL，但 odc.enabled=false，已暂停将 Master MR 去 Draft"
+            elif not odc_cfg.username or not odc_cfg.password:
+                report.blocked_reason = "请补全 odc.username / odc.password，已保留 Master MR 为 Draft"
+            elif not self.config.master_release.enabled:
+                report.blocked_reason = "未开启上线轮询，无法在全部 Master MR 合并后提单，已保留 Draft"
+            elif local_task and local_task.get("status") != "DELIVERED":
+                report.blocked_reason = "任务尚未交付，无法登记合并后提单"
+            elif any(not odc_cfg.targets.get(e) or not odc_cfg.targets[e].enabled for e in sql_plan.envs_with_sql()):
+                report.blocked_reason = "ODC 生产库目标未启用，已暂停将 Master MR 去 Draft"
+            if not report.ok:
+                return report
 
         # 4. 将各 open Master MR 去 Draft 并指派组长 + 回读核验
         for proj, fresh_m, heal_outcome in checked_open_mrs:
@@ -2088,7 +1995,7 @@ def format_master_release_markdown(report: MasterReleaseReport) -> str:
     """生成上线报告，供页面、轨迹及手动指令回执使用。"""
     mode_tag = "【预检 Dry-Run】" if report.dry_run else ""
     if report.ok:
-        header = f"### 🚀 {mode_tag}Master 上线自动化已完成 `#{report.zentao_id}`"
+        header = f"### 🚀 {mode_tag}Master 上线准备已完成 `#{report.zentao_id}`"
     else:
         header = f"### ⚠️ {mode_tag}Master 上线自动化需你介入 `#{report.zentao_id}`"
 
@@ -2167,6 +2074,8 @@ def format_master_release_markdown(report: MasterReleaseReport) -> str:
             )
         elif report.dry_run and plan.has_pending_sql:
             lines.append("- （预检模式未实际提交 ODC 工单）")
+        elif report.ok and plan.has_pending_sql:
+            lines.append("- 已登记合并后提单，工单状态以上线核验为准")
 
     # 3. 非 SQL 人工待办高亮提醒（防巡检漏配 XXL-JOB / 权限 / Nacos）
     if plan.non_sql_todos:

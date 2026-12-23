@@ -206,7 +206,7 @@ odc:
   ticket_mode: "multi_db"
   error_strategy: "ABORT"
   timeout_hours: 48
-  generate_rollback_plan: true
+  generate_rollback_plan: true  # 单库和多库工单默认勾选生成回滚备份 SQL
   targets:
     ep:
       enabled: true
@@ -221,7 +221,7 @@ odc:
       schema_name: "trade_online"
       keywords: ["梦旋", "梦璇", "mengxuan", "mx"]
 
-# 测试通过后自动提 ODC SQL 工单 & Master MR 去 Draft 指派组长（日常轮询 0 AI 额度）
+# 测试通过后转正 Master MR，全部合并后通知并按需提 ODC（日常轮询 0 AI 额度）
 master_release:
   enabled: false
   notify_group_id: ""

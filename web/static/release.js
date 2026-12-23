@@ -86,11 +86,11 @@ async function runReleaseByInput(dryRun, explicitRef = '') {
   }
   if (!dryRun) {
     const stratTip = releaseState.strategyOverride === 'AUTO'
-      ? '【强制立即执行 SQL】'
+      ? '【审核通过后立即执行 SQL】'
       : releaseState.strategyOverride === 'TIMER'
         ? '【强制晚上 22:00 定时执行 SQL】'
         : '【自动按语法与生产表行数判定立即/22:00 定时】';
-    if (!confirm(`确认对 #${ref} 执行 Master 上线自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• ODC 工单：${stratTip}\n• GitLab MR：去掉 Draft 并按项目规则指派组长 wupy`)) {
+    if (!confirm(`确认对 #${ref} 执行 Master 上线自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• GitLab MR 去掉 Draft 并按项目规则指派组长 wupy\n• 全部合并后通知个人群，再按需提交 ODC 工单 ${stratTip}`)) {
       return;
     }
   }
@@ -116,6 +116,14 @@ async function runReleaseByInput(dryRun, explicitRef = '') {
   }
 }
 
+function _renderOdcStage(rel) {
+  const label = {
+    waiting: '待全部合并并通知后提单', submitting: '提交结果待核实，勿重复提单',
+    submitted: 'ODC 已提单', existing: '已有关联工单', verified: '核验已生效，无需提单',
+  }[rel.odc_stage];
+  return label ? `<span class="hint">${esc(label)}</span>` : '';
+}
+
 function _renderStrategyBadge(strat, schedStr, sqlCount) {
   if (!sqlCount || strat === 'NONE') {
     return '<span class="cron-badge off">无生产 SQL</span>';
@@ -124,7 +132,7 @@ function _renderStrategyBadge(strat, schedStr, sqlCount) {
     return `<span class="cron-badge on">✓ 生产已执行 (${Number(sqlCount)}条)</span>`;
   }
   if (strat === 'AUTO') {
-    return `<span class="cron-badge on">⚡ 立即执行 (${Number(sqlCount)}条)</span>`;
+    return `<span class="cron-badge on">⚡ 审核通过后立即执行 (${Number(sqlCount)}条)</span>`;
   }
   return `<span class="cron-badge" style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;">🕙 定时 ${esc(schedStr || '22:00')} (${Number(sqlCount)}条)</span>`;
 }
@@ -273,7 +281,8 @@ function renderReleasePage() {
           ${todosHtml}
         </td>
         <td>
-          ${_renderStrategyBadge(h.pending_sql_count === 0 ? 'ALREADY_EXECUTED' : h.execution_strategy, h.scheduled_time_str, h.sql_count)}
+          ${_renderStrategyBadge(h.pending_sql_count === 0 ? 'ALREADY_EXECUTED' : h.execution_strategy, h.scheduled_time_str, h.batch_rows || h.sql_count)}
+          ${_renderOdcStage(h)}
           <div style="margin-top:4px;font-size:13px;">${odcLinks || '<span class="hint">—</span>'}</div>
         </td>
         <td style="font-size:13px;">${mrLinks || '<span class="hint">—</span>'}</td>
@@ -329,7 +338,7 @@ function renderReleasePage() {
             ${releaseState.runningAction ? '处理中…' : '🔎 只读预检'}
           </button>
           <button class="primary" ${releaseState.runningAction ? 'disabled' : ''} onclick="runReleaseByInput(false)">
-            ${releaseState.runningAction ? '执行中…' : '🚀 提 ODC 工单 & 转正 Master MR'}
+            ${releaseState.runningAction ? '执行中…' : '🚀 转正 Master MR，合并后按需提单'}
           </button>
         </div>
       </div>
@@ -379,7 +388,7 @@ function renderTaskReleaseStageHtml(t, d) {
         <div class="empty-state" style="padding:28px 16px;">
           <div class="empty-title">尚未到达 11.上线 阶段</div>
           <div style="margin-bottom:12px;">
-            请先在「9.交付」完成代码提交与建 MR 送测。测试测完在「订单组代码提交通知群」@你提 master 时，本阶段会自动核验生产库 SQL、提 ODC 工单并将 Master MR 去 Draft 指派组长；你也可以届时在此手动预检或一键执行。
+            请先在「9.交付」完成代码提交与建 MR 送测。测试测完在「订单组代码提交通知群」@你提 master 时，本阶段会自动核验生产库 SQL 并将 Master MR 去 Draft 指派组长。全部合并后通知个人群并按需提 ODC 工单。
           </div>
           <button class="primary mini-btn" onclick="switchTab('${esc(curStage)}')">返回当前阶段 →</button>
         </div>
@@ -428,14 +437,15 @@ function renderTaskReleaseStageHtml(t, d) {
   // 生产 SQL 与 ODC 工单汇总
   let sqlSummaryHtml = '<span class="hint">尚未执行生产 SQL 核验 —— 点击右上角「🔎 只读预检」实时比对亿品/梦旋生产库表结构与 ODC 历史工单。</span>';
   if (mrRel) {
+    const batchRows = Number(mrRel.followup?.batch_rows || 0);
     const totalSql = Number(mrRel.sql_count || 0);
     const pendingSql = Number(mrRel.pending_sql_count ?? totalSql);
     const execDoneCnt = Math.max(0, totalSql - pendingSql);
     const stratBadge = totalSql === 0
       ? '<span class="cron-badge off">无生产 SQL</span>'
       : (pendingSql === 0
-          ? `<span class="cron-badge on">✓ 全部已在生产执行 (${execDoneCnt}/${totalSql})</span>`
-          : _renderStrategyBadge(mrRel.execution_strategy, mrRel.scheduled_time_str, pendingSql));
+          ? `<span class="cron-badge on">✓ 全部已在生产执行 (${batchRows || execDoneCnt}/${batchRows || totalSql})</span>`
+          : _renderStrategyBadge(mrRel.execution_strategy, mrRel.scheduled_time_str, batchRows || pendingSql));
 
     const newTicketLinks = (mrRel.odc_tickets || []).map(tk => {
       const ids = tk.flow_instance_ids || [];
@@ -463,7 +473,8 @@ function renderTaskReleaseStageHtml(t, d) {
     sqlSummaryHtml = `
       <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px;">
         ${stratBadge}
-        ${totalSql > 0 ? `<span class="hint">共 ${totalSql} 条生产 SQL · 已生效 ${execDoneCnt} 条${pendingSql ? ' · 待核实 ' + pendingSql + ' 条' : ''}</span>` : ''}
+        ${_renderOdcStage(mrRel)}
+        ${batchRows ? `<span class="hint">定稿 ${batchRows} 条 · 整批核验</span>` : totalSql > 0 ? `<span class="hint">共 ${totalSql} 条生产 SQL · 已生效 ${execDoneCnt} 条${pendingSql ? ' · 待核实 ' + pendingSql + ' 条' : ''}</span>` : ''}
         ${newTicketLinks ? `<span>${newTicketLinks}</span>` : ''}
         ${existFlows ? `<span>关联 ODC 工单：${existFlows}</span>` : ''}
       </div>
@@ -508,8 +519,8 @@ function renderTaskReleaseStageHtml(t, d) {
       : mode === 'loading' ? '<div class="hint">正在核对测试人…</div>' : '';
 
   const execBtnHtml = phase === 'merged'
-    ? `<button class="mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)" title="Master MR 已合并，若仍有补充 SQL 需补提工单可再次执行">↻ 重新执行上线核验</button>`
-    : `<button class="primary mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">提 ODC 工单并转正 MR</button>`;
+    ? `<button class="mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)" title="重新核验已登记的上线记录">↻ 重新执行上线核验</button>`
+    : `<button class="primary mini-btn" ${t.is_running || needsAcceptance ? 'disabled' : ''} onclick="triggerMasterRelease(${t.id}, false)">转正 MR，合并后按需提单</button>`;
 
   const reportDocUrl = `/api/tasks/${t.id}/docs/master_release`;
   const reportCardHtml = art.master_release_md ? `
@@ -549,7 +560,7 @@ function renderTaskReleaseStageHtml(t, d) {
       </div>
 
       <div class="hint" style="margin-bottom:10px;">
-        测试在「订单组代码提交通知群」<code>@你</code> 提 master 后，自动核验 SQL、处理 ODC 和 MR。新增定时任务先暂停，时间不明确时等你确认。所有 Master MR 合并后仅通知「个人工作消息处理」。EP、MX 定时任务均开启后另发一条。
+        测试在「订单组代码提交通知群」<code>@你</code> 提 master 后，自动核验 SQL、转正 MR。全部 Master MR 合并后只通知「个人工作消息处理」，再按需提 ODC 工单，默认勾选生成回滚备份 SQL。新增定时任务先暂停，合并和配置完成后的次日 09:00 核验通过才开启，EP、MX 均开启后另发一条。
       </div>
 
       ${acceptanceNotice}
