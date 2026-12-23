@@ -19,6 +19,7 @@ from mt_pipeline.acceptance import AcceptanceRequest, run_acceptance
 from mt_pipeline.acceptance_confirmation import ConfirmAcceptanceRequest, run_confirmation
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database, utc_now_iso
+from mt_pipeline.delivery_jobs import delivery_job_summary
 from mt_pipeline.dingtalk_bot import format_next_actions_menu
 from mt_pipeline.engines import (
     EngineResult,
@@ -4124,6 +4125,14 @@ class PipelineRunner:
                         f"本轮修复已推送（{commit_sha or '最新提交'}），有 {delivered_fixed_cnt} 条已修复评论可在控制台一键批量回复并 Resolve",
                     )
 
+            jobs_summary = delivery_job_summary(self.config, task, ws, output)
+            if jobs_summary:
+                try:
+                    ws.write_text(ws.deliver_result_path, f"{output.rstrip()}\n\n{jobs_summary}\n")
+                except OSError:
+                    jobs_summary += "\n交付结果文件写入失败，请查看轨迹"
+                self.db.add_event(task_id, "TEST_XXL_JOB", jobs_summary)
+
             self.db.update_task(
                 task_id,
                 status=TaskStatus.DELIVERED.value,
@@ -4139,7 +4148,8 @@ class PipelineRunner:
                 task_id,
                 f"【已交付 · 待 MR 评审】#{task['zentao_id']} {task['title']}\n"
                 f"mr-create.sh 已完成执行（仓库锁默认保留，后台将自动监听 MR 评审评论）。\n\n"
-                f"{format_next_actions_menu(TaskStatus.DELIVERED.value, task['zentao_id'])}\n"
+                + (f"{jobs_summary}\n\n" if jobs_summary else "")
+                + f"{format_next_actions_menu(TaskStatus.DELIVERED.value, task['zentao_id'])}\n"
                 f"详情：{self._task_url(task_id)}",
             )
         except Exception as exc:

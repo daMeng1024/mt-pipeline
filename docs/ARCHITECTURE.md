@@ -191,6 +191,7 @@ sequenceDiagram
 | `mt_pipeline/odc_client.py` | OceanBase Developer Center（ODC 4.4.x）纯标准库客户端：SPKI 公钥解析与 RSA PKCS#1 v1.5 密码加密、XSRF 会话管理、生产库自动发现、单库(`ASYNC`)/多库(`MULTIPLE_ASYNC`)工单提交与 `--check` CLI 只读自检 |
 | `mt_pipeline/master_release.py` | 轮询提交通知群，识别提 master 消息。负责跨仓 MR 检索、冲突处理、ODC 防重提单、Master MR 转正及个人控制群汇报 |
 | `mt_pipeline/release_followup.py`、`web/static/release-followup.js` | 「11.上线」正式执行后的回读与操作共用 `POST /api/tasks/{id}/release-followup`。以原 SQL 指纹、工单 ID 和 MR 核验，刷新任务、台账和 `docs/master-release.md`。原执行日志留在轨迹。轮询器从 `master_release.state_file` 恢复排期及回复状态 |
+| `mt_pipeline/delivery_jobs.py` | 正式交付成功后，使用交付备注及本轮 trade_cloud 的 dev MR 核实新增 Handler、分支和分片能力。公共测试执行器与 `mttest` 共用 test 账号，按执行器和 Handler 串行查重，已有任务不改。新建任务始终暂停，结果写入交付回读、轨迹和交付通知。单个执行器失败不阻断另一个或重跑交付。 |
 | `mt_pipeline/xxl_job.py`、`mt_pipeline/release_deployment.py` | 仅自动配置明确新增的每日空参数任务。调度中心登录读取公共 Agent 目录的 XXL-JOB 配置。新建时从工作区根目录下的 `ongoing/xxl-job/chooseChat.json` 读取「个人工作消息处理」的 `result.chatId`，群配置无效时不新建。建单后回读邮箱、群和暂停状态。仅 EP / MX 参与次日北京时间 09:00 的开启检查，包括合并、SQL、工单、执行器心跳及两边注册日志。未通过保持暂停，五分钟后重查。人工确认部署可替代注册日志，其余检查仍执行。只启停，不立即触发。首跑失败通知个人控制群。 |
 | `mt_pipeline/release_reply.py` | 使用当前账号在原群发送 Markdown，以状态标题、加粗字段和独立段落保留换行。禅道、MR、ODC 链接集中展示，末尾 @ 提单人。原群和原消息共同生成固定幂等键，发送前持久化，结果不确定时保留待核实状态 |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
