@@ -103,7 +103,6 @@ async function runReleaseByInput(dryRun, explicitRef = '') {
       body: JSON.stringify({
         dry_run: Boolean(dryRun),
         strategy_override: releaseState.strategyOverride || '',
-        notify_control_group: !dryRun,
       }),
     });
     releaseState.lastReport = res;
@@ -550,7 +549,7 @@ function renderTaskReleaseStageHtml(t, d) {
       </div>
 
       <div class="hint" style="margin-bottom:10px;">
-        测试在「订单组代码提交通知群」<code>@你</code> 提 master 后，自动核验 SQL、处理 ODC 和 MR。新增定时任务先暂停，时间不明确时等你确认。处理后以本人身份在原群发送上线进度并 @ 提单人。
+        测试在「订单组代码提交通知群」<code>@你</code> 提 master 后，自动核验 SQL、处理 ODC 和 MR。新增定时任务先暂停，时间不明确时等你确认。所有 Master MR 合并后仅通知「个人工作消息处理」。EP、MX 定时任务均开启后另发一条。
       </div>
 
       ${acceptanceNotice}

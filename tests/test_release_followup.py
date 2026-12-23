@@ -1,10 +1,11 @@
+import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from mt_pipeline import release_followup as follow, release_reply
+from mt_pipeline import master_release, release_followup as follow, release_reply
 from mt_pipeline.master_release import MasterReleaseCoordinator
 from mt_pipeline.release_deployment import verify_handler
 from mt_pipeline.sql_risk import build_sql_release_plan, remaining_release_todos
@@ -71,6 +72,7 @@ def flow(tmp_path, monkeypatch):
     (tmp_path / "docs").mkdir()
     db.update_task(task["id"], status="DELIVERED", workspace_dir=str(tmp_path), extra_context={"master_release": rel})
     gl = Mock()
+    gl.list_project_master_mrs.return_value = []
     gl.get_mr_fresh.return_value = dict(state="merged", target_branch="master", merged_at="2026-12-23T00:00:00Z")
     gl.api.return_value = dict(target_branch="master", changes=[
         dict(new_path="trade-module/trade-crawler/src/main/java/Prime.java", diff='+ @XxlJob("PrimeHandler")')])
@@ -104,7 +106,15 @@ def flow(tmp_path, monkeypatch):
             return "失败" if self.env == "ep" else "成功"
 
     monkeypatch.setattr(follow, "verify_registration", lambda *_: None)
-    monkeypatch.setattr(follow, "send_reply", lambda cfg, s: f.sent.append(release_reply.reply_text(s)))
+    f.alert = Mock()
+    monkeypatch.setattr(follow, "send_work_message", f.alert)
+
+    def send(cfg, state, *, started=False):
+        assert state["merged"]
+        render = release_reply.started_text if started else release_reply.reply_text
+        f.sent.append(render(state))
+
+    monkeypatch.setattr(follow, "send_reply", send)
     f.runner = follow.ReleaseFollowups(co, clock=lambda: f.now, admin=Client)
     f.run = lambda action, **kwargs: f.runner.run(f.tid, action, **kwargs)
     f.configure = lambda: f.run("configure", daily="09:30", name="[amazon]时间爬取", route="CONSISTENT_HASH")
@@ -142,11 +152,16 @@ def test_recovery_approval_live_report_and_first_run(flow, tmp_path):
     f.now += timedelta(minutes=1)
     f.runner.tick()
     assert all(j["running"] for j in f.jobs.values())
+    assert len(f.sent) == 2 and "EP、MX 定时任务已开启" in f.sent[1]
+    assert all(t in f.sent[1] for t in ("#18980", "PrimeHandler", "2026-12-24 09:00", "每天 09:30"))
+    f.co._state = f.co._load_state()
     f.now += timedelta(minutes=35)
     f.runner.tick()
     f.runner.tick()
-    f.co.notifier.send_to_control_group.assert_called_once()
+    f.co.notifier.send_to_control_group.assert_not_called()
+    f.alert.assert_called_once()
     assert all(not j["running"] for j in f.run("pause")["jobs"].values())
+    assert len(f.sent) == 2
 
 
 def test_auto_create_explicit_daily_time_and_cancel(flow):
@@ -158,6 +173,11 @@ def test_auto_create_explicit_daily_time_and_cancel(flow):
     f.runner.tick()
     assert not any(j["running"] for j in f.jobs.values())
     assert all(j["running"] for j in f.run("start", deployed=True)["jobs"].values())
+    assert len(f.sent) == 2 and "定时任务已开启" in f.sent[1]
+    f.run("start", deployed=True)
+    f.run("pause")
+    f.run("start", deployed=True)
+    assert len(f.sent) == 2
 
 
 def test_duplicate_unknown_config_and_partial_switch(flow):
@@ -168,6 +188,7 @@ def test_duplicate_unknown_config_and_partial_switch(flow):
     f.configure()
     f.fail = "mx"
     assert "未全部成功" in f.run("start", deployed=True)["error"]
+    assert len(f.sent) == 1 and not f.runner._get(f.tid).get("start_reply")
     assert not any(j["running"] for j in f.jobs.values())
 
 
@@ -182,7 +203,8 @@ def test_unknown_deployment_or_unmerged_does_not_start(flow, monkeypatch):
     f.runner.tick()
     assert not any(j["running"] for j in f.jobs.values())
     assert f.runner._get(f.tid)["auto_at"]
-    f.co.notifier.send_to_control_group.assert_called_once()
+    f.co.notifier.send_to_control_group.assert_not_called()
+    f.alert.assert_called_once()
 
 
 def test_dry_run_no_action_and_reply_timeout_no_duplicate(flow, monkeypatch):
@@ -259,11 +281,17 @@ def test_refresh_old_ticket_requires_matching_sql_and_production(flow):
 
 
 @pytest.mark.parametrize("kind, label", [("task", "任务"), ("bug", "缺陷")])
-def test_personal_markdown_links_and_timer(monkeypatch, kind, label):
-    cfg = SimpleNamespace(paths=SimpleNamespace(zentao_base_url="https://zt.example/zentao/"))
+def test_personal_markdown_links_and_timer(tmp_path, monkeypatch, kind, label):
+    cfg, _, _ = _make_test_env(tmp_path)
+    cfg.paths.zentao_base_url = "https://zt.example/zentao/"
+    chat = tmp_path / "agent-workspace/ongoing/xxl-job/chooseChat.json"
+    chat.parent.mkdir(parents=True)
+    group = dict(title="个人工作消息处理", openConversationId="private")
+    chat.write_text(json.dumps(dict(method="chooseChat", success=True, result=group)))
     state = dict(zid="18980", kind=kind, title="核验装箱数量", sql_count=2, pending=1, sql_types=["DDL", "DML"],
                  tickets=[dict(id=12, url="https://odc.example/#/task?taskId=12", status="APPROVING")],
-                 strategy="TIMER", scheduled="2026-12-23 22:00", mrs=[], origin=REF)
+                 strategy="TIMER", scheduled="2026-12-23 22:00", merged=True, origin=REF,
+                 mrs=[dict(project_path="root/cloud", mr_iid=2, already_merged=True)])
     text = release_reply.reply_text(state, base_url=cfg.paths.zentao_base_url)
     assert "DDL、DML" in text and "可能影响业务" in text and "22:00" in text
     url = f"https://zt.example/zentao/{kind}-view-18980.html"
@@ -272,23 +300,34 @@ def test_personal_markdown_links_and_timer(monkeypatch, kind, label):
     assert "[ODC #12](https://odc.example/#/task?taskId=12)" in text
     assert "**影响：** 可能影响业务\n\n**处理：** 审核通过后定于 2026-12-23 22:00 执行" in text
     assert all("\n" not in paragraph for paragraph in text.split("\n\n"))
-    send = Mock(return_value={"result": True})
+    def dws(config, args):
+        if args[1] == "+chat-search":
+            assert args[-1] == "个人工作消息处理"
+            return {"result": {"groups": [group]}}
+        return {"result": True}
+    send = Mock(side_effect=dws)
     monkeypatch.setattr(release_reply, "_run_dws", send)
     monkeypatch.setattr(release_reply, "get_self_dingtalk_info", lambda _: {"open_id": "me"})
     release_reply.send_reply(cfg, state)
     args = send.call_args.args[1]
-    assert args[:5] == ["chat", "message", "send", "--group", "orders"]
-    assert args[args.index("--at-open-dingtalk-ids")+1] == "tester"
-    assert args[args.index("--text")+1] == text + "\n\n<@tester>"
-    assert "--uuid" in args
+    assert args[:5] == ["chat", "message", "send", "--group", "private"]
+    assert "--at-open-dingtalk-ids" not in args and args[args.index("--text")+1] == text
+    assert "orders" not in args and "tester" not in str(args)
     release_reply.send_reply(cfg, state)
     assert args == send.call_args.args[1]
-    state["origin"] = dict(REF, sender="me", group="personal")
-    release_reply.send_reply(cfg, state)
-    personal = send.call_args.args[1]
-    assert "--at-open-dingtalk-ids" not in personal
-    assert personal[personal.index("--text")+1] == text
-    assert personal[personal.index("--uuid")+1] != args[args.index("--uuid")+1]
+    state.update(spec=parse_job([FULL]), configured=True, started_at="2026-12-24 09:00:00",
+                 jobs={"ep": {"running": True}, "mx": {"running": True}})
+    release_reply.send_reply(cfg, state, started=True)
+    started = send.call_args.args[1]
+    assert started[:5] == args[:5] and "--at-open-dingtalk-ids" not in started
+    assert started[started.index("--uuid")+1] != args[args.index("--uuid")+1]
+    assert "定时任务已开启" in started[started.index("--text")+1]
+    assert "PrimeHandler" in started[started.index("--text")+1]
+    group["openConversationId"] = "another"
+    with pytest.raises(FollowupError, match="未核实"):
+        release_reply.send_reply(cfg, state)
+    assert send.call_args.args[1][1] == "+chat-search"
+    group["openConversationId"] = "private"
     state["tickets"][0]["status"] = "WAIT_FOR_CONFIRM"
     assert release_reply.reply_text(state).startswith("⚠️ **上线变更需要人工处理**")
     state["origin"] = dict(REF, account="other")
@@ -316,3 +355,213 @@ def test_release_card_compact_success_and_multiple_mrs():
     text = release_reply.reply_text(state)
     assert "⏳" in text and "已合并" not in text
     assert "[cloud !1](https://git.example/1) | [web !2](https://git.example/2)" in text
+
+
+def test_wait_all_repos_without_sql_or_jobs_and_resume_after_restart(flow):
+    f = flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(
+        non_sql_todos=[], mrs=[dict(project_path=p, mr_iid=1, web_url="https://example.test/1")
+                              for p in ("root/trade_cloud", "root/app")]))
+    status = {"root/trade_cloud": "merged", "root/app": "opened"}
+    f.co.gitlab.get_mr_fresh.side_effect = lambda project, iid, **kw: dict(
+        state=status[project], target_branch="master")
+    assert not f.run("release", origin=REF)["can_reply"]
+    assert not f.run("reply")["reply"] and not f.sent
+    f.co._state = f.co._load_state()
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert not f.sent
+    status["root/app"] = "merged"
+    assert f.run("refresh")["merged"] and not f.sent
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert len(f.sent) == 1 and "已合并" in f.sent[0] and "待合并" not in f.sent[0]
+    assert "trade_cloud !1" in f.sent[0] and "app !1" in f.sent[0]
+    f.co._state = f.co._load_state()
+    f.now += timedelta(minutes=10)
+    f.runner.tick()
+    f.run("reply")
+    assert len(f.sent) == 1
+
+
+def test_watch_other_repo_and_wrong_target_cannot_bypass_merge(flow):
+    f = flow
+    def setup(extra):
+        extra["master_release"].update(non_sql_todos=[])
+        extra["mr_watch"] = dict(mrs=[dict(project_path="root/app", iid=1, target="master"),
+                                      dict(project_path="root/other", iid=2, target="dev")])
+    f.co.db.mutate_extra_context(f.tid, setup)
+    target = {"root/trade_cloud": "master", "root/app": "dev"}
+    f.co.gitlab.get_mr_fresh.side_effect = lambda p, iid, **kw: dict(state="merged", target_branch=target[p])
+    assert not f.run("release")["merged"] and not f.sent
+    target["root/app"] = "master"
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert len(f.sent) == 1
+
+
+def test_no_mr_no_send_and_refresh_alone_does_not_schedule(flow):
+    f = flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(non_sql_todos=[]))
+    assert f.run("refresh")["merged"]
+    f.now += timedelta(minutes=10)
+    f.runner.tick()
+    assert not f.sent
+    f.co._state["release_followups"].clear()
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(mrs=[]))
+    assert not f.run("release")["merged"]
+    assert not f.run("reply")["can_reply"] and not f.sent
+
+
+def test_legacy_pending_notification_and_started_confirmation_are_independent(flow, monkeypatch):
+    f = flow
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "opened"
+    f.configure()
+    state = f.runner._get(f.tid)
+    state.pop("notify_on_merge")
+    state.update(reply="已发送", origin=REF)
+    f.runner._save(state)
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "merged"
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert len(f.sent) == 1
+    state = f.runner._get(f.tid)
+    state.pop("notify_on_merge")
+    f.runner._save(state)
+    attempt = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(follow, "send_reply", attempt)
+    view = f.run("start", deployed=True)
+    assert view["reply"] == "已发送" and "待核实" in view["start_reply"]
+    assert all(j["running"] for j in f.jobs.values())
+    f.co._state = f.co._load_state()
+    f.run("start", deployed=True)
+    f.run("reply")
+    attempt.assert_called_once()
+    assert attempt.call_args.kwargs == dict(started=True)
+
+
+def test_external_mrs_wait_without_configuring_jobs(flow):
+    f = flow
+    entry = dict(zentao_id="20555", item_type="bug", title="外部缺陷", sql_count=0, non_sql_todos=[FULL],
+                 mrs=[dict(project_path="root/app", mr_iid=8, web_url="https://example.test/8")])
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "opened"
+    plan = build_sql_release_plan()
+    f.runner.track_external(entry, plan, {"account": "me"})
+    assert not f.sent
+    f.co._state = f.co._load_state()
+    f.co.gitlab.get_mr_fresh.return_value["state"] = "merged"
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    f.runner.track_external(entry, plan, {"account": "me"})
+    assert len(f.sent) == 1 and "#20555" in f.sent[0] and not f.issued
+
+
+def test_poller_only_consumes_request_and_never_broadcasts_report(flow, monkeypatch):
+    f = flow
+    cfg = f.co.config
+    cfg.master_release.notify_group_id = "orders"
+    f.co.execute_release = Mock()
+    poller = master_release.MasterReleasePoller(cfg, f.co, f.co.notifier)
+    poller._self_info = {"open_id": "me"}
+    msg = dict(openMessageId="m1", senderOpenDingTalkId="tester", senderName="测试",
+               createTime="2026-12-23 09:23:38", content="https://zt.example/task-view-18980.html 提master@孟田")
+    lookup = Mock(return_value={"result": {"messages": [msg]}})
+    monkeypatch.setattr(master_release, "_run_dws", lookup)
+    assert poller.poll_once()["handled"] == 1
+    assert poller.poll_once()["handled"] == 0
+    assert f.co.execute_release.call_args.kwargs["origin"] == {"account": "me"}
+    f.co.notifier.send_to_control_group.assert_not_called()
+    assert all(c.args[1][:3] == ["chat", "message", "list"] for c in lookup.call_args_list)
+
+
+def test_late_mr_must_merge_not_just_disappear(flow):
+    f = flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(non_sql_todos=[]))
+    late = dict(iid=1, source_branch="feature/task-18980-more", web_url="https://example.test/extra")
+    gl = f.co.gitlab
+    gl.list_project_master_mrs.side_effect = lambda project, **kw: (
+        [late] if project == "web/trade-web" and not kw.get("author_username") else [])
+    assert not f.run("release")["merged"] and not f.sent
+    assert f.runner._get(f.tid)["extra_mrs"][0]["project_path"] == "web/trade-web"
+    gl.list_project_master_mrs.side_effect = None
+    gl.get_mr_fresh.side_effect = lambda project, iid, **kw: dict(
+        state="closed" if project == "web/trade-web" else "merged", target_branch="master")
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert not f.sent
+    gl.get_mr_fresh.side_effect = None
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert len(f.sent) == 1 and "trade-web !1" in f.sent[0]
+
+
+def test_refresh_after_start_never_sends_first_run_alert(flow):
+    f = flow
+    f.configure()
+    f.run("start", deployed=True)
+    f.run("refresh")
+    f.alert.assert_not_called()
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    f.alert.assert_called_once()
+
+
+def test_group_lookup_failure_is_safe_to_retry_before_send(flow, monkeypatch):
+    f = flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(non_sql_todos=[]))
+    send = Mock(side_effect=[release_reply.WorkChatUnavailable("无法核实群，未发送"), None])
+    monkeypatch.setattr(follow, "send_reply", send)
+    failed = f.run("release")
+    assert not failed["reply"] and "未发送" in failed["error"]
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert send.call_count == 2 and f.runner._get(f.tid)["reply"] == "已发送"
+
+
+def test_no_notification_on_incomplete_gitlab_read(flow):
+    f = flow
+    f.co.db.mutate_extra_context(f.tid, lambda x: x["master_release"].update(non_sql_todos=[]))
+    gl = f.co.gitlab
+    gl.list_project_master_mrs.side_effect = TimeoutError()
+    res = f.run("release")
+    assert not res["merged"] and not res["reply"] and not f.sent
+    gl.list_project_master_mrs.side_effect = None
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert len(f.sent) == 1
+
+
+def test_open_master_search_includes_later_pages_and_rejects_repeat():
+    gl = object.__new__(master_release.GitLabReleaseClient)
+    full = [{"iid": i} for i in range(1, 51)]
+    gl.api = Mock(side_effect=[full, [{"iid": 51}]])
+    rows = gl.list_project_master_mrs("root/app", author_username="me")
+    assert rows[-1]["iid"] == 51
+    assert gl.api.call_args.kwargs["params"]["page"] == 2
+    gl.api = Mock(side_effect=[full, full])
+    with pytest.raises(master_release.MasterReleaseError, match="分页重复"):
+        gl.list_project_master_mrs("root/app")
+    gl.api = Mock(side_effect=[full, [{"iid": 51}, {"iid": 50}]])
+    with pytest.raises(master_release.MasterReleaseError, match="分页重复"):
+        gl.list_project_master_mrs("root/app")
+
+
+def test_old_client_cannot_forward_report_to_control_group(tmp_path):
+    from fastapi.testclient import TestClient
+    from mt_pipeline.app import create_app
+    from mt_pipeline.models import MasterReleaseRequest
+
+    cfg, _, _ = _make_test_env(tmp_path)
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    ctx.notifier.send_to_control_group = Mock()
+    task = ctx.db.create_task(zentao_id="12345", item_type="task", title="测试", project="trade_cloud", zentao_url="")
+    ctx.master_release.execute_release = Mock(return_value=master_release.MasterReleaseReport(
+        zentao_id="12345", item_type="task", title="测试", dry_run=False, trigger_source="Web",
+        sql_plan=build_sql_release_plan()))
+    client = TestClient(app)
+    assert "notify_control_group" not in MasterReleaseRequest.model_fields
+    for path in (f"/api/tasks/{task['id']}/master-release", "/api/master-release/12345"):
+        result = client.post(path, json={"notify_control_group": True})
+        assert result.status_code == 200 and result.json()["markdown"]
+    ctx.notifier.send_to_control_group.assert_not_called()

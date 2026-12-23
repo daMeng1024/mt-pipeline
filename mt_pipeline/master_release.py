@@ -7,13 +7,13 @@
    - 若 MR 与最新 `master` 存在冲突，借用仓库池空闲干净槽位拉取最新 `origin/master`；
    - 第一级：校验落后提交数 < 190（避开 GitLab 200 commit hook）后尝试 `git merge -X ignore-space-at-eol origin/master`；
    - 第二级：若是 <= 5 个文件的轻量移位/相邻行冲突，调用受限预算 AI 引擎解冲突，并强制通过「无冲突标记 + 零越界改文件 + 全局构建锁编译单测硬门禁」校验后推送；
-   - 第三级：任何一步无把握或编译未过，立即 `merge --abort` / `reset --hard` 还原干净现场，暂停提单并在个人控制群告警人工介入。
+   - 第三级：任何一步无把握或编译未过，立即 `merge --abort` / `reset --hard` 还原干净现场，暂停提单并在上线报告中提示人工介入。
 4. 生产 SQL 提取与 ODC 提单：
    - 提取禅道最新交付备注【相关SQL】与工作区 `sql/pending/`（剔除测试脚本与回退注释）；
    - 按语法 + `ep-mysql-search` 只读查生产表行数判定 `AUTO`（立即执行）或 `TIMER`（22:00 定时），提交 ODC 工单并按 `(zentao_id, env, sql_hash)` 幂等防重；
-   - 若存在生产 SQL 但 ODC 凭据未配置或提单失败，保留 Master MR 为 Draft（防止组长先合代码导致线上缺表/缺列报错）并在控制群告警。
+   - 若存在生产 SQL 但 ODC 凭据未配置或提单失败，保留 Master MR 为 Draft（防止组长先合代码导致线上缺表/缺列报错）并在上线报告中提示。
 5. Master MR 去 Draft + 指派组长（`trade_cloud` / `trade-web` 指派 `wupy`）并回读校验。
-6. 完整报告推送至个人控制群，满足条件后由当前用户在原通知群发送 Markdown 上线摘要并 @ 提单人。
+6. 全部 Master MR 合并后才向「个人工作消息处理」发送摘要，EP、MX 定时任务开启后单独通知。
 """
 
 from __future__ import annotations
@@ -425,8 +425,22 @@ class GitLabReleaseClient:
         }
         if author_username:
             params["author_username"] = author_username
-        res = self.api("GET", f"projects/{enc}/merge_requests", params=params)
-        return [x for x in (res or []) if isinstance(x, dict)]
+        result = []
+        seen_iids = set()
+        while True:
+            rows = self.api("GET", f"projects/{enc}/merge_requests", params=params)
+            if not isinstance(rows, list):
+                raise MasterReleaseError("未能读取完整的 Master MR 列表")
+            if not all(isinstance(m, dict) and m.get("iid") for m in rows):
+                raise MasterReleaseError("Master MR 列表记录不完整")
+            page_iids = {m["iid"] for m in rows}
+            if seen_iids.intersection(page_iids) or len(page_iids) != len(rows):
+                raise MasterReleaseError("Master MR 分页重复，请稍后重查")
+            seen_iids.update(page_iids)
+            result.extend(rows)
+            if len(rows) < params["per_page"] or state != "opened":
+                return result
+            params["page"] = params.get("page", 1) + 1
 
     def get_mr_fresh(
         self,
@@ -768,6 +782,7 @@ class MasterReleaseCoordinator:
         *,
         local_task: Optional[Dict[str, Any]],
         author_username: str,
+        opened_only: bool = False,
     ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
         """返回 (opened_mrs, already_merged_mrs)，每项为 (project_path, mr_dict)。"""
         mr_cfg = self.config.master_release
@@ -793,7 +808,7 @@ class MasterReleaseCoordinator:
                 ):
                     opened.append((proj, m))
 
-        if not opened:
+        if not opened and not opened_only:
             for proj in project_paths:
                 merged_list = self.gitlab.list_project_master_mrs(
                     proj, state="merged", author_username=author_username
@@ -1307,7 +1322,7 @@ class MasterReleaseCoordinator:
         strategy_override: str = "",  # "" | "AUTO" | "TIMER"
         acceptance: Optional[Tuple[int, ConfirmAcceptanceRequest]] = None,
     ) -> MasterReleaseReport:
-        """执行完整的『冲突自愈 -> SQL 分级与 ODC 提单 -> Master MR 去 Draft 指派组长 -> 控制群汇报』流程。"""
+        """执行完整的『冲突自愈 -> SQL 分级与 ODC 提单 -> Master MR 去 Draft 指派组长 -> 上线核验』流程。"""
         with self._exec_lock:
             if hasattr(self._prod_query, "clear_cache"):
                 self._prod_query.clear_cache()
@@ -1326,10 +1341,12 @@ class MasterReleaseCoordinator:
                 report, dry_run=dry_run, duration_ms=duration_ms
             )
             if not dry_run:
-                self._record_release_history(report)
+                entry = self._record_release_history(report)
                 if report.ok and self.config.master_release.enabled:
                     task, _ = self._find_local_task_and_workspace(report.zentao_id, report.item_type)
-                    if task and task.get("status") == "DELIVERED":
+                    if not task:
+                        self.followups.track_external(entry, report.sql_plan, origin)
+                    elif task.get("status") == "DELIVERED":
                         try:
                             view = self.followups.run(task["id"], "release", origin=origin, plan=report.sql_plan)
                             report.warnings.extend(view["summary"])
@@ -1485,7 +1502,7 @@ class MasterReleaseCoordinator:
             except Exception:
                 pass
 
-    def _record_release_history(self, report: MasterReleaseReport) -> None:
+    def _record_release_history(self, report: MasterReleaseReport) -> Dict[str, Any]:
         base_zt = (
             (self.config.paths.zentao_base_url or "").strip().rstrip("/")
             or os.environ.get("ZENTAO_URL", "").strip().rstrip("/")
@@ -1538,6 +1555,7 @@ class MasterReleaseCoordinator:
             hist.insert(0, entry)
             self._state["release_history"] = hist[:100]
             self._save_state()
+        return entry
 
     def get_overview_state(self) -> Dict[str, Any]:
         """返回供前端『Master 上线』看板渲染的历史台账与已转正单号集合（0 AI 额度）。"""
@@ -2067,7 +2085,7 @@ class MasterReleaseCoordinator:
 
 
 def format_master_release_markdown(report: MasterReleaseReport) -> str:
-    """将上线处理结果格式化为推送至个人研发控制群的 Markdown 汇报卡。"""
+    """生成上线报告，供页面、轨迹及手动指令回执使用。"""
     mode_tag = "【预检 Dry-Run】" if report.dry_run else ""
     if report.ok:
         header = f"### 🚀 {mode_tag}Master 上线自动化已完成 `#{report.zentao_id}`"
@@ -2331,19 +2349,13 @@ class MasterReleasePoller:
                 f"「{mr_cfg.notify_group_name}」{signal.sender_name} 通知"
                 f"（{signal.create_time}）"
             )
-            report = self.coordinator.execute_release(
+            self.coordinator.execute_release(
                 zentao_id=signal.zentao_id,
                 item_type=signal.item_type,
                 trigger_source=trig_src,
                 trigger_message=signal.raw_text,
-                origin=dict(group=group_id, message=signal.message_id,
-                            sender=signal.sender_open_id, account=self_oid),
+                origin=dict(account=self_oid),
                 dry_run=False,
-            )
-            md = format_master_release_markdown(report)
-            self.notifier.send_to_control_group(
-                md,
-                title=f"Master 上线 #{signal.zentao_id}",
             )
             handled += 1
 

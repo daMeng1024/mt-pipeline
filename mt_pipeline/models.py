@@ -430,7 +430,3 @@ class MasterReleaseRequest(BaseModel):
         pattern="^(|AUTO|TIMER|auto|timer)$",
         description="可选：人工覆盖 SQL 执行时间策略（AUTO=强制立即执行，TIMER=强制22:00定时）",
     )
-    notify_control_group: bool = Field(
-        default=True,
-        description="正式执行完成后是否同步推送汇总汇报卡到个人研发控制群",
-    )

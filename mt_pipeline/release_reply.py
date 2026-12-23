@@ -1,46 +1,12 @@
-"""使用 dws 当前用户身份，在提 master 的原群发送 Markdown 上线进度。"""
+"""使用 dws 当前用户身份，仅向个人工作消息处理群发送上线和定时任务开启通知。"""
 from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timedelta
 
 from mt_pipeline.product_qa import _run_dws, get_self_dingtalk_info
-from mt_pipeline.xxl_job import ENVS, ROUTES, FollowupError
+from mt_pipeline.xxl_job import ENVS, ROUTES, WORK_GROUP, FollowupError, work_chat
 from mt_pipeline.zentao import parse_zentao_ref
-
-
-def original_message(config, source, zid, kind):
-    """旧执行记录缺少消息 ID 时，按原群、原时间、发送人及禅道单号唯一匹配。"""
-    from mt_pipeline.master_release import parse_master_release_message
-
-    mc = config.master_release
-    match = re.fullmatch(r"「(.+?)」(.+?) 通知（(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)）", source)
-    if not match or match[1] != mc.notify_group_name:
-        return {}
-    gid = mc.notify_group_id.strip()
-    if not gid:
-        out = _run_dws(config, ["chat", "+chat-search", "--keyword", mc.notify_group_name])
-        ids = {g["openConversationId"] for g in out["result"]["groups"]
-               if g.get("title") == mc.notify_group_name and g.get("openConversationId")}
-        if len(ids) != 1:
-            raise FollowupError("未唯一定位原通知群，已停止回群")
-        gid = ids.pop()
-    start = datetime.fromisoformat(match[3]) - timedelta(seconds=2)
-    out = _run_dws(config, ["chat", "message", "list", "--group", gid, "--time", str(start),
-                            "--direction", "newer", "--limit", "40"])
-    oid = get_self_dingtalk_info(config).get("open_id")
-    found = []
-    for m in out["result"]["messages"]:
-        if m.get("createTime") != match[3]:
-            continue
-        sig, _ = parse_master_release_message(m, self_open_id=oid, self_names=mc.mention_names)
-        if (sig and sig.zentao_id == zid and sig.item_type in ("", kind) and sig.sender_name == match[2]
-                and sig.message_id and sig.sender_open_id):
-            found.append(dict(group=gid, message=sig.message_id, sender=sig.sender_open_id, account=oid))
-    if len(found) != 1:
-        raise FollowupError("未唯一定位提 master 原消息，已停止回群")
-    return found[0]
 
 
 def _needs_manual_sql(state):
@@ -95,10 +61,8 @@ def _short_title(state):
 
 def reply_text(state, *, base_url=""):
     kind, zid, url = parse_zentao_ref(str(state["zid"]), state.get("kind"), base_url=base_url)
-    mrs = state["mrs"]
-    heading = "📋 **上线进度**"
-    if mrs:
-        heading = "✅ 代码已合并至 **master**" if state.get("merged") else "⏳ 代码待合并至 **master**"
+    mrs = state["mrs"] + state.get("extra_mrs", [])
+    heading = "✅ 代码已合并至 **master**" if state.get("merged") else "⏳ 代码待合并至 **master**"
     links = [f"[禅道详情]({url})"]
     for mr in mrs:
         if mr.get("web_url"):
@@ -109,7 +73,7 @@ def reply_text(state, *, base_url=""):
     fields = [(item, f"[#{zid}]({url}) {_short_title(state)}".rstrip()), ("链接", " | ".join(links))]
     if state["sql_count"]:
         if _needs_manual_sql(state):
-            heading = "⚠️ **上线变更需要人工处理**"
+            heading = "⚠️ **上线变更需要人工处理**" + ("（代码已合并至 master）" if state.get("merged") else "")
         fields.extend(_sql_fields(state))
     job = state.get("spec")
     if job and state.get("configured"):
@@ -130,20 +94,65 @@ def reply_text(state, *, base_url=""):
     return "\n\n".join([heading, *(f"**{key}：** {value}" for key, value in fields)])
 
 
-def send_reply(config, state):
-    ref = state["origin"]
-    me = get_self_dingtalk_info(config)
-    if (not me.get("open_id") or me["open_id"] != ref.get("account")
-            or not all(ref.get(k) for k in ("group", "message", "sender"))):
-        raise FollowupError("当前登录身份或原消息不匹配，已停止回群")
-    # dws 的 reply 固定使用纯文本，会吞掉换行。群 Markdown 保留链接和分项，沿用原消息防重键。
-    dedup = str(uuid.uuid5(uuid.NAMESPACE_URL, f"mt-release/{ref['group']}/{ref['message']}"))
-    text = reply_text(state, base_url=config.paths.zentao_base_url)
-    title = f"{'Bug' if state.get('kind') == 'bug' else 'Task'} #{state['zid']} 上线进度"
-    args = ["chat", "message", "send", "--group", ref["group"], "--title", title, "--uuid", dedup]
-    if ref["sender"] != me["open_id"]:
-        args.extend(["--at-open-dingtalk-ids", ref["sender"]])
-        text += f"\n\n<@{ref['sender']}>"
-    out = _run_dws(config, [*args, "--text", text])
+def started_text(state, *, base_url=""):
+    kind, zid, url = parse_zentao_ref(str(state["zid"]), state.get("kind"), base_url=base_url)
+    spec = state["spec"]
+    item = "缺陷" if kind == "bug" else "任务"
+    return "\n\n".join([
+        "✅ **EP、MX 定时任务已开启**",
+        f"**{item}：** [#{zid}]({url}) {_short_title(state)}".rstrip(),
+        f"**名称：** {spec['handler']}",
+        f"**开启：** {state['started_at']}（北京时间）",
+        f"**执行：** 每天 {spec['time']}（北京时间） | {ROUTES[spec['route']]}",
+    ])
+
+
+class WorkChatUnavailable(FollowupError):
+    """尚未调用发送接口，可在下一轮重新核验。"""
+
+
+def _work_group(config, state):
+    """核对本地选群和钉钉实时群名，禁止回退到提单群或控制群。"""
+    group = work_chat(config.paths.agent_workspace_root).get("openConversationId")
+    if not isinstance(group, str) or not group.strip():
+        raise FollowupError(f"未配置{WORK_GROUP}群的 openConversationId")
+    expected = (state.get("origin") or {}).get("account")
+    if expected and get_self_dingtalk_info(config).get("open_id") != expected:
+        raise FollowupError("当前登录身份与上线记录不一致")
+    out = _run_dws(config, ["chat", "+chat-search", "--keyword", WORK_GROUP])
+    groups = out["result"]["groups"]
+    if not any(g.get("title") == WORK_GROUP and g.get("openConversationId") == group for g in groups):
+        raise FollowupError(f"未核实{WORK_GROUP}群，已停止发送")
+    return group
+
+
+def send_work_message(config, state, event, title, text):
+    tracked = state["mrs"] + state.get("extra_mrs", [])
+    if not state.get("merged") or not state["mrs"] or not all(m.get("already_merged") for m in tracked):
+        raise FollowupError("Master MR 尚未全部合并")
+    try:
+        group = _work_group(config, state)
+    except FollowupError as exc:
+        raise WorkChatUnavailable(str(exc)) from None
+    except Exception:
+        raise WorkChatUnavailable(f"无法核实{WORK_GROUP}群，本轮未发送") from None
+    mrs = sorted(f"{m['project_path']}!{m['mr_iid']}" for m in tracked)
+    key = f"mt-release/{group}/{state['kind']}/{state['zid']}/{','.join(mrs)}/{event}"
+    dedup = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+    out = _run_dws(config, ["chat", "message", "send", "--group", group, "--title", title,
+                            "--uuid", dedup, "--text", text])
     if out.get("success") is False or out.get("result") is False or not out or out.get("dry_run"):
-        raise FollowupError("原群通知未确认成功，请先检查群记录")
+        raise FollowupError(f"{WORK_GROUP}群通知未确认成功，请先检查群记录")
+
+
+def send_reply(config, state, *, started=False):
+    if started and not jobs_started(state):
+        raise FollowupError("未确认 EP、MX 定时任务均已开启")
+    event, label, render = ("start", "定时任务已开启", started_text) if started else ("merge", "Master 已合并", reply_text)
+    title = f"{'Bug' if state.get('kind') == 'bug' else 'Task'} #{state['zid']} {label}"
+    send_work_message(config, state, event, title, render(state, base_url=config.paths.zentao_base_url))
+
+
+def jobs_started(state):
+    return bool(state.get("started_at") and state.get("configured") and all(
+        state["jobs"].get(e, {}).get("running") for e in ENVS))

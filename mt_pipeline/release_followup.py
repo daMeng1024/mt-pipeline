@@ -1,4 +1,4 @@
-"""上线后的生产核验、暂停建单、到点启用与原群回执。与提单 / MR 写入路径隔离。"""
+"""上线后的生产核验、暂停建单、到点启用与个人群通知。与提单 / MR 写入路径隔离。"""
 from __future__ import annotations
 
 import copy
@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from mt_pipeline.release_reply import original_message, send_reply, sql_summary
+from mt_pipeline.release_reply import WorkChatUnavailable, jobs_started, send_reply, send_work_message, sql_summary
 from mt_pipeline.release_deployment import verify_handler, verify_registration
 from mt_pipeline.sql_risk import build_sql_release_plan, make_ep_mysql_query_runner, remaining_release_todos
 from mt_pipeline.workspace import stamp_markdown_updated_at
@@ -54,7 +54,11 @@ def summary(s):
         elif s.get("cancelled"):
             result.append("已取消自动开启")
     if s.get("reply"):
-        result.append("原群通知 · " + s["reply"])
+        result.append("上线通知 · " + s["reply"])
+    elif s.get("notify_on_merge") and not s.get("merged"):
+        result.append("上线通知 · 等待全部 Master MR 合并")
+    if s.get("start_reply"):
+        result.append("定时任务开启通知 · " + s["start_reply"])
     if s.get("error"):
         result.append(s["error"])
     return result
@@ -62,7 +66,7 @@ def summary(s):
 
 def report_markdown(s):
     lines = [f"## #{s['zid']} 上线核验", "", f"核验时间 {s['checked_at']}（北京时间）", ""]
-    for mr in s["mrs"]:
+    for mr in s["mrs"] + s.get("extra_mrs", []):
         status = "已合并" if mr.get("already_merged") else "待合并"
         lines.append(f"- [{mr['project_path']}!{mr['mr_iid']}]({mr['web_url']}) · {status}")
     lines.extend("- " + line for line in summary(s))
@@ -88,7 +92,13 @@ class ReleaseFollowups:
 
     def _get(self, tid):
         with self.co._state_lock:
-            return copy.deepcopy(self.co._state.get("release_followups", {}).get(str(tid)) or {})
+            s = copy.deepcopy(self.co._state.get("release_followups", {}).get(str(tid)) or {})
+        # 旧版未合并时发过的是进度消息。已合并的历史记录以及结果不确定的发送均不重放。
+        if s and "notify_on_merge" not in s:
+            s["notify_on_merge"] = s.get("reply") == "已发送" and s.get("merged") is False
+            if s["notify_on_merge"]:
+                s["reply"] = ""
+        return s
 
     def _new(self, task, rel):
         todos = rel.get("non_sql_todos") or []
@@ -98,7 +108,7 @@ class ReleaseFollowups:
                     sql_count=rel["sql_count"], pending=rel["pending_sql_count"], sql_types=[],
                     hashes=rel.get("sql_hashes"), high_risk=rel.get("high_risk", False),
                     original_todos=todos, tickets=ticket_list(rel), spec=parse_job(todos), jobs={},
-                    reply="", error="", auto_at="", configured=False, origin={}, todos=todos)
+                    reply="", notify_on_merge=False, error="", auto_at="", configured=False, origin={}, todos=todos)
 
     def _publish(self, s, task, action):
         s["checked_at"] = str(self.clock())
@@ -106,9 +116,9 @@ class ReleaseFollowups:
                                              managed_job=s["spec"].get("source", "") if s["configured"] else "")
         self._save(s)
         view = {k: s.get(k) for k in ("spec", "jobs", "configured", "auto_at", "cancelled",
-                                     "checked_at", "reply", "error", "tickets", "started_at", "merged")}
+                                     "checked_at", "reply", "start_reply", "error", "tickets", "started_at", "merged")}
         view["summary"] = summary(s)
-        view["can_reply"] = bool(s["origin"] or s["source"].startswith("「"))
+        view["can_reply"] = bool(s.get("merged") and not s["reply"] and (not s["spec"] or s["configured"]))
 
         def update(extra):
             rel = extra["master_release"]
@@ -133,7 +143,8 @@ class ReleaseFollowups:
                                          "current_stage": "release", "status": task["status"]})
         return view
 
-    def _verify(self, s, query, plan=None):
+    def _verify(self, s, query, plan=None, *, task=None):
+        s["merged"] = False
         if s["sql_count"]:
             if plan is None:
                 _, ws = self.co._find_local_task_and_workspace(s["zid"], s["kind"])
@@ -165,11 +176,40 @@ class ReleaseFollowups:
                         tk.update(status=item["status"], url=item["url"])
                     elif tk["status"] != "EXECUTION_SUCCEEDED":
                         tk["status"] = "状态待核实"
-        for mr in s["mrs"]:
+        self._verify_mrs(s, task)
+
+    def _verify_mrs(self, s, task):
+        # 保留原上线清单用于核对任务归属。后补 MR 单独记录，即使被关闭也不能当成已合并。
+        watch = ((task or {}).get("extra_context") or {}).get("mr_watch") or {}
+        tracked = {(m["project_path"], int(m["mr_iid"])): m for m in s["mrs"] + s.get("extra_mrs", [])}
+
+        def include(project, mr):
+            if not project or not mr.get("iid"):
+                raise FollowupError("未能确认全部 Master MR 的仓库和编号")
+            key = (project, int(mr["iid"]))
+            if key not in tracked:
+                extra = dict(project_path=project, mr_iid=key[1], web_url=mr.get("web_url", ""), already_merged=False)
+                s.setdefault("extra_mrs", []).append(extra)
+                tracked[key] = extra
+
+        for mr in watch.get("mrs") or []:
+            if mr.get("target") == "master":
+                include(mr.get("project_path") or watch.get("project_path"), mr)
+        for mr in tracked.values():
             info = self.co.gitlab.get_mr_fresh(mr["project_path"], mr["mr_iid"], wait_merge_check_sec=0)
             mr["already_merged"] = info.get("state") == "merged" and info.get("target_branch") == "master"
             mr["merged_at"] = info.get("merged_at")
-        s["merged"] = bool(s["mrs"]) and all(m["already_merged"] for m in s["mrs"])
+        if not s["mrs"] or not all(m["already_merged"] for m in tracked.values()):
+            return
+        # 最终只读核验覆盖同单其他提交人。提单、转正和指派仍只操作本人 MR。
+        if not s["reply"] or (s["configured"] and not s.get("start_reply")):
+            opened, _ = self.co._discover_target_master_mrs(
+                s["zid"], local_task=task, author_username="", opened_only=True)
+            for project, mr in opened:
+                include(project, mr)
+            if opened:
+                return
+        s["merged"] = True
 
     def _clients(self, s, query):
         return {e: self.admin(self.co.config, e, s["spec"], query) for e in ENVS}
@@ -232,37 +272,46 @@ class ReleaseFollowups:
             detail = ("，暂停回退未确认 " + "/".join(failed_rollback)) if failed_rollback else ""
             raise FollowupError("启停未全部成功，请核对 " + "/".join(errors) + detail)
         s.update(auto_at="", started_at=str(self.clock()) if running else "", cancelled=not running)
+        if running:
+            s.setdefault("start_reply", "")
         self._save(s)
 
-    def _inspect(self, s, query):
+    def _inspect(self, s, query, *, check_first=False):
         for env, job in s["jobs"].items():
             api = self.admin(self.co.config, env, s["spec"], query)
             job.update(api.read(job["id"]))
-            if s.get("started_at") and job["running"] and job.get("first") not in ("成功", "失败"):
+            if check_first and s.get("started_at") and job["running"] and job.get("first") not in ("成功", "失败"):
                 job["first"] = api.first_run(job["id"], s["started_at"])
                 if job["first"] == "失败":
                     self._save(s)
-                    self.co.notifier.send_to_control_group(
-                        f"#{s['zid']} {s['spec']['name']} {env.upper()} #{job['id']} 首次运行失败，请检查调度日志。",
-                        title="定时任务首次运行失败")
+                    send_work_message(self.co.config, s, f"first-failed/{env}/{job['id']}", "定时任务首次运行失败",
+                                      f"#{s['zid']} {s['spec']['name']} {env.upper()} #{job['id']} 首次运行失败，请检查调度日志。")
 
-    def _reply(self, s):
-        if s["reply"] or (s["spec"] and not s["configured"]):
+    def _reply(self, s, *, started=False):
+        if not s.get("merged") or (s["spec"] and not s["configured"]):
             return
-        if not s["origin"]:
-            s["origin"] = original_message(self.co.config, s["source"], s["zid"], s["kind"])
-        if not s["origin"]:
+        field = "start_reply" if started else "reply"
+        if s.get(field) or (started and not jobs_started(s)):
             return
-        s["reply"] = "发送中，勿重复发送"
+        # 两个时间点各自占位。发送超时后保留记录，下一轮不得重复发送。
+        s[field] = "发送中，勿重复发送"
         self._save(s)
         try:
-            send_reply(self.co.config, s)
+            send_reply(self.co.config, s, started=started)
+        except WorkChatUnavailable as exc:
+            s[field] = ""
+            s["error"] = str(exc)
         except Exception:
-            s["reply"] = "发送结果待核实"
-            self._save(s)
-            raise FollowupError("请先查原群记录，未自动重复发送") from None
-        s["reply"] = "已发送"
+            s[field] = "发送结果待核实"
+            s["error"] = "请核对个人工作消息处理群，未自动重复发送"
+        else:
+            s[field] = "已发送"
         self._save(s)
+
+    @staticmethod
+    def _waiting_for_notice(s):
+        return bool(s.get("notify_on_merge") and s["mrs"] and not s["reply"]
+                    and (not s["spec"] or s["configured"]))
 
     def run(self, tid, action, *, name="", daily="", route="", deployed=False, origin=None, plan=None):
         """调用者持有 coordinator._exec_lock。refresh 只读外部系统，不回复、不提单。"""
@@ -278,7 +327,7 @@ class ReleaseFollowups:
                    {(m["project_path"], m["mr_iid"]) for m in rel.get("mrs", [])}):
             raise FollowupError("任务或上线 MR 已变更，未操作原定时任务")
         if origin and not s.get("origin"):
-            s["origin"] = origin
+            s["origin"] = {"account": origin.get("account")}
         due = bool(s.get("auto_at") and str(self.clock()) >= s["auto_at"])
         spec = s["spec"]
         if action == "configure" and not s["configured"]:
@@ -291,8 +340,11 @@ class ReleaseFollowups:
             if s.get("creating") and (spec["time"], spec["name"], spec["route"]) != (daily, name, route):
                 raise FollowupError("已开始创建任务，不可更改配置")
             spec.update(time=daily, name=name.strip(), route=route)
+        if action in ("release", "configure", "reply", "start"):
+            s["notify_on_merge"] = True
         query = self.query()
         previous = s.get("error")
+        check_error = False
         s["error"] = ""
         try:
             if action in ("cancel", "pause"):
@@ -300,27 +352,65 @@ class ReleaseFollowups:
                 self._save(s)
                 if action == "pause":
                     self._switch(s, query, False)
-            elif action == "tick" and not due and s.get("started_at"):
-                self._inspect(s, query)
+            elif (action == "tick" and not due and s.get("started_at")
+                  and s.get("start_reply") != "" and not self._waiting_for_notice(s)):
+                self._inspect(s, query, check_first=True)
             else:
-                self._verify(s, query, plan)
-                if action == "start" or (action == "tick" and due):
+                self._verify(s, query, plan, task=task)
+                starting = action == "start" or (action == "tick" and due)
+                if starting:
+                    if self._waiting_for_notice(s):
+                        self._reply(s)
                     self._switch(s, query, True, deployed=action == "start" and deployed)
                 elif action in ("release", "configure") and spec and not s["configured"]:
                     if not spec.get("blocked") and spec.get("time") and spec.get("name"):
                         self._configure(s, query)
                 elif s.get("jobs"):
-                    self._inspect(s, query)
-                if action in ("release", "configure", "reply"):
-                    self._reply(s)
+                    self._inspect(s, query, check_first=action == "tick")
+                if action != "refresh":
+                    if not starting and self._waiting_for_notice(s):
+                        self._reply(s)
+                    if s.get("start_reply") == "" and not self._waiting_for_notice(s):
+                        self._reply(s, started=True)
         except Exception as exc:
+            check_error = True
             s["error"] = str(exc) if isinstance(exc, FollowupError) else f"上线核验失败（{type(exc).__name__}），请重查"
         nxt = str(self.clock() + timedelta(minutes=5))
         s["poll_at"] = min(nxt, s["auto_at"]) if s["auto_at"] and not due else nxt
         view = self._publish(s, task, action)
-        if action == "tick" and s["error"] and previous != s["error"]:
-            self.co.notifier.send_to_control_group(f"#{s['zid']} {s['error']}", title="上线后核验需处理")
+        if action == "tick" and s.get("merged") and check_error and previous != s["error"]:
+            try:
+                send_work_message(self.co.config, s, "check/" + s["error"], "上线后核验需处理",
+                                  f"#{s['zid']} {s['error']}")
+            except Exception:
+                # 群不可达时保留台账错误，不能影响其余任务核验。
+                pass
         return view
+
+    def track_external(self, entry, plan, origin):
+        """未在流水台录单的 MR 只跟踪合并和通知，不创建或启停任务。"""
+        tid = f"external/{entry['item_type']}/{entry['zentao_id']}"
+        prior = self._get(tid)
+        keys = {(m["project_path"], m["mr_iid"]) for m in entry["mrs"]}
+        if not keys or (prior and keys == {(m["project_path"], m["mr_iid"]) for m in prior["mrs"]}):
+            return
+        task = dict(id=tid, **entry)
+        rel = dict(copy.deepcopy(entry), pending_sql_count=sum(not i.is_fully_executed for i in plan.items),
+                   sql_hashes=plan_hashes(self.co, entry["zentao_id"], plan),
+                   high_risk=any(i.risk_level == "HIGH" for i in plan.items))
+        s = self._new(task, rel)
+        s.update(spec={}, notify_on_merge=True, origin=origin or {})
+        self._check_external(s, plan)
+
+    def _check_external(self, s, plan=None):
+        s["error"] = ""
+        try:
+            self._verify(s, self.query(), plan)
+            self._reply(s)
+        except Exception as exc:
+            s["error"] = f"外部 MR 上线核验失败（{type(exc).__name__}）"
+        s["poll_at"] = str(self.clock() + timedelta(minutes=5))
+        self._save(s)
 
     def tick(self):
         now = str(self.clock())
@@ -329,10 +419,15 @@ class ReleaseFollowups:
         for tid in keys:
             with self.co._exec_lock:
                 s = self._get(tid)
+                if tid.startswith("external/"):
+                    if now >= s.get("poll_at", "") and self._waiting_for_notice(s):
+                        self._check_external(s)
+                    continue
                 due = bool(s.get("auto_at") and now >= s["auto_at"])
                 first = s.get("started_at") and any(
                     job["running"] and job.get("first") not in ("成功", "失败") for job in s["jobs"].values())
-                if now >= s.get("poll_at", "") and (due or first or s["pending"]):
+                notify = self._waiting_for_notice(s) or (s.get("start_reply") == "" and jobs_started(s))
+                if now >= s.get("poll_at", "") and (due or first or s["pending"] or notify):
                     try:
                         self.run(int(tid), "tick")
                     except FollowupError:

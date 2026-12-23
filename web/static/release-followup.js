@@ -13,8 +13,8 @@ function releaseFollowupHtml(t, rel) {
   if (ready && rows.some(([, j]) => !j.running)) buttons.push(btn('start', '一键开启 EP / MX'));
   if (ready && rows.some(([, j]) => j.running)) buttons.push(btn('pause', '暂停 EP / MX'));
   if (state.auto_at) buttons.push(btn('cancel', '取消自动开启'));
-  if (state.can_reply && !state.reply && (!state.spec?.handler || ready) && !state.spec?.blocked) {
-    buttons.push(btn('reply', '通知原群'));
+  if (state.merged && state.can_reply && !state.reply && (!state.spec?.handler || ready) && !state.spec?.blocked) {
+    buttons.push(btn('reply', '通知个人工作消息处理'));
   }
   const task = spec.handler ? `
     <div><strong>定时任务 · ${esc(spec.name || '名称待确认')}</strong>
@@ -34,7 +34,8 @@ function releaseFollowupHtml(t, rel) {
   return `<div style="display:grid;gap:7px;margin-top:10px;font-size:13px">
     ${task}
     ${spec.blocked ? `<div style="color:#92400e">${esc(spec.blocked)}</div>` : ''}
-    ${state.reply ? `<div>原群通知 · ${esc(state.reply)}</div>` : ''}
+    ${state.reply ? `<div>上线通知 · ${esc(state.reply)}</div>` : ''}
+    ${state.start_reply ? `<div>定时任务开启通知 · ${esc(state.start_reply)}</div>` : ''}
     ${state.error ? `<div style="color:var(--danger)">${esc(state.error)}</div>` : ''}
     <div class="row" style="gap:6px;flex-wrap:wrap">${buttons.join('')}
       <span class="hint">仅复核本次上线，不重复提单或操作 MR</span></div>
@@ -48,13 +49,13 @@ async function runReleaseFollowup(id, action, button) {
     req.daily = document.getElementById('jobTime-' + id).value;
     req.route = document.getElementById('jobRoute-' + id).value;
     if (!req.name || !req.daily) return alert('请先填写任务名称和每天的执行时间。');
-    if (!confirm(`确认 EP 和 MX 每天 ${req.daily} 执行「${req.name}」？\n先建为暂停，次日 09:00 核验通过后开启。有原群消息时会以本人身份在原群 @ 提单人。`)) return;
+    if (!confirm(`确认 EP 和 MX 每天 ${req.daily} 执行「${req.name}」？\n先建为暂停，次日 09:00 核验通过后开启。全部 Master MR 合并后仅通知「个人工作消息处理」，两边开启后另发一条。`)) return;
   } else if (action === 'start') {
     if (!confirm('请确认 EP 和 MX 均已部署此处理器。确认后仍会核验 Master、SQL、工单和执行器，开启后按计划运行，不立即触发。')) return;
     req.deployed = true;
   } else if (action === 'pause' && !confirm('暂停两边任务并取消自动开启？')) return;
   else if (action === 'cancel' && !confirm('取消次日自动开启，保留现有任务配置？')) return;
-  else if (action === 'reply' && !confirm('核验上线状态后，以本人身份在原群发送上线进度并 @ 提单人？')) return;
+  else if (action === 'reply' && !confirm('核实全部 Master MR 合并后，发送上线通知到「个人工作消息处理」？')) return;
   button.disabled = true;
   const label = button.textContent;
   button.textContent = '处理中…';

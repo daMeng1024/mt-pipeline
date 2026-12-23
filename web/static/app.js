@@ -4788,7 +4788,6 @@ async function triggerMasterRelease(taskId, dryRun) {
       body: JSON.stringify({
         dry_run: Boolean(dryRun),
         strategy_override: strategyOverride,
-        notify_control_group: !dryRun,
       }),
     });
     toast(res.ok ? (dryRun ? '11.上线 只读预检完成' : '11.上线 自动化执行完成') : '需人工介入，请查看上线报告');

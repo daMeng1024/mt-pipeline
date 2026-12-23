@@ -2266,13 +2266,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 dry_run=req.dry_run,
                 strategy_override=req.strategy_override,
             )
-            payload = _serialize_master_release_report(report)
-            if not req.dry_run and req.notify_control_group:
-                ctx.notifier.send_to_control_group(
-                    payload["markdown"],
-                    title=f"Master 上线 #{report.zentao_id}",
-                )
-            return payload
+            return _serialize_master_release_report(report)
         except MasterReleaseError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -2289,13 +2283,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 dry_run=req.dry_run,
                 strategy_override=req.strategy_override,
             )
-            payload = _serialize_master_release_report(report)
-            if not req.dry_run and req.notify_control_group:
-                ctx.notifier.send_to_control_group(
-                    payload["markdown"],
-                    title=f"Master 上线 #{report.zentao_id}",
-                )
-            return payload
+            return _serialize_master_release_report(report)
         except MasterReleaseError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 

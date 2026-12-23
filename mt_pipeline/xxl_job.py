@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 ROUTES = {"CONSISTENT_HASH": "一致性 HASH", "SHARDING_BROADCAST": "分片广播"}
+WORK_GROUP = "个人工作消息处理"
 ENVS = ("ep", "mx")
 TEST_EXECUTORS = ("test", "mttest")
 TIME = r"(?:[01]\d|2[0-3]):[0-5]\d"
@@ -20,18 +21,24 @@ class FollowupError(RuntimeError):
     """可展示给用户的脱敏错误。"""
 
 
-def alarm_chat_id(workspace_root):
+def work_chat(workspace_root):
     path = Path(workspace_root).expanduser() / "ongoing/xxl-job/chooseChat.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         result = data["result"]
         if (data["method"] == "chooseChat" and data["success"] is True
-                and result["title"] == "个人工作消息处理"
-                and re.fullmatch(r"chat[0-9a-fA-F]{32}", result["chatId"])):
-            return result["chatId"]
+                and result["title"] == WORK_GROUP):
+            return result
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    raise FollowupError("请核对个人工作消息处理群的 chooseChat.json 和 chatId，未新建任务")
+    raise FollowupError(f"请核对{WORK_GROUP}群的 chooseChat.json")
+
+
+def alarm_chat_id(workspace_root):
+    chat_id = work_chat(workspace_root).get("chatId")
+    if not isinstance(chat_id, str) or not re.fullmatch(r"chat[0-9a-fA-F]{32}", chat_id):
+        raise FollowupError(f"请核对{WORK_GROUP}群的 chooseChat.json 和 chatId，未新建任务")
+    return chat_id
 
 
 def parse_job(todos: list[str]) -> dict:
