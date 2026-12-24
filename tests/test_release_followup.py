@@ -855,3 +855,152 @@ def test_ticket_dispatch_record_survives_process_exit(watching):
     f.alert.assert_called_once()
     f.detail.assert_called_once()
     assert "勿重复" in f.runner._get(f.tid)["tickets"][0]["notice"]
+
+
+def test_start_delivery_known_failure_retries_just_the_notice(flow, monkeypatch):
+    f = flow
+    f.configure()
+    send = Mock(side_effect=[release_reply.WorkChatUnavailable("钉钉拒绝发送（errcode=130101）"), None])
+    monkeypatch.setattr(follow, "send_reply", send)
+    view = f.run("start", deployed=True)
+    assert not view["start_reply"] and "130101" in view["error"]
+    assert "130101" in f.run("refresh")["error"]
+    f.co._state = f.co._load_state()
+    monkeypatch.setattr(f.runner, "_switch", Mock(side_effect=AssertionError("不得再次启停任务")))
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    view = f.runner._get(f.tid)
+    assert view["start_reply"] == "已发送" and not view["error"]
+    assert send.call_count == 2 and all(c.kwargs["started"] for c in send.call_args_list)
+    f.runner._switch.assert_not_called()
+    assert f.issued == ["ep", "mx"]
+
+
+def _started_message(f, s):
+    return dict(sender="傻妞1号", openConversationId="private", openMessageId="id", messageType="markdown",
+                createTime=str(f.now), markdownTitle="Task #18980 定时任务已开启",
+                content=release_reply.started_text(s, base_url=f.co.config.paths.zentao_base_url))
+
+
+def _readback(monkeypatch, *messages, more=False):
+    monkeypatch.setattr(release_reply, "_work_group", lambda *_: "private")
+    request = Mock(return_value=dict(success=True, result=dict(
+        hasMore=more, retryable=False, messages=list(messages))))
+    monkeypatch.setattr(release_reply, "_run_dws", request)
+    return request
+
+
+def test_existing_start_message_reconciled_after_first_run_and_restart(flow, monkeypatch):
+    f = flow
+    f.configure()
+    f.run("start", deployed=True)
+    s = f.runner._get(f.tid)
+    s["start_reply"] = "发送结果待核实"
+    for job in s["jobs"].values():
+        job["first"] = "成功"
+    f.runner._save(s)
+    f.co._state = f.co._load_state()
+    f.now += timedelta(minutes=31)
+    msg = _started_message(f, s)
+    lookup = _readback(monkeypatch, msg)
+    f.runner.tick()
+    view = f.co.db.get_task(f.tid)["extra_context"]["master_release"]["followup"]
+    assert view["start_reply"] == "已发送" and view["start_reply_confirmed_at"] == msg["createTime"]
+    assert "群消息时间" in " ".join(view["summary"])
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    lookup.assert_called_once()
+    assert len(f.sent) == 2 and not f.alert.called
+
+
+@pytest.mark.parametrize("uncertain", ["timeout", "crash"])
+def test_lost_receipt_found_in_group_never_resends(flow, monkeypatch, uncertain):
+    f = flow
+    f.configure()
+    send = Mock(side_effect=TimeoutError("private text") if uncertain == "timeout" else SystemExit)
+    monkeypatch.setattr(follow, "send_reply", send)
+    if uncertain == "timeout":
+        view = f.run("start", deployed=True)
+        assert "TimeoutError" in view["error"] and "private text" not in view["error"]
+    else:
+        with pytest.raises(SystemExit):
+            f.run("start", deployed=True)
+    f.co._state = f.co._load_state()
+    msg = _started_message(f, f.runner._get(f.tid))
+    _readback(monkeypatch, msg)
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    s = f.runner._get(f.tid)
+    assert s["start_reply"] == "已发送" and not s["error"] and "start_reply_attempt" not in s
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize("problem", [
+    "more", "wrong_sender", "wrong_group", "partial", "missing_title", "invalid_time", "too_old", "no_response", "error",
+])
+def test_uncertain_group_history_never_causes_resend(flow, monkeypatch, problem):
+    f = flow
+    f.configure()
+    send = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(follow, "send_reply", send)
+    f.run("start", deployed=True)
+    msg = _started_message(f, f.runner._get(f.tid))
+    if problem == "wrong_sender":
+        msg["sender"] = "其他机器人"
+    if problem == "wrong_group":
+        msg["openConversationId"] = "control"
+    if problem == "partial":
+        msg["content"] = "摘要被截断"
+    if problem == "missing_title":
+        msg.update(markdownTitle="", content="摘要被截断")
+    if problem == "invalid_time":
+        msg.update(createTime="未知", markdownTitle="其他消息", content="其他内容")
+    if problem == "too_old":
+        msg["createTime"] = str(f.now - timedelta(days=1))
+    lookup = _readback(monkeypatch, *([] if problem == "more" else [msg]), more=problem == "more")
+    if problem == "no_response":
+        lookup.return_value = {}
+    if problem == "error":
+        lookup.side_effect = TimeoutError
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert f.runner._get(f.tid)["start_reply"] == "发送结果待核实"
+    send.assert_called_once()
+
+
+def test_only_one_resend_after_complete_history_and_no_early_send_on_refresh(flow, monkeypatch):
+    f = flow
+    f.configure()
+    send = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(follow, "send_reply", send)
+    f.run("start", deployed=True)
+    _readback(monkeypatch)
+    f.now += timedelta(minutes=4)
+    assert "待核实" in f.run("refresh")["start_reply"]
+    send.assert_called_once()
+    f.now += timedelta(minutes=1)
+    f.runner.tick()
+    assert send.call_count == 2
+    f.co._state = f.co._load_state()
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert send.call_count == 2 and "待核实" in f.runner._get(f.tid)["start_reply"]
+
+
+def test_merge_message_receipt_unblocks_exactly_one_odc_order(sql_flow, monkeypatch):
+    f = sql_flow
+    send = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(follow, "send_reply", send)
+    assert f.run("release")["odc_stage"] == "waiting" and not f.client.submitted
+    s = f.runner._get(f.tid)
+    message = dict(sender="傻妞1号", openConversationId="private", openMessageId="id", messageType="markdown",
+                   createTime=str(f.now), markdownTitle="Task #18980 Master 已合并",
+                   content=release_reply.reply_text(s, base_url=f.co.config.paths.zentao_base_url))
+    _readback(monkeypatch, message)
+    assert f.run("refresh")["reply"] == "已发送" and not f.client.submitted
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    send.assert_called_once()
+    assert len(f.client.submitted) == 1

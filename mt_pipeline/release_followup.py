@@ -6,7 +6,10 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from mt_pipeline.release_reply import WorkChatUnavailable, jobs_started, send_reply, send_work_message, sql_summary, ticket_text
+from mt_pipeline.release_reply import (
+    WorkChatUnavailable, jobs_started, read_reply_receipt, reply_digest,
+    send_reply, send_work_message, sql_summary, ticket_text,
+)
 from mt_pipeline.release_deployment import verify_handler, verify_registration
 from mt_pipeline.release_odc import (
     FAILED_STATUSES, approved_batch_plan, needs_ticket_poll, refresh_tickets,
@@ -36,6 +39,16 @@ def ticket_list(rel):
             if f.get("url") and (f.get("succeeded") or f.get("in_flight")):
                 by_id[int(f["id"])] = {k: f[k] for k in ("id", "url", "status")}
     return list(by_id.values())
+
+
+def needs_receipt(s, field):
+    return (s.get(field) in ("发送中，勿重复发送", "发送结果待核实")
+            and bool(s.get(field + "_attempt") or (field == "start_reply" and s.get("started_at"))))
+
+
+def delivery_error(exc):
+    # 仅展示本模块产生的受控错误或异常类型。网络异常文本可能含加签地址。
+    return str(exc) if isinstance(exc, FollowupError) else f"发送异常（{type(exc).__name__}）"
 
 
 def summary(s, *, links=False):
@@ -69,12 +82,12 @@ def summary(s, *, links=False):
             result.append(f"计划于 {s['auto_at'][:16]}（北京时间）核验通过后开启，不立即触发")
         elif s.get("cancelled"):
             result.append("已取消自动开启")
-    if s.get("reply"):
-        result.append("上线通知 · " + s["reply"])
-    elif s.get("notify_on_merge") and not s.get("merged"):
+    if not s.get("reply") and s.get("notify_on_merge") and not s.get("merged"):
         result.append("上线通知 · 等待全部 Master MR 合并")
-    if s.get("start_reply"):
-        result.append("定时任务开启通知 · " + s["start_reply"])
+    for field, label in (("reply", "上线通知"), ("start_reply", "定时任务开启通知")):
+        if s.get(field):
+            confirmed = s.get(field + "_confirmed_at")
+            result.append(f"{label} · {s[field]}" + (f"（群消息时间 {confirmed}）" if confirmed else ""))
     if s.get("error"):
         result.append(s["error"])
     return result
@@ -132,11 +145,15 @@ class ReleaseFollowups:
 
     def _publish(self, s, task, action):
         s["checked_at"] = str(self.clock())
+        if not s["error"]:
+            s["error"] = next((s[key]["error"] for key in ("reply_attempt", "start_reply_attempt")
+                               if s.get(key, {}).get("error")), "")
         s["todos"] = remaining_release_todos(s["original_todos"], has_sql=bool(s["sql_count"]),
                                              managed_job=s["spec"].get("source", "") if s["configured"] else "")
         self._save(s)
         view = {k: s.get(k) for k in ("spec", "jobs", "configured", "auto_at", "cancelled",
-                                     "checked_at", "reply", "start_reply", "error", "tickets", "started_at", "merged", "odc_stage")}
+                                     "checked_at", "reply", "start_reply", "reply_confirmed_at", "start_reply_confirmed_at",
+                                     "error", "tickets", "started_at", "merged", "odc_stage")}
         view["batch_rows"] = (s.get("approved_batch") or {}).get("rows")
         view["tickets"] = ticket_views(s)
         view["summary"] = summary(s)
@@ -328,20 +345,51 @@ class ReleaseFollowups:
         field = "start_reply" if started else "reply"
         if s.get(field) or (started and not jobs_started(s)):
             return
-        # 两个时间点各自占位。发送超时后保留记录，下一轮不得重复发送。
+        # 先记录本次消息摘要。若进程在发送期间退出，下一轮先核对群记录。
+        attempt = s.setdefault(field + "_attempt", {})
+        attempt.update(at=str(self.clock()), digest=reply_digest(self.co.config, s, started))
         s[field] = "发送中，勿重复发送"
         self._save(s)
         try:
             send_reply(self.co.config, s, started=started)
         except WorkChatUnavailable as exc:
             s[field] = ""
-            s["error"] = str(exc)
-        except Exception:
+            attempt["error"] = s["error"] = f"{delivery_error(exc)}，下轮重试"
+        except Exception as exc:
             s[field] = "发送结果待核实"
-            s["error"] = "请核对个人工作消息处理群，未自动重复发送"
+            attempt["error"] = s["error"] = f"{delivery_error(exc)}，等待核对群记录"
         else:
             s[field] = "已发送"
+            s.pop(field + "_attempt", None)
         self._save(s)
+
+    def _reconcile_replies(self, s, *, allow_retry):
+        for field in ("reply", "start_reply"):
+            if not needs_receipt(s, field):
+                continue
+            started = field == "start_reply"
+            attempt = s.get(field + "_attempt")
+            # 旧版开启通知没有发送摘要，只允许按原开启时间和完整正文认领已有消息。
+            since = attempt["at"] if attempt else s["started_at"]
+            digest = attempt["digest"] if attempt else reply_digest(self.co.config, s, started)
+            try:
+                found = read_reply_receipt(self.co.config, s, started=started, since=since, digest=digest)
+            except Exception:
+                found = None
+            if found:
+                s[field] = "已发送"
+                s[field + "_confirmed_at"] = found
+                s.pop(field + "_attempt", None)
+            elif (found == "" and allow_retry and attempt and not attempt.get("retried")
+                  and self.clock() >= datetime.fromisoformat(since) + timedelta(minutes=5)
+                  and reply_digest(self.co.config, s, started) == digest):
+                # 完整记录中确认缺失且正文未变，只允许一次补发。仍走合并、启用及目标群校验。
+                attempt["retried"] = True
+                s[field] = ""
+            else:
+                s[field] = "发送结果待核实"
+                continue
+            self._save(s)
 
     @staticmethod
     def _waiting_for_notice(s):
@@ -364,10 +412,10 @@ class ReleaseFollowups:
             self._save(s)
             try:
                 send_work_message(self.co.config, s, f"ODC #{ticket['id']} {status_label(ticket['status'])}", text)
-            except WorkChatUnavailable:
-                ticket.update(reported_status=previous, notice="未发送，稍后重试")
-            except Exception:
-                ticket["notice"] = "发送结果待核实"
+            except WorkChatUnavailable as exc:
+                ticket.update(reported_status=previous, notice=f"未发送，稍后重试（{delivery_error(exc)}）")
+            except Exception as exc:
+                ticket["notice"] = f"发送结果待核实（{delivery_error(exc)}）"
             else:
                 ticket["notice"] = "已发送"
             self._save(s)
@@ -409,6 +457,8 @@ class ReleaseFollowups:
         check_error = False
         s["error"] = ""
         try:
+            if action in ("tick", "refresh"):
+                self._reconcile_replies(s, allow_retry=action == "tick")
             if action in ("cancel", "pause"):
                 s.update(auto_at="", cancelled=True)
                 self._save(s)
@@ -417,9 +467,10 @@ class ReleaseFollowups:
             elif self._check_tickets(s, action):
                 # 未完成或失败的变更不得启动生产任务。
                 pass
-            elif (action == "tick" and not due and s.get("started_at")
-                  and s.get("start_reply") != "" and not self._waiting_for_notice(s)):
+            elif action == "tick" and not due and s.get("started_at") and not self._waiting_for_notice(s):
                 self._inspect(s, query, check_first=True)
+                if s.get("start_reply") == "":
+                    self._reply(s, started=True)
             else:
                 plan = self._verify(s, query, plan, task=task)
                 starting = action == "start" or (action == "tick" and due)
@@ -469,6 +520,8 @@ class ReleaseFollowups:
     def _check_external(self, s, plan=None):
         s["error"] = ""
         try:
+            if plan is None:
+                self._reconcile_replies(s, allow_retry=True)
             if not self._check_tickets(s, "release" if plan else "tick"):
                 plan = self._verify(s, self.query(), plan)
                 self._after_merge(s, plan, "tick")
@@ -484,7 +537,7 @@ class ReleaseFollowups:
         for tid in keys:
             with self.co._exec_lock:
                 s = self._get(tid)
-                waiting = self._waiting_for_notice(s) or s.get("odc_stage") == "waiting"
+                waiting = self._waiting_for_notice(s) or needs_receipt(s, "reply") or s.get("odc_stage") == "waiting"
                 watch_orders = needs_ticket_poll(s)
                 if tid.startswith("external/"):
                     if now >= s.get("poll_at", "") and (waiting or watch_orders):
@@ -494,7 +547,7 @@ class ReleaseFollowups:
                            and not any(t["status"] in FAILED_STATUSES for t in s["tickets"]))
                 first = s.get("started_at") and any(
                     job["running"] and job.get("first") not in ("成功", "失败") for job in s["jobs"].values())
-                notify = waiting or (s.get("start_reply") == "" and jobs_started(s))
+                notify = waiting or needs_receipt(s, "start_reply") or (s.get("start_reply") == "" and jobs_started(s))
                 check_sql = s["pending"] and not s["tickets"]
                 if now >= s.get("poll_at", "") and (due or first or check_sql or watch_orders or notify):
                     try:

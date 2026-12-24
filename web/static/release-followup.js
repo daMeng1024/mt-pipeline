@@ -35,8 +35,8 @@ function releaseFollowupHtml(t, rel) {
   return `<div style="display:grid;gap:7px;margin-top:10px;font-size:13px">
     ${task}
     ${spec.blocked ? `<div style="color:#92400e">${esc(spec.blocked)}</div>` : ''}
-    ${state.reply ? `<div>上线通知 · ${esc(state.reply)}</div>` : ''}
-    ${state.start_reply ? `<div>定时任务开启通知 · ${esc(state.start_reply)}</div>` : ''}
+    ${state.reply ? `<div>上线通知 · ${esc(state.reply)}${state.reply_confirmed_at ? '（群消息时间 ' + esc(state.reply_confirmed_at) + '）' : ''}</div>` : ''}
+    ${state.start_reply ? `<div>定时任务开启通知 · ${esc(state.start_reply)}${state.start_reply_confirmed_at ? '（群消息时间 ' + esc(state.start_reply_confirmed_at) + '）' : ''}</div>` : ''}
     ${state.error ? `<div style="color:var(--danger)">${esc(state.error)}</div>` : ''}
     <div class="row" style="gap:6px;flex-wrap:wrap">${buttons.join('')}
       <span class="hint">仅复核本次上线，不重复提单或操作 MR</span></div>

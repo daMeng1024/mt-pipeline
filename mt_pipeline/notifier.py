@@ -7,9 +7,12 @@ import hashlib
 import hmac
 import json
 import shutil
+import socket
+import ssl
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -68,11 +71,12 @@ class ShaniuNotifier:
     ) -> Tuple[bool, str]:
         """通过钉钉群自定义机器人 Webhook 发送 Markdown 消息（左侧机器人气泡，绝不自触发）。"""
         dc = self.config.dingtalk_control
-        return self.send_robot_markdown(dc.webhook_url, dc.webhook_secret, title, body)
+        sent, reason = self.send_robot_markdown(dc.webhook_url, dc.webhook_secret, title, body)
+        return bool(sent), reason
 
     @staticmethod
-    def send_robot_markdown(webhook_url: str, secret: str, title: str, body: str) -> Tuple[bool, str]:
-        """仅投递到指定的机器人。调用方决定是否允许其他通道。"""
+    def send_robot_markdown(webhook_url: str, secret: str, title: str, body: str) -> Tuple[Optional[bool], str]:
+        """True 已受理，False 明确未发出或被拒绝，None 结果未知。仅返回脱敏原因。"""
         url = _build_signed_webhook_url(webhook_url, secret)
         if not url:
             return False, "未配置 webhook_url"
@@ -96,11 +100,20 @@ class ShaniuNotifier:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 raw = resp.read().decode("utf-8", errors="replace").strip()
             data = json.loads(raw) if raw else {}
-            if data.get("errcode") == 0:
+            code = data.get("errcode") if isinstance(data, dict) else None
+            if type(code) is not int:
+                return None, "钉钉回执缺少有效错误码"
+            if code == 0:
                 return True, "群机器人消息已发送"
-            return False, "群机器人未确认发送成功"
+            return False, f"钉钉拒绝发送（errcode={code}）"
+        except urllib.error.HTTPError as exc:
+            # 拒绝请求的客户端错误和网关异常不同，后者可能已转交给钉钉。
+            rejected = exc.code in (400, 401, 403, 404, 413, 429)
+            return (False if rejected else None), f"钉钉接口 HTTP {exc.code}"
         except Exception as exc:
-            return False, f"群机器人发送异常（{type(exc).__name__}）"
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            unsent = isinstance(cause, (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError))
+            return (False if unsent else None), f"群机器人发送异常（{type(cause).__name__}）"
 
     def send_to_control_group(
         self,

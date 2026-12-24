@@ -1,8 +1,10 @@
 """由傻妞1号向个人工作消息处理群发送上线、工单和定时任务通知。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from mt_pipeline.notifier import ShaniuNotifier
@@ -138,7 +140,7 @@ def ticket_text(state, ticket, previous, *, base_url=""):
 
 
 class WorkChatUnavailable(FollowupError):
-    """尚未调用发送接口，可在下一轮重新核验。"""
+    """确认消息未送达，可在下一轮重新核验。"""
 
 
 def _work_group(config, state):
@@ -180,17 +182,70 @@ def send_work_message(config, state, title, text):
     except Exception:
         raise WorkChatUnavailable(f"无法核实{WORK_GROUP}群，本轮未发送") from None
     token, secret = _work_robot(config)
-    sent, _ = ShaniuNotifier.send_robot_markdown(token, secret, title, text)
-    if not sent:
-        raise FollowupError(f"{WORK_GROUP}群通知未确认成功，请先检查群记录")
+    sent, reason = ShaniuNotifier.send_robot_markdown(token, secret, title, text)
+    if sent is False:
+        raise WorkChatUnavailable(f"傻妞1号未发送，{reason}")
+    if sent is not True:
+        raise FollowupError(f"傻妞1号发送结果待核实，{reason}")
+
+
+def _reply_content(config, state, started):
+    label, render = ("定时任务已开启", started_text) if started else ("Master 已合并", reply_text)
+    title = f"{'Bug' if state.get('kind') == 'bug' else 'Task'} #{state['zid']} {label}"
+    return title, render(state, base_url=config.paths.zentao_base_url)
+
+
+def _digest(text):
+    return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
+def reply_digest(config, state, started):
+    return _digest(_reply_content(config, state, started)[1])
+
+
+def read_reply_receipt(config, state, *, started, since, digest):
+    """返回匹配消息时间。空字符串表示完整记录中没有该消息，None 表示无法确定。"""
+    title, _ = _reply_content(config, state, started)
+    group = _work_group(config, state)
+    start = datetime.fromisoformat(since) - timedelta(seconds=5)
+    out = _run_dws(config, ["chat", "message", "list", "--group", group,
+                            "--time", start.strftime("%Y-%m-%d %H:%M:%S"),
+                            "--direction", "newer", "--limit", "100"])
+    result = out.get("result") or {}
+    rows = result.get("messages")
+    if out.get("success") is not True or not isinstance(rows, list):
+        return None
+    complete = result.get("hasMore") is False and result.get("retryable") is False
+    for msg in rows:
+        if (not isinstance(msg, dict) or msg.get("openConversationId") != group
+                or not msg.get("sender") or not msg.get("openMessageId") or not msg.get("messageType")
+                or (msg["messageType"] == "markdown" and not msg.get("markdownTitle"))):
+            complete = False
+            continue
+        try:
+            within_window = datetime.fromisoformat(msg.get("createTime")) >= start
+        except (TypeError, ValueError):
+            complete = False
+            continue
+        if not within_window:
+            complete = False
+            continue
+        content = msg.get("content")
+        same_body = isinstance(content, str) and _digest(content) == digest
+        if (msg["sender"] == "傻妞1号" and msg.get("messageType") == "markdown"
+                and msg.get("markdownTitle") == title and same_body):
+            return msg["createTime"]
+        # 同标题、同正文或不完整的消息都可能是目标消息，不能当作缺失。
+        if msg.get("markdownTitle") == title or same_body or not isinstance(content, str):
+            complete = False
+    return "" if complete else None
 
 
 def send_reply(config, state, *, started=False):
     if started and not jobs_started(state):
         raise FollowupError("未确认 EP、MX 定时任务均已开启")
-    label, render = ("定时任务已开启", started_text) if started else ("Master 已合并", reply_text)
-    title = f"{'Bug' if state.get('kind') == 'bug' else 'Task'} #{state['zid']} {label}"
-    send_work_message(config, state, title, render(state, base_url=config.paths.zentao_base_url))
+    title, text = _reply_content(config, state, started)
+    send_work_message(config, state, title, text)
 
 
 def jobs_started(state):
