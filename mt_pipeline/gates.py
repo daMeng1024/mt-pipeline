@@ -1008,21 +1008,36 @@ def collect_review_diff_bundle(
 
     # 3. 新增未跟踪文件内容（最多前 8 个文件，避免超大二进制）
     untracked_blocks: List[str] = []
+    incomplete: List[str] = []
     for c in changed:
         if c["status"] == "??":
             fp = repo_path / c["path"]
-            if fp.is_file() and fp.stat().st_size < 64_000:
+            if not fp.is_file():
+                continue
+            if len(untracked_blocks) >= 8 or fp.stat().st_size >= 64_000:
+                incomplete.append(c["path"])
+            else:
                 try:
                     body = fp.read_text(encoding="utf-8", errors="replace")
                     untracked_blocks.append(f"#### 新增文件 `{c['path']}`\n```\n{body[:6000]}\n```")
+                    if len(body) > 6000:
+                        incomplete.append(c["path"])
                 except Exception:
-                    pass
+                    incomplete.append(c["path"])
     if untracked_blocks:
-        diff_parts.append("### 新增未跟踪文件\n" + "\n\n".join(untracked_blocks[:8]))
+        diff_parts.append("### 新增未跟踪文件\n" + "\n\n".join(untracked_blocks))
 
     combined = "\n\n".join(diff_parts)
     if len(combined) > max_chars:
-        combined = combined[:max_chars] + "\n\n...(diff 过长已截断，请按需在仓库中用只读工具查看完整文件)..."
+        # 每个文件片段到下一片段开头为止，结尾落在截断点之后的都没有完整展示。
+        marks = [(m.start(), m[1] or m[2]) for m in re.finditer(
+            r"(?m)^(?:diff --git a/.+? b/(.+)|#### 新增文件 `(.+)`)$", combined)]
+        ends = [start for start, _ in marks[1:]] + [len(combined)]
+        incomplete += [path for (_, path), end in zip(marks, ends) if end > max_chars]
+        combined = combined[:max_chars] + "\n\n...(diff 过长已截断)..."
+    if incomplete:
+        combined += "\n\n以下文件未完整展示，下结论前必须用只读工具逐个查看：\n" + "\n".join(
+            f"- `{path}`" for path in dict.fromkeys(incomplete))
 
     return "\n".join(status_lines) or "（无未提交改动）", combined or "（无代码差异）"
 

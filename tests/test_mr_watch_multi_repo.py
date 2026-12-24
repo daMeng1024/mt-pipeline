@@ -170,7 +170,7 @@ def test_long_batch_keeps_last_repository_in_triage_and_fix(review, tmp_path):
     text = mr_watch.format_mr_comments_for_fix(comments)
     args = dict(config=poller.config, task=task, workspace=ws, repo_path=tmp_path, diff_bundle="")
     triage = build_mr_triage_prompt(**args, comments_text=text)
-    fix = build_fix_fresh_prompt(**args, reason_label="MR", issue_details=text, is_mr_fix=True)
+    fix = build_fix_fresh_prompt(**args, reason_label="MR", issue_details=text)
     assert "所有目录均禁止写入" in triage and "已绑定可修改" not in triage
     for prompt in (triage, fix):
         assert "/cloud" in prompt and "/web" in prompt

@@ -149,6 +149,12 @@ def _parse_json_object(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+# 审查一次看全改动，避免每轮只看到截断后的前半部分。
+REVIEW_DIFF_MAX_CHARS = 60_000
+# Linux 单个命令行参数上限为 128 KiB，给引擎追加内容留出余量。
+PROMPT_ARG_MAX_BYTES = 120_000
+
+
 class PipelineRunner:
     """单机状态机引擎：同一任务串行推进，不同任务可独立并发执行，全事件通过 TaskEventBus 推 SSE。"""
 
@@ -364,23 +370,34 @@ class PipelineRunner:
             )
             return st_sum, diff_txt, br_changed
 
-        per_budget = max(4000, max_chars // len(bound))
+        # 先满足改动小的仓库，剩余额度留给改动大的仓库，避免平分后两边都被截断。
+        existing = [b for b in bound if Path(b["repo_path"]).exists()]
+        collected = {
+            b["repo_slot"]: collect_review_diff_bundle(
+                Path(b["repo_path"]), self.config.git.ignored_untracked, max_chars=max_chars
+            )
+            for b in existing
+        }
+        left = max_chars
+        for idx, b in enumerate(sorted(existing, key=lambda b: len(collected[b["repo_slot"]][1]))):
+            share = max(4000, left // (len(existing) - idx))
+            if len(collected[b["repo_slot"]][1]) > share:
+                collected[b["repo_slot"]] = collect_review_diff_bundle(
+                    Path(b["repo_path"]), self.config.git.ignored_untracked, max_chars=share
+                )
+            left -= len(collected[b["repo_slot"]][1])
         st_parts: List[str] = []
         diff_parts: List[str] = []
         all_changed: List[str] = []
-        for b in bound:
+        for b in existing:
             rp = Path(b["repo_path"])
-            if not rp.exists():
-                continue
             head = f"[{b['project']} / {b['repo_slot']}]"
-            st_one, diff_one = collect_review_diff_bundle(
-                rp, self.config.git.ignored_untracked, max_chars=per_budget
-            )
+            st_one, diff_one = collected[b["repo_slot"]]
             st_parts.append(f"{head}\n{st_one}")
             diff_parts.append(f"### 仓库 {head}（`{rp}`）\n{diff_one}")
             for rel in collect_branch_changed_files(rp, self.config.git.ignored_untracked):
                 all_changed.append(f"{b['repo_slot']}::{rel}")
-        return "\n\n".join(st_parts), "\n\n".join(diff_parts)[:max_chars], all_changed
+        return "\n\n".join(st_parts), "\n\n".join(diff_parts), all_changed
 
     def _ensure_bound_repos_for_implement(
         self, task_id: int, *, skip_branch_prepare: bool = False
@@ -813,12 +830,13 @@ class PipelineRunner:
         *,
         feedback: str,
         fresh_session: bool = True,
+        retest_ids: Optional[List[str]] = None,
         sync: bool = False,
     ) -> None:
         """基于人工代码意见发起定点返工（已释放槽位自动续接原分支，修完停在闸门 B，绝不自动 push）。"""
         if sync:
             self._run_code_feedback(
-                task_id, feedback=feedback, fresh_session=fresh_session
+                task_id, feedback=feedback, fresh_session=fresh_session, retest_ids=retest_ids
             )
         else:
             self._spawn(
@@ -826,6 +844,7 @@ class PipelineRunner:
                 self._run_code_feedback,
                 feedback=feedback,
                 fresh_session=fresh_session,
+                retest_ids=retest_ids,
             )
 
     def start_acceptance_confirmation(self, task_id: int, coordinator, req: ConfirmAcceptanceRequest) -> None:
@@ -1103,7 +1122,7 @@ class PipelineRunner:
             ws = self._load_workspace(task)
             cases = rework.plan_cases(ws.read_text(ws.plan_path))
             self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
-                validation_cases=cases, approval_notes=extra_instructions, retest={},
+                validation_cases=cases, approval_notes=extra_instructions, retest={}, accepted_skips=[],
             ))
             self._stage_implement(
                 task_id, extra_instructions=extra_instructions, resume_prompt=None
@@ -1208,9 +1227,18 @@ class PipelineRunner:
                     return
                 verdict = parse_review_verdict(ws.read_text(ws.review_report_path))
                 issues = [i for i in verdict.issues if not i.startswith("[P2]")]
+                key_skipped = current_selftest(task, ws).get("key_skipped") or []
+                if key_skipped:
+                    issues.insert(0, f"接受关键场景 {'、'.join(key_skipped)} 未验证")
                 accepted = f"人工确认放行：{note.strip() or '按本次审查记录'}\n" + "\n".join(issues)
-                self.db.mutate_extra_context(task_id, lambda ctx: ctx.setdefault(
-                    "review_acceptances", []).append(accepted[:3000]))
+
+                def accept(ctx: Dict[str, Any]) -> None:
+                    ctx.setdefault("review_acceptances", []).append(accepted[:3000])
+                    if key_skipped:
+                        ctx["accepted_skips"] = sorted({*(ctx.get("accepted_skips") or []), *key_skipped})
+                        ctx["selftest_gate"].pop("key_skipped", None)
+
+                self.db.mutate_extra_context(task_id, accept)
                 self.db.add_event(
                     task_id,
                     "REVIEW_P0_IGNORED",
@@ -1270,6 +1298,7 @@ class PipelineRunner:
         *,
         feedback: str,
         fresh_session: bool = True,
+        retest_ids: Optional[List[str]] = None,
     ) -> None:
         try:
             task, _ = self._ensure_existing_branch_bound_repos(task_id)
@@ -1282,8 +1311,10 @@ class PipelineRunner:
             self.db.add_event(
                 task_id,
                 "CODE_FEEDBACK_SUBMITTED",
-                f"人工提交代码修改意见（{mode_tag}，按实际改动复测）：{fb_clean[:240]}",
-                {"feedback": fb_clean, "fresh_session": fresh_session},
+                f"人工提交代码修改意见（{mode_tag}，"
+                + (f"人工指定复测 {'、'.join(retest_ids)}" if retest_ids else "按实际改动复测")
+                + f"）：{fb_clean[:240]}",
+                {"feedback": fb_clean, "fresh_session": fresh_session, "retest_ids": retest_ids or []},
             )
             if fresh_session:
                 _, diff_bundle, _ = self._collect_task_review_bundle(
@@ -1312,6 +1343,7 @@ class PipelineRunner:
                 skip_branch_prepare=True,
                 retry_reason_label="人工代码意见定点修改",
                 retest_target=fb_clean,
+                retest_ids=retest_ids,
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -1506,7 +1538,6 @@ class PipelineRunner:
                     repo_path=repo_path,
                     reason_label="GitLab MR 审核人评审意见（changes-requested）",
                     issue_details=comments_text,
-                    is_mr_fix=True,
                     diff_bundle=diff_bundle,
                     user_note=extra_note,
                     triage_summary=triage_summary,
@@ -3012,6 +3043,7 @@ class PipelineRunner:
         retry_reason_label: str = "",
         continuation: int = 0,
         retest_target: Optional[str] = None,
+        retest_ids: Optional[List[str]] = None,
         comparison: tuple[rework.Snapshot | None, str, str] | None = None,
     ) -> None:
         task = self.db.get_task(task_id)
@@ -3019,7 +3051,8 @@ class PipelineRunner:
         prior_status = task["status"]
         if retest_target is not None or not resume_prompt:
             self.db.mutate_extra_context(
-                task_id, lambda extra: extra.update(retest_target=(retest_target or "").strip()[:5000])
+                task_id, lambda extra: extra.update(
+                    retest_target=(retest_target or "").strip()[:5000], retest_ids=retest_ids or [])
             )
         self.db.update_task(
             task_id,
@@ -3098,13 +3131,13 @@ class PipelineRunner:
             return build_fix_fresh_prompt(
                 config=self.config, task=task, workspace=ws, repo_path=repo_path,
                 reason_label=retry_reason_label or "编码续聊失效", issue_details=original,
-                diff_bundle=diff, is_mr_fix=True,
+                diff_bundle=diff,
                 product_answers=(extra.get("mr_watch") or {}).get("product_answers", ""),
             )
 
         if resume_prompt and not fresh_session and not prev_sid:
             prompt = restore_context(resume_prompt)
-        context = rework_context(task, ws) if resume_prompt else rework.case_text(cases)
+        context = rework_context(task, ws, prompt=prompt) if resume_prompt else rework.case_text(cases)
         if resume_prompt:
             context += (
                 "\n历史问题仅作参考，严格按本轮指定范围修复。若可确定受影响的验收编号，"
@@ -3214,6 +3247,10 @@ class PipelineRunner:
                 before, after, baseline="" if pending_schema_files(ws) else baseline, cases=cases, target=retest_target,
                 report=report,
             )
+            manual_ids = extra.get("retest_ids") or []
+            if manual_ids and policy["scope"] not in ("unchanged", "docs"):
+                policy = dict(policy, scope="manual", ids=manual_ids,
+                              reason=f"人工指定复测 {'、'.join(manual_ids)}。系统判断：{policy['reason']}")
             policy["keep_draft"] = (policy["scope"] == "unchanged"
                                     and prior_status == TaskStatus.WAIT_MR_APPROVAL.value
                                     and not parse_review_verdict(ws.read_text(ws.review_report_path)).needs_decision)
@@ -3625,7 +3662,8 @@ class PipelineRunner:
         policy = extra.get("retest") or {}
         start = rework.snapshot(task, self.config.git.ignored_untracked, ws.read_text(ws.plan_path))
         fingerprint = start.fingerprint if start else ""
-        if policy.get("ids") and (schema_files or not fingerprint or fingerprint != policy.get("fingerprint")
+        # 人工指定范围时表结构仍会先只读核对，不因存在 DDL 扩大为完整回归。
+        if policy.get("ids") and ((schema_files and policy.get("scope") != "manual") or not fingerprint or fingerprint != policy.get("fingerprint")
                                   or not set(prior.get("failed_ids", [])) <= set(policy["ids"])):
             policy = dict(policy, scope="full", ids=[], reason="构建后代码变化或无法核实，完整回归")
             extra["retest"] = policy
@@ -3643,7 +3681,8 @@ class PipelineRunner:
             raw_sid=raw_prev_sid,
         )
         resumed_prog = (
-            prepare_resume_progress(ws.selftest_progress_path, implementation=ws.implement_report_path, required=required)
+            prepare_resume_progress(ws.selftest_progress_path, implementation=ws.implement_report_path,
+                                    required=required, reopen=prior.get("key_skipped"))
             if resume else None
         )
         if resumed_prog:
@@ -3767,7 +3806,8 @@ class PipelineRunner:
             ws.touch_report_updated_at(ws.selftest_report_path)
             report_text = ws.read_text(ws.selftest_report_path)
 
-        gate = assess_selftest(progress, report_text, required, pending["failed_ids"], require_schema=bool(schema_files))
+        gate = assess_selftest(progress, report_text, required, pending["failed_ids"],
+                               require_schema=bool(schema_files), accepted_skips=extra.get("accepted_skips"))
         gate.update(fingerprint=fingerprint, targeted=bool(policy.get("ids")))
         cases = rework.append_cases(extra.get("validation_cases") or [], progress)
         self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(selftest_gate=gate, validation_cases=cases))
@@ -3805,7 +3845,7 @@ class PipelineRunner:
         eng_cfg.readonly = True
 
         status_summary, diff_bundle, branch_changed = self._collect_task_review_bundle(
-            task
+            task, max_chars=REVIEW_DIFF_MAX_CHARS
         )
         mr_fixing_files = [
             str(c.get("file_path") or "")
@@ -3824,15 +3864,25 @@ class PipelineRunner:
                 f"范围预检发现 {len(out_of_scope_files)} 个方案未提及的非测试改动文件：{', '.join(out_of_scope_files[:5])}",
                 {"out_of_scope_files": out_of_scope_files},
             )
-        prompt = build_review_prompt(
-            config=self.config,
-            task=task,
-            workspace=ws,
-            repo_path=repo_path,
-            status_summary=status_summary,
-            diff_bundle=diff_bundle,
-            out_of_scope_files=out_of_scope_files,
-        )
+        def review_prompt(diff: str) -> str:
+            return build_review_prompt(
+                config=self.config,
+                task=task,
+                workspace=ws,
+                repo_path=repo_path,
+                status_summary=status_summary,
+                diff_bundle=diff,
+                out_of_scope_files=out_of_scope_files,
+            )
+
+        prompt = review_prompt(diff_bundle)
+        overflow = len(prompt.encode()) - PROMPT_ARG_MAX_BYTES
+        if overflow > 0:
+            # claude 和 agy 通过命令行参数接收提示词，超出单参数上限会直接启动失败。
+            _, diff_bundle, _ = self._collect_task_review_bundle(
+                task, max_chars=max(8000, len(diff_bundle) - overflow)
+            )
+            prompt = review_prompt(diff_bundle)
 
         before_dirty = snapshot_dirty_fingerprint(
             repo_path, self.config.git.ignored_untracked
@@ -3890,6 +3940,10 @@ class PipelineRunner:
             verdict.needs_decision = True
             verdict.issues.insert(0, "[自测失败] " + gate["detail"])
             verdict.summary = f"自测未通过，待统一处理。{gate['detail']}。代码审查意见：{verdict.summary}"
+        elif key_skipped := gate.get("key_skipped"):
+            verdict.needs_decision = True
+            verdict.issues.insert(0, "[关键场景未验证] " + gate["detail"])
+            verdict.summary = f"关键场景 {'、'.join(key_skipped)} 未验证，待你决定补测或接受。代码审查意见：{verdict.summary}"
         self.db.finish_step_run(
             run_id,
             status="SUCCESS",
@@ -3934,7 +3988,8 @@ class PipelineRunner:
                 body_preview = review_excerpt
             actions = ("请按审查意见一并修复，或回到自测补测。业务自测失败不能忽略。"
                        if gate.get("status") == "fail" else
-                       format_next_actions_menu(TaskStatus.WAIT_REVIEW_DECISION.value, task["zentao_id"]))
+                       ("关键场景未验证，可在控制台回到自测补测，忽略即表示接受未验证。\n" if gate.get("key_skipped") else "")
+                       + format_next_actions_menu(TaskStatus.WAIT_REVIEW_DECISION.value, task["zentao_id"]))
             self._notify(
                 task_id,
                 f"【自测与审查待决策】#{task['zentao_id']} {task['title']}\n"

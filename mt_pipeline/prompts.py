@@ -29,6 +29,17 @@ IMPLEMENT_RESULT_RULE = """
 已批准的功能漏项也是修复范围。不得将其留给下一阶段；不得扩大用户明确限定的本轮范围。
 用户或产品尚未确认的取舍不自行拍板。最后回复也须如实反映完成度。
 """
+REVIEW_CHECKLIST = (
+    "①失败不能当成功：异常被吞、超时、空结果或未加载完时，是否仍记成功或阻止了重试？"
+    "②加锁后是否重新查询并复核条件？关联单号、状态能否被其他入口改掉？累加类操作重复提交会怎样？"
+    "③切换单号、模板、页签或重开弹窗后，旧值是否残留？迟到的响应会不会覆盖新结果？按钮能否连点？"
+    "④空值、0、负数、小数位、系统占位值（如 system）、已取消或作废数据是否正确处理？"
+    "⑤字段、列名、提示文案、显示与隐藏时机，与需求原文和已批准方案逐句一致吗？"
+    "⑥列表、计数、导出、复制等同一条件的入口是否一致？"
+    "⑦项目规则文件（AGENTS.md）对注释、测试类提交、批量更新等的要求是否满足？"
+)
+
+
 PLAN_BOUNDARIES = (
     "逐项检查四个问题，相关的写入方案与验收场景，不适用的简述原因。"
     "①作废或撤销时关联单据如何处理？②并发修改和页面缓存如何校验？"
@@ -38,6 +49,8 @@ PLAN_BOUNDARIES = (
     "未核实的前提单独列出，不能当作已保证。有业务取舍的列入待确认项。"
     "在独立的「## 自测验证清单」中使用 Markdown 三列表 | 编号 | 场景 | 操作与预期 |，"
     "每个独立业务检查点一行，首行为 1.1 主流程，此后沿用稳定的数字编号如 2.1，包含相关反例。"
+    "缺了就无法证明需求可用的场景（通常 1～3 个，含只有访问真实外部页面或接口才能证明的），"
+    "在场景列开头写 [关键]。它们被跳过时不算自测通过。"
     "准备、构建、单测、授权条件放在表外，后续修订不可将旧编号换成另一场景。"
     "涉及表结构变更时列明测试库前置条件，批准方案不授权执行 SQL。"
 )
@@ -365,7 +378,7 @@ def build_analyze_prompt(
 3. 根因或业务口径核实（附代码文件与行号、数据证据）
 4. 最小改动方案（列出具体文件、方法与复用说明；若有 DDL/配置变更单独列明）
    {PLAN_BOUNDARIES}
-5. 自测验证清单（具体到单测类、页面入口/接口、预期数据变化；同时给出推荐自测模式：`unit_only` / `auto_local` / `manual_local`；若造数或自测步骤会直接/间接触发外部三方 API，如海外仓/元仓推单、三方物流打单、电商平台回传等，必须用「⚠️ 涉及外部 API：<说明>」醒目标出供用户在闸门 A 决定是否显式授权）
+5. 自测验证清单（具体到单测类、页面入口/接口、预期数据变化；同时给出推荐自测模式：`unit_only` / `auto_local` / `manual_local`；若造数或自测步骤会直接/间接触发外部三方 API，如海外仓/元仓推单、三方物流打单、电商平台回传等，必须用「⚠️ 涉及外部 API：<说明>」醒目标出供用户在闸门 A 决定是否显式授权，并写明建议的白名单范围。对话里的口头同意不会自动生效。不涉及时不要写此标记）
 6. 待确认取舍点（**必须明确拆成两个小节**，已确认项移出，没有则写“无”）：
    - `### 5.1 技术/研发待确认`：只放表字段关联、DDL 策略、并发/缓存、兼容/架构等需开发自己拍板的技术问题；
    - `### 5.2 业务/需求待确认（问产品）`：只放业务口径、规则、原型差异、按钮权限、交互等需产品拍板的问题；**必须写成产品看得懂的大白话**（禁止出现 `.java` 类名、代码行号、数据库表名/字段名），每条给出我方推荐方案，方便产品直接按序号回复确认。
@@ -436,6 +449,7 @@ def build_implement_prompt(
 2. 严格按已批准的方案实现代码和对应聚焦单元测试；若涉及 DDL/配置 SQL，**不要放进业务仓库 git diff**，写入 `{workspace.sql_pending_dir}`（DDL 不写 `AFTER`、表级选项只写 `COMMENT` 和 `TABLEGROUP='total'`）。
 3. 本阶段结束后，流水台程序会**独立按各绑定项目契约逐仓执行编译和聚焦单测（BUILD_TEST 硬门禁）**；你只需专注把代码和单测写正确，不要绕过构建锁直接跑重构建。
 4. 严禁虚报未执行过的验证。
+5. 写完后对照已批准方案逐条自查，再按以下清单检查全部改动（含前端），发现问题直接修好：{REVIEW_CHECKLIST}
 
 {harness_block}{multi_repo_block}## 任务上下文
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
@@ -495,7 +509,7 @@ def build_fix_review_resume_prompt(
     return f"""独立代码审查发现需要修复的问题，用户已指示按审查意见修复（最小改动，只修确凿问题，不借机重构，不提交不 push）：
 
 ## 独立审查报告
-{review_md[:5000]}
+{review_md}
 {note_block}
 
 请逐项核实并修复真实缺陷（若某条审查意见与事实不符，在 `{workspace.implement_report_path}` 中用代码证据说明原因即可；报告最末尾输出 `TEST_DATA_DELTA: NONE` 或 `TEST_DATA_DELTA: <因修复需新增/调整的测试数据类型>`），完成后流水台会自动重跑 BUILD_TEST 与 REVIEW。
@@ -514,7 +528,6 @@ def build_fix_fresh_prompt(
     user_note: str = "",
     triage_summary: str = "",
     product_answers: str = "",
-    is_mr_fix: bool = False,
 ) -> str:
     """跨阶段打回 / MR 评审意见 / 多轮构建失败的全新上下文（Fresh Context）精炼修复提示词。"""
     plan_md = workspace.read_text(workspace.plan_path)
@@ -566,7 +579,7 @@ def build_fix_fresh_prompt(
 {diff_bundle[:14000]}
 
 ## 待修复问题清单（{reason_label}）
-{issue_details if is_mr_fix else issue_details[:6000]}
+{issue_details}
 {triage_block}{product_block}{note_block}
 
 ## 输出要求
@@ -764,11 +777,13 @@ def build_prep_selftest_data_delta_prompt(
 """
 
 
-def rework_context(task: dict, workspace: TaskWorkspace) -> str:
-    """供编码与审查共享的历史证据，不把旧意见自动升级为新需求。"""
+def rework_context(task: dict, workspace: TaskWorkspace, *, prompt: str = "") -> str:
+    """供编码与审查共享的历史证据，不把旧意见自动升级为新需求。prompt 已含审查报告时不再重复附带。"""
     extra = task.get("extra_context") or {}
     gate = current_selftest(task, workspace)
-    review = workspace.read_text(workspace.review_report_path)
+    review = workspace.read_text(workspace.review_report_path).strip()
+    if review and review in prompt:
+        review = ""
     decisions = extra.get("review_acceptances") or []
     return (
         case_text(extra.get("validation_cases") or [])
@@ -777,7 +792,7 @@ def rework_context(task: dict, workspace: TaskWorkspace) -> str:
         + ("\n## 自测结论与复现记录\n" + gate["detail"] + "\n"
            + workspace.read_text(workspace.selftest_report_path)[:2600] if gate else "")
         + (f"\n## 上一轮审查（历史参考，完整记录见 {workspace.review_report_path}）\n"
-           + review[:4000] if review else "")
+           + review if review else "")
     )
 
 
@@ -1057,14 +1072,17 @@ def build_review_prompt(
    每个问题在风险等级之后用一个来源标签。[本次新增] 按风险分级，需求缺失必须阻断。以基线代码为证，历史缺陷直接影响本次流程标 [历史关联]，结论 NEEDS_FIX 交人工决定。
    [历史无关]、[优化建议]、[已确认] 只作关注项，不得标 P0 或需求缺失。已解决的问题不重复列入问题清单。重新提出已确认问题必须说明新增证据和影响。
    合并相同根因的自测与代码问题，列复现证据，不得忽略真实自测失败。
-5. 只报有确凿代码证据的真实问题，按 `[P0 阻断]`、`[P1 高风险]`、`[P2 建议]` 严格标注分级，每条给出准确文件路径和行号。
+5. **一次列全**：首轮就要看完全部变更文件（含前端页面、脚本、SQL 映射和单测），逐项核对以下清单，不得只报最先发现的几条：{REVIEW_CHECKLIST}
+   附带 diff 标明未完整展示的文件必须逐个读取。没有看完的文件在「改动范围核对」中写明，不得默认通过。
+   返工轮发现首版就有、上轮没报的问题，照常分级，并在描述中注明「上轮漏报」。
+6. 只报有确凿代码证据的真实问题，按 `[P0 阻断]`、`[P1 高风险]`、`[P2 建议]` 严格标注分级，每条给出准确文件路径和行号。
 
 {harness_block}{multi_repo_block}## 禅道与方案参考
 - 禅道：{task['item_type']}-{task['zentao_id']} | 标题：{task['title']}
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
 ### 原始需求要点（zentao.md）
-{zentao_md[:2500]}
+{zentao_md[:6000]}
 {req_block}
 ### 已批准方案（plan.md）
 {plan_md[:12000]}

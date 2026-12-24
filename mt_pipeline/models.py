@@ -155,6 +155,10 @@ class ApprovePlanRequest(BaseModel):
         default="",
         description="当 allow_external_api=true 时必填：允许触发的具体外部三方 API / 业务动作范围",
     )
+    deny_external_api: bool = Field(
+        default=False,
+        description="方案标注涉及外部 API 而本次不授权时，人工确认仍按严禁执行",
+    )
 
 
 class RejectPlanRequest(BaseModel):
@@ -212,6 +216,10 @@ class CodeFeedbackRequest(BaseModel):
         default=None,
         description="可选：本轮修改后切换自测模式（unit_only / auto_local / manual_local）",
     )
+    retest_ids: List[str] = Field(
+        default_factory=list,
+        description="可选：人工指定本轮复测的验收编号，留空由系统按实际改动判断",
+    )
 
 
 class UpdateDraftRequest(BaseModel):
@@ -261,6 +269,9 @@ class RetryStageRequest(BaseModel):
     )
     model: Optional[str] = Field(
         default=None, description="可选：本次重跑前切换该阶段模型名"
+    )
+    external_api_whitelist: str = Field(
+        default="", description="可选：重跑自测时补充授权的外部三方 API / 业务动作范围，留空沿用原授权"
     )
 
 

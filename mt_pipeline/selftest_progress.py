@@ -166,8 +166,11 @@ def _keep_on_resume(item: Dict[str, Any]) -> bool:
 def prepare_resume_progress(
     path: Path | str, *, implementation: Optional[Path] = None,
     required: Optional[List[Dict[str, str]]] = None,
+    reopen: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """保留已通过和明确排除项，把可重试的跳过项、未完成项和失败项恢复为待测。
+
+    reopen 是人工要求补测的关键场景，即使上次因未授权跳过也恢复为待测。
 
     若文件不存在或没有任何已结束的检查点，返回 None（按全新自测处理）。
     """
@@ -199,7 +202,7 @@ def prepare_resume_progress(
         if any(item.get(k) != case[k] for k in ("scenario", "title")):
             item.update(scenario=case["scenario"], title=case["title"], status="todo", note="")
     for it in data["items"]:
-        if not _keep_on_resume(it):
+        if it["id"] in (reopen or []) or not _keep_on_resume(it):
             it["status"] = "todo"
             it["evidence"] = []
             it["started_at"] = ""

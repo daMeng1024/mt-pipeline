@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from mt_pipeline.gates import parse_review_verdict
-from mt_pipeline.rework import append_cases, plan_cases, retest_scope, snapshot
+from mt_pipeline.rework import append_cases, external_api_notes, plan_cases, retest_scope, snapshot
 from mt_pipeline.selftest_progress import init_progress, prepare_resume_progress, set_item
 from mt_pipeline.stage_results import assess_selftest
 
@@ -153,3 +153,74 @@ def test_multi_repo_unchanged_backend_does_not_expand_frontend_retest(repo, tmp_
     assert result["ids"] == ["1.1", "2.1"]
     view.write_text("<button @click=\"submit()\">新文案</button>")
     assert classify(before, snapshot(task, [], PLAN), "调整展示文案")["scope"] == "full"
+
+
+@pytest.mark.parametrize(("line", "notes"), [
+    ("⚠️ 涉及外部 API：Winit 出库单查询", ["Winit 出库单查询"]),
+    ("- **⚠️ 涉及外部 API**：调用 `queryOrder`", ["调用 `queryOrder`"]),
+    ("⚠ 涉及外部三方API: 虾皮面单", ["虾皮面单"]),
+    ("⚠️ 涉及外部 API", ["方案未写明范围"]),
+    ("⚠️ 涉及外部 API：无", []),
+    ("⚠️ 涉及外部 API：不涉及。", []),
+    ("⚠️ 涉及外部 API：无头件查询接口", ["无头件查询接口"]),
+    ("本次不涉及外部 API", []),
+])
+def test_external_api_notes_only_count_marked_calls(line, notes):
+    assert external_api_notes(f"## 4. 自测\n{line}\n其他说明") == notes
+
+
+def test_skipped_key_case_is_reported_until_accepted():
+    cases = [
+        {"id": "1.1", "scenario": "主流程", "title": "提交成功"},
+        {"id": "2.1", "scenario": "推送", "title": "[关键] 三方收到新单号"},
+        {"id": "3.1", "scenario": "筛选", "title": "只显示匹配项"},
+    ]
+
+    def gate(statuses, **kw):
+        items = [dict(c, status=s, note="未授权外部 API") for c, s in zip(cases, statuses)]
+        return assess_selftest({"items": items}, "报告", cases, **kw)
+
+    got = gate(["pass", "skip", "skip"])
+    assert got["status"] == "warn" and got["key_skipped"] == ["2.1"]
+    assert "关键场景 2.1 未验证，不算自测通过" in got["detail"]
+    assert gate(["skip", "pass", "pass"])["key_skipped"] == ["1.1"]
+    assert "key_skipped" not in gate(["pass", "pass", "skip"])
+    accepted = gate(["pass", "skip", "pass"], accepted_skips=["2.1"])
+    assert accepted["status"] == "warn" and "key_skipped" not in accepted
+
+
+def test_reopen_retests_key_case_even_if_skipped_for_authorization(tmp_path):
+    path = tmp_path / "progress.json"
+    init_progress(path, [{"id": i, "title": i} for i in ("1.1", "2.1", "3.1")])
+    set_item(path, "1.1", "pass", "HTTP 200")
+    for key in ("2.1", "3.1"):
+        set_item(path, key, "skip", "未授权外部 API")
+    kept = {i["id"]: i["status"] for i in prepare_resume_progress(path)["items"]}
+    assert kept == {"1.1": "pass", "2.1": "skip", "3.1": "skip"}
+    opened = {i["id"]: i["status"] for i in prepare_resume_progress(path, reopen=["2.1"])["items"]}
+    assert opened == {"1.1": "pass", "2.1": "todo", "3.1": "skip"}
+
+
+def test_review_diff_lists_every_file_not_fully_shown(tmp_path):
+    from mt_pipeline.gates import collect_review_diff_bundle
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    git("init", "-b", "master")
+    git("config", "user.email", "t@e.cn")
+    git("config", "user.name", "t")
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_text("old\n")
+    git("add", ".")
+    git("commit", "-m", "init")
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_text(f"{name}\n" * 200)
+    _, full = collect_review_diff_bundle(tmp_path, [], max_chars=60_000)
+    assert "未完整展示" not in full
+    _, cut = collect_review_diff_bundle(tmp_path, [], max_chars=2000)
+    listed = cut.split("以下文件未完整展示")[1]
+    assert "`a.py`" not in listed and "`b.py`" in listed and "`c.py`" in listed
+    (tmp_path / "big.py").write_text("x" * 7000)
+    _, big = collect_review_diff_bundle(tmp_path, [], max_chars=60_000)
+    assert "`big.py`" in big.split("以下文件未完整展示")[1]

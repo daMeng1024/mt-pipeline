@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261222-6" />
+  <link rel="stylesheet" href="/static/style.css?v=20261224-1" />
 </head>
 <body>
   <header>
@@ -349,6 +349,10 @@
             <input type="text" id="retryModelInput" placeholder="留空按引擎默认模型" />
           </div>
         </div>
+        <div class="form-field" id="retryExtApiRow" style="display:none;">
+          <label for="retryExtApiWhitelist">授权本次自测调用的外部 API 范围（可选，留空沿用原授权，未列入的仍禁止）</label>
+          <input type="text" id="retryExtApiWhitelist" placeholder="例如：Winit 出库单查询，只读" />
+        </div>
         <div class="form-field">
           <label for="retryFeedbackInput">补充本次重跑的纠偏要求 / 指令（可选，支持 Ctrl+V 粘贴截图 / 拖拽图片）</label>
           <div class="reply-img-box" id="replyBox_retryModal"
@@ -390,8 +394,9 @@
       </div>
       <div class="modal-body">
         <div id="codeFeedbackHintBox" class="retry-stage-desc" style="margin-bottom:10px;"></div>
+        <div id="codeFeedbackIssues"></div>
         <div class="form-field">
-          <label for="codeFeedbackInput">输入要修改的问题清单（支持多条编号、Ctrl+V 粘贴截图 / 拖拽图片）*</label>
+          <label for="codeFeedbackInput">补充要修改的问题（已勾选审查意见时可不填，支持多条编号、Ctrl+V 粘贴截图 / 拖拽图片）</label>
           <div class="reply-img-box" id="replyBox_codeFeedbackModal"
             ondragover="event.preventDefault();this.classList.add('drag-over');"
             ondragleave="this.classList.remove('drag-over');"
@@ -425,6 +430,7 @@
             </select>
           </label>
         </div>
+        <div id="codeFeedbackRetest" style="margin-top:10px;"></div>
       </div>
       <div class="modal-foot">
         <button onclick="closeModal('codeFeedbackModal')">取消</button>
@@ -494,7 +500,8 @@
   <script src="/static/workbench.js?v=20261222-6"></script>
   <script src="/static/acceptance.js?v=20261222-6"></script>
   <script src="/static/requirement-sync.js?v=20261223-1"></script>
-  <script src="/static/app.js?v=20261223-1"></script>
+  <script src="/static/pick-list.js?v=20261224-1"></script>
+  <script src="/static/app.js?v=20261224-1"></script>
   <script src="/static/release-followup.js?v=20261224-1"></script>
   <script src="/static/release.js?v=20261223-2"></script>
   <script src="/static/cron.js?v=20261216-5"></script>

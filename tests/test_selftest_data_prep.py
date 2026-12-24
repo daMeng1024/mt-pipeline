@@ -446,3 +446,63 @@ def test_dingtalk_approve_external_api_guard_and_view_data_doc(tmp_path: Path) -
     runner.wait_for_idle(tid, timeout=15)
     task_reset = ctx.db.get_task(tid)
     assert resolve_external_api_policy(task_reset).allowed is False
+
+
+def test_plan_with_external_api_mark_needs_explicit_answer(tmp_path: Path, monkeypatch) -> None:
+    """方案标注了外部 API 时，页面和钉钉都必须明确授权或拒绝；重跑自测可以补授权。"""
+    from mt_pipeline.dingtalk_bot import DingTalkControlPoller
+    from mt_pipeline.workspace import TaskWorkspace
+
+    client, ctx = _build_mock_app(tmp_path)
+    poller = DingTalkControlPoller(ctx.config, ctx.db, ctx.runner, ctx.notifier, ctx.repo_pool, ctx.mr_poller)
+    ws = TaskWorkspace(tmp_path / "agent-workspace", tmp_path / "agent-workspace" / "tasks" / "19106-ext")
+    ws.write_text(ws.plan_path, "# 方案\n⚠️ 涉及外部 API：Winit 出库单查询\n")
+    tid = ctx.db.create_task(
+        zentao_id="19106", item_type="task", zentao_url="", title="外部接口", project="trade_cloud",
+        selftest_mode="auto_local",
+    )["id"]
+    approved, retried = [], []
+    monkeypatch.setattr(ctx.runner, "approve_plan_and_continue", lambda task_id, **kw: approved.append(task_id))
+    monkeypatch.setattr(ctx.runner, "retry_from_stage", lambda task_id, **kw: retried.append(kw["stage"]))
+    url = f"/api/tasks/{tid}"
+
+    def reset():
+        ctx.db.update_task(tid, status=TaskStatus.WAIT_PLAN_APPROVAL.value, current_stage="analyze",
+                           workspace_dir=str(ws.dir))
+        approved.clear()
+
+    def policy():
+        return resolve_external_api_policy(ctx.db.get_task(tid))
+
+    reset()
+    blocked = client.post(f"{url}/approve-plan", json={"selftest_mode": "unit_only"})
+    assert blocked.status_code == 409 and "Winit 出库单查询" in blocked.json()["detail"]
+    assert not approved and ctx.db.get_task(tid)["selftest_mode"] == "auto_local", "被拦下时不能改动任务"
+    assert client.post(f"{url}/approve-plan", json={"deny_external_api": True}).status_code == 200
+    assert approved == [tid] and not policy().allowed
+    reset()
+    allowed = {"allow_external_api": True, "external_api_whitelist": "Winit 出库单查询"}
+    assert client.post(f"{url}/approve-plan", json=allowed).status_code == 200
+    assert approved == [tid] and policy().whitelist == "Winit 出库单查询"
+    reset()
+    # 提交时改过的方案以提交内容为准。
+    assert client.post(f"{url}/approve-plan", json={"plan_content": "# 方案\n不调外部接口"}).status_code == 200
+
+    ws.write_text(ws.plan_path, "# 方案\n⚠️ 涉及外部 API：Winit 出库单查询\n")
+    reset()
+    reply = poller.handle_command(text="#19106 批准")
+    assert "尚未批准" in reply and "Winit 出库单查询" in reply and not approved
+    assert "方案已批准" in poller.handle_command(text="#19106 批准 不调外部API")
+    assert approved == [tid] and not policy().allowed
+    reset()
+    assert "方案已批准" in poller.handle_command(text="#19106 批准 允许外部API=Winit出库单查询")
+    assert approved == [tid] and policy().whitelist == "Winit出库单查询"
+
+    ctx.db.mutate_extra_context(tid, lambda extra: extra.update(allow_external_api=False, external_api_whitelist=""))
+    ctx.db.update_task(tid, status=TaskStatus.WAIT_REVIEW_DECISION.value, current_stage="review")
+    assert client.post(f"{url}/retry", json={"stage": "selftest"}).status_code == 200
+    assert not policy().allowed
+    again = client.post(f"{url}/retry", json={"stage": "selftest", "external_api_whitelist": "Winit 查询"})
+    assert again.status_code == 200 and policy().whitelist == "Winit 查询" and retried == ["selftest"] * 2
+    assert "EXTERNAL_API_AUTHORIZED" in [e["event_type"] for e in ctx.db.list_events(tid)]
+    poller.stop()

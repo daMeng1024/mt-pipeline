@@ -45,6 +45,16 @@ def plan_cases(plan: str) -> list[dict]:
     return cases
 
 
+def external_api_notes(plan: str) -> list[str]:
+    """方案按约定用「⚠️ 涉及外部 API：说明」标出的待授权调用。写明不涉及的不算。"""
+    notes = []
+    for line in plan.splitlines():
+        match = re.search(r"⚠\ufe0f?[\s*]*涉及外部\s*(?:三方\s*)?API[\s*]*[：:]?[\s*]*(.*)", line, re.I)
+        if match and not re.match(r"(?:无|没有|不涉及)(?:[。，,；;\s]|$)", match[1]):
+            notes.append(match[1].replace("*", "").strip()[:200] or "方案未写明范围")
+    return notes
+
+
 def append_cases(cases: list[dict], progress: dict | None) -> list[dict]:
     known = {c["id"] for c in cases}
     additions = []

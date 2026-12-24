@@ -1169,10 +1169,11 @@ function renderDetail() {
   const hasEnteredCoding = POST_CODE_STATUSES.includes(t.status) || Boolean((t.branch_name || '').trim());
   const selfGate = t.selftest_gate || {};
   const selfBlocked = ['blocked', 'fail'].includes(selfGate.status);
+  const keySkipped = !selfBlocked && Boolean(selfGate.key_skipped?.length);
   const retest = t.extra_context?.retest;
   const selfNotice = selfGate.detail && !['SELFTESTING', 'WAIT_MANUAL_SELFTEST'].includes(t.status) ? `
     <div class="gate-banner" style="overflow-wrap:anywhere;color:var(--${selfBlocked ? 'danger' : selfGate.status === 'warn' ? 'warn' : 'success'})">
-      <strong>${selfBlocked ? '自测未通过' : selfGate.status === 'warn' ? '自测有跳过项' : selfGate.reused ? '沿用已通过的自测结果' : '自测结果'}</strong>
+      <strong>${selfBlocked ? '自测未通过' : keySkipped ? '关键场景未验证' : selfGate.status === 'warn' ? '自测有跳过项' : selfGate.reused ? '沿用已通过的自测结果' : '自测结果'}</strong>
       · ${esc(selfGate.detail)}
       ${selfBlocked ? '<div>请修复或补测。忽略审查意见不能清除自测失败。</div>' : ''}
     </div>` : '';
@@ -1381,7 +1382,11 @@ function renderDetail() {
   // 独立审查 P0 / 需求缺失 / 越界阻断决策横幅
   const reviewDecisionHtml = t.status === 'WAIT_REVIEW_DECISION' ? `
     <div class="gate-banner" style="border-color:#dc2626;background:#fef2f2;">
-      <h3 style="color:#991b1b;">${selfBlocked ? '请一并核对自测与审查问题' : '独立审查发现阻断问题，请决策'}</h3>
+      <h3 style="color:#991b1b;">${selfBlocked ? '请一并核对自测与审查问题' : keySkipped ? `关键场景 ${esc(selfGate.key_skipped.join('、'))} 未验证，请决定补测或接受` : '独立审查发现阻断问题，请决策'}</h3>
+      ${pickListHtml(`decision-${t.id}`, t.review_issues, {
+        title: '勾选本轮要修复的审查意见，P2 默认不勾',
+        checked: text => !text.startsWith('[P2]'),
+      })}
       <div class="form-field">
         ${renderReplyComposer({
           taskId: t.id,
@@ -1408,8 +1413,8 @@ function renderDetail() {
       </div>
       <div class="row">
         <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'fix')">${selfBlocked ? '一并修复自测与审查问题' : '按审查意见自动修复'}</button>
-        ${selfBlocked ? `<button ${t.is_running ? 'disabled' : ''} onclick="retryPrompt(${t.id}, 'selftest')">回到自测补测</button>` : ''}
-        <button class="warn" ${t.is_running || selfBlocked ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'ignore')">已知晓，忽略阻断继续起草 MR</button>
+        ${selfBlocked || keySkipped ? `<button ${t.is_running ? 'disabled' : ''} onclick="retryPrompt(${t.id}, 'selftest')">回到自测补测</button>` : ''}
+        <button class="warn" ${t.is_running || selfBlocked ? 'disabled' : ''} onclick="submitReviewDecision(${t.id}, 'ignore')">${keySkipped ? '接受未验证的关键场景，继续起草 MR' : '已知晓，忽略阻断继续起草 MR'}</button>
       </div>
     </div>
   ` : '';
@@ -4690,7 +4695,7 @@ async function chatPlan(taskId, freshSession) {
   }
 }
 
-async function approvePlan(taskId) {
+async function approvePlan(taskId, deny_external_api = false) {
   const ed = document.getElementById('planEditor');
   const plan_content = ed ? ed.value : state.planDraftText;
   const extra_instructions = (document.getElementById('planExtraInput')?.value || getComposerDraft('planApprove')).trim();
@@ -4729,6 +4734,7 @@ async function approvePlan(taskId) {
         test_schema_ready,
         allow_external_api,
         external_api_whitelist: allow_external_api ? external_api_whitelist : '',
+        deny_external_api,
       }),
     });
     clearSlot('planApprove');
@@ -4738,7 +4744,13 @@ async function approvePlan(taskId) {
     toast('方案已批准，检查并同步需求变更后开始编码');
     await reloadSelectedDetail(true);
     await loadTasks();
-  } catch (e) { alert('操作失败：' + e.message); }
+  } catch (e) {
+    if (!deny_external_api && e.message.startsWith('方案标注涉及外部 API')) {
+      if (confirm(`${e.message}\n\n点「确定」按不授权继续，点「取消」返回勾选授权并填写范围。`)) return approvePlan(taskId, true);
+      return;
+    }
+    alert('操作失败：' + e.message);
+  }
 }
 
 async function submitManualSelftest(taskId, passed) {
@@ -4760,8 +4772,18 @@ async function submitManualSelftest(taskId, passed) {
 }
 
 async function submitReviewDecision(taskId, decision) {
-  const note = (document.getElementById('reviewDecisionNote')?.value || getComposerDraft('reviewDecision')).trim();
+  let note = (document.getElementById('reviewDecisionNote')?.value || getComposerDraft('reviewDecision')).trim();
   const images = getSlotImageFilenames('reviewDecision');
+  if (decision === 'fix') {
+    const pickId = `decision-${taskId}`;
+    const selfFailed = ['fail', 'blocked'].includes(state.selectedDetail?.task?.selftest_gate?.status);
+    if (pickLists[pickId] && !pickedIndexes(pickId).length && !note && !images.length && !selfFailed) {
+      alert('请至少勾选一条要修复的审查意见，或填写补充说明');
+      return;
+    }
+    const picked = pickedIssueText(pickId);
+    note = [picked, picked && selfFailed ? '自测失败项须一并修复。' : '', note].filter(Boolean).join('\n');
+  }
   const fresh_session = document.getElementById('chkReviewFresh') ? !!document.getElementById('chkReviewFresh').checked : true;
   const selftest_mode = document.getElementById('selReviewSelftestMode')?.value || undefined;
   try {
@@ -6362,6 +6384,15 @@ function openCodeFeedbackModal(taskId) {
   const inputEl = document.getElementById('codeFeedbackInput');
   if (inputEl) inputEl.value = '';
   clearSlot('codeFeedbackModal');
+  ['feedback', 'retest'].forEach(kind => resetPickList(`${kind}-${taskId}`));
+  document.getElementById('codeFeedbackIssues').innerHTML = pickListHtml(`feedback-${taskId}`, t?.review_issues, {
+    title: '最近一次审查意见，勾选本轮要改的，未勾选的只保留记录',
+  });
+  document.getElementById('codeFeedbackRetest').innerHTML = pickListHtml(
+    `retest-${taskId}`,
+    (t?.extra_context?.validation_cases || []).map(c => `${c.id} ${c.scenario} ${c.title}`),
+    { title: '指定复测场景，不勾选则由系统按实际改动判断', open: false },
+  );
   const freshEl = document.getElementById('codeFeedbackFresh');
   if (freshEl) freshEl.checked = true;
   const modeEl = document.getElementById('codeFeedbackSelftestMode');
@@ -6377,20 +6408,26 @@ function openCodeFeedbackModal(taskId) {
 async function submitCodeFeedbackModal() {
   const taskId = state.codeFeedbackTaskId;
   if (!taskId) return;
-  const feedback = (document.getElementById('codeFeedbackInput')?.value || getComposerDraft('codeFeedbackModal')).trim();
+  const issues = pickedIndexes(`feedback-${taskId}`).map(i => pickLists[`feedback-${taskId}`].items[i]);
+  const feedback = [
+    issues.length ? '处理以下审查意见（完整说明见审查报告），其余意见不改：\n' + issues.map((s, n) => `${n + 1}. ${s}`).join('\n') : '',
+    (document.getElementById('codeFeedbackInput')?.value || getComposerDraft('codeFeedbackModal')).trim(),
+  ].filter(Boolean).join('\n\n');
   const images = getSlotImageFilenames('codeFeedbackModal');
   if (!feedback && !images.length) {
-    alert('请先填写代码修改意见或附加截图');
+    alert('请先勾选审查意见、填写代码修改意见或附加截图');
     return;
   }
   const fresh_session = document.getElementById('codeFeedbackFresh') ? !!document.getElementById('codeFeedbackFresh').checked : true;
   const selftest_mode = document.getElementById('codeFeedbackSelftestMode')?.value || undefined;
+  const cases = state.selectedDetail?.task?.extra_context?.validation_cases || [];
+  const retest_ids = selftest_mode === 'auto_local' ? pickedIndexes(`retest-${taskId}`).map(i => cases[i].id) : [];
   const btn = document.getElementById('btnSubmitCodeFeedback');
   if (btn) btn.disabled = true;
   try {
     await api(`/api/tasks/${taskId}/code-feedback`, {
       method: 'POST',
-      body: JSON.stringify({ feedback, images, fresh_session, selftest_mode }),
+      body: JSON.stringify({ feedback, images, fresh_session, selftest_mode, retest_ids }),
     });
     clearSlot('codeFeedbackModal');
     closeModal('codeFeedbackModal');
@@ -6421,6 +6458,7 @@ function retryPrompt(taskId, forceStage = '') {
     `<option value="${esc(s.key)}" ${s.key === cur ? 'selected' : ''} title="${esc(s.desc)}">${esc(s.label)} (${esc(s.key)}) — ${esc(s.short)}</option>`
   ).join('');
   document.getElementById('retryFeedbackInput').value = '';
+  document.getElementById('retryExtApiWhitelist').value = '';
   clearSlot('retryModal');
   document.getElementById('retryResumeSession').checked = true;
   onRetryStageChange();
@@ -6440,6 +6478,7 @@ function onRetryStageChange() {
       <div>${esc(meta.desc)}</div>
     `;
   }
+  document.getElementById('retryExtApiRow').style.display = key === 'selftest' ? '' : 'none';
   const engRow = document.getElementById('retryEngineRow');
   if (engRow) {
     const isAi = BUDGET_STAGE_ORDER.includes(key);
@@ -6471,6 +6510,7 @@ async function submitRetryModal() {
   const resume_session = !!document.getElementById('retryResumeSession')?.checked;
   if (!stage) return;
   const payload = { stage, feedback, images, resume_session };
+  if (stage === 'selftest') payload.external_api_whitelist = document.getElementById('retryExtApiWhitelist').value.trim();
   if (BUDGET_STAGE_ORDER.includes(stage)) {
     const eng = document.getElementById('retryEngineSelect')?.value;
     const mod = (document.getElementById('retryModelInput')?.value || '').trim();

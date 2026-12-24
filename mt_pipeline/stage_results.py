@@ -46,9 +46,18 @@ def business_items(progress: dict | None) -> list[dict]:
     return [i for i in (progress or {}).get("items", []) if not str(i["id"]).startswith("0.")]
 
 
+def is_key_case(case: dict) -> bool:
+    """方案用 [关键] 标出缺了就无法证明需求可用的场景。1.1 约定为主流程，旧方案没有标记时也算。"""
+    return case["id"] == "1.1" or "[关键]" in f"{case.get('scenario', '')}{case.get('title', '')}"
+
+
 def assess_selftest(progress: dict | None, report: str, required: list[dict] | None = None,
-                    failed_ids: list[str] | None = None, *, require_schema: bool = False) -> dict:
-    """fail 仍需只读审查汇总，blocked 则留在自测补证。未通过的项不得靠下一轮跳过消除。"""
+                    failed_ids: list[str] | None = None, *, require_schema: bool = False,
+                    accepted_skips: list[str] | None = None) -> dict:
+    """fail 仍需只读审查汇总，blocked 则留在自测补证。未通过的项不得靠下一轮跳过消除。
+
+    key_skipped 是被跳过的关键场景，审查后由人工决定补测或接受，已接受的不再重复询问。
+    """
     stats = summarize(progress)
     counts = stats["counts"]
     items = (progress or {}).get("items", [])
@@ -67,6 +76,9 @@ def assess_selftest(progress: dict | None, report: str, required: list[dict] | N
                f"跳过 {counts['skip']}，未完成 {stats['total'] - stats['done']}")
     missing = [i["id"] for i in required or []
                if i["id"] not in by_id or any(i[k] != by_id[i["id"]].get(k) for k in ("scenario", "title"))]
+    key_skipped = [i["id"] for i in required or []
+                   if is_key_case(i) and i["id"] not in (accepted_skips or [])
+                   and by_id.get(i["id"], {}).get("status") == "skip"]
     if not report.strip() or not items or len(by_id) != len(items):
         status, reason = "blocked", "报告或检查点缺失、编号重复，请补测"
     elif require_schema and by_id.get("0.ddl", {}).get("status") != "pass":
@@ -89,11 +101,13 @@ def assess_selftest(progress: dict | None, report: str, required: list[dict] | N
         status, reason = "blocked", "没有验证任何业务场景，请排除阻塞后续测"
     elif counts["skip"]:
         skipped = [f"{i['id']} {i.get('note', '')}"[:120] for i in items if i.get("status") == "skip"]
-        status, reason = "warn", "未验证项 " + "、".join(skipped)
+        status = "warn"
+        reason = (f"关键场景 {'、'.join(key_skipped)} 未验证，不算自测通过。" if key_skipped else "") \
+            + "未验证项 " + "、".join(skipped)
     else:
         status, reason = "pass", ""
     return {"status": status, "detail": summary + ("。" + reason if reason else ""),
-            "failed_ids": sorted(outstanding)}
+            "failed_ids": sorted(outstanding), **({"key_skipped": key_skipped} if key_skipped else {})}
 
 
 def selftest_result(

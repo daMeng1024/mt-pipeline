@@ -195,7 +195,7 @@ def test_code_feedback_api_guards_and_delivered_slot_rebind(
     monkeypatch.setattr(
         ctx.runner,
         "submit_code_feedback",
-        lambda task_id, *, feedback, fresh_session=True: ctx.runner._run_code_feedback(
+        lambda task_id, *, feedback, fresh_session=True, retest_ids=None: ctx.runner._run_code_feedback(
             task_id, feedback=feedback, fresh_session=fresh_session
         ),
     )
@@ -308,3 +308,36 @@ def test_legacy_failed_selftest_blocks_web_dingtalk_and_forced_delivery(tmp_path
     assert "3.4" in bot._cmd_deliver_mr(task, dry_run_only=False, force_ignore_pow=True)
     assert not ctx.db.list_step_runs(tid)
     bot.stop()
+
+
+def test_manual_retest_ids_are_validated_and_forwarded(tmp_path, monkeypatch):
+    _, slot1, slot2 = _init_bare_and_slots(tmp_path)
+    cfg = _make_app_cfg(tmp_path, slot1, slot2)
+    app = create_app(cfg)
+    ctx = app.state.ctx
+    client = TestClient(app)
+    ws = TaskWorkspace(tmp_path / "ws", tmp_path / "ws" / "tasks" / "20001-retest")
+    ws.write_text(ws.review_report_path, "NEEDS_FIX\n- [P1 高风险] 空值覆盖\n- [P2 建议] 命名")
+    tid = ctx.db.create_task(zentao_id="20001", item_type="task", zentao_url="", title="复测范围",
+                             project="trade_cloud", selftest_mode="auto_local")["id"]
+    ctx.db.update_task(
+        tid, status="WAIT_REVIEW_DECISION", current_stage="review", workspace_dir=str(ws.dir),
+        repo_slot="slot1", repo_path=str(slot1), branch_name="master",
+        extra_context={
+            "validation_cases": [{"id": i, "scenario": i, "title": i} for i in ("1.1", "2.1", "3.1")],
+            "selftest_gate": {"status": "fail", "detail": "2.1 失败", "failed_ids": ["2.1"]},
+        },
+    )
+    sent: List[Dict[str, Any]] = []
+    monkeypatch.setattr(ctx.runner, "submit_code_feedback", lambda task_id, **kw: sent.append(kw))
+    assert len(client.get(f"/api/tasks/{tid}").json()["task"]["review_issues"]) == 2
+
+    def submit(ids):
+        return client.post(f"/api/tasks/{tid}/code-feedback", json={"feedback": "修空值", "retest_ids": ids})
+
+    unknown, missing = submit(["2.1", "9.9"]), submit(["1.1"])
+    assert unknown.status_code == 400 and "9.9" in unknown.json()["detail"]
+    assert missing.status_code == 400 and "2.1" in missing.json()["detail"]
+    assert not sent
+    assert submit(["2.1", "3.1"]).status_code == 200 and submit([]).status_code == 200
+    assert [kw["retest_ids"] for kw in sent] == [["2.1", "3.1"], []]

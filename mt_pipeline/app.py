@@ -39,11 +39,13 @@ from mt_pipeline.cron_admin import CronAdmin, build_cron_router
 from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
 from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
 from mt_pipeline.db import Database
-from mt_pipeline import requirement_sync
+from mt_pipeline import requirement_sync, rework
 from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_defaults import GlobalEngineDefaultsManager
 from mt_pipeline.engine_models import EngineModelCatalog
-from mt_pipeline.gates import detect_cross_task_file_conflicts, evaluate_proof_of_work
+from mt_pipeline.gates import (
+    detect_cross_task_file_conflicts, evaluate_proof_of_work, parse_review_verdict,
+)
 from mt_pipeline.stage_results import current_selftest, selftest_blocker
 from mt_pipeline.models import (
     AbsorbProductReplyRequest,
@@ -607,6 +609,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             )
             artifacts = ws.snapshot_artifacts()
             task["selftest_gate"] = current_selftest(task, ws)
+            task["review_issues"] = parse_review_verdict(ws.read_text(ws.review_report_path)).issues \
+                if ws.review_report_path.exists() else []
             sync_info = requirement_sync.status(ctx.db, task_id, artifacts["plan_md"])
             artifacts["requirement_sync"] = {
                 key: sync_info[key] for key in ("pending", "failed", "plan_hash")
@@ -1790,6 +1794,16 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 status_code=400,
                 detail="开启外部三方 API 授权时，必须填写明确允许的外部接口/业务动作白名单范围",
             )
+        if not req.allow_external_api and not req.deny_external_api and task.get("workspace_dir"):
+            plan = req.plan_content
+            if plan is None:
+                ws = TaskWorkspace(ctx.config.paths.agent_workspace_root, task["workspace_dir"])
+                plan = ws.read_text(ws.plan_path)
+            if notes := rework.external_api_notes(plan):
+                raise HTTPException(
+                    status_code=409,
+                    detail="方案标注涉及外部 API，但本次未勾选授权，相关场景会被跳过：\n" + "\n".join(f"- {n}" for n in notes),
+                )
 
         updates: Dict[str, Any] = {}
         if req.selftest_mode is not None:
@@ -2039,6 +2053,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         if not merged_fb.strip():
             raise HTTPException(status_code=400, detail="请填写代码修改意见或附带截图")
+        cases = (task.get("extra_context") or {}).get("validation_cases") or []
+        if unknown := set(req.retest_ids) - {c["id"] for c in cases}:
+            raise HTTPException(status_code=400, detail=f"验收编号不存在：{'、'.join(sorted(unknown))}")
+        failed = set(((task.get("extra_context") or {}).get("selftest_gate") or {}).get("failed_ids") or [])
+        if req.retest_ids and (left := failed - set(req.retest_ids)):
+            raise HTTPException(status_code=400, detail=f"上次失败的场景必须一并复测：{'、'.join(sorted(left))}")
         if req.selftest_mode is not None:
             new_mode = req.selftest_mode.value
             if new_mode != task.get("selftest_mode"):
@@ -2052,6 +2072,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             task_id,
             feedback=merged_fb,
             fresh_session=req.fresh_session,
+            retest_ids=req.retest_ids,
         )
         return {"ok": True, "images": valid_imgs}
 
@@ -2905,6 +2926,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             default_text="请查看下方附带截图并按要求重跑本阶段：",
         )
         ev_img_tag = f"（附 {len(valid_imgs)} 张图）" if valid_imgs else ""
+        if target == "selftest" and (whitelist := req.external_api_whitelist.strip()):
+            ctx.db.mutate_extra_context(task_id, lambda extra: extra.update(
+                allow_external_api=True, external_api_whitelist=whitelist))
+            ctx.db.add_event(task_id, "EXTERNAL_API_AUTHORIZED", f"⚠️ 重跑自测前人工授权外部 API：{whitelist}")
         ctx.db.add_event(
             task_id,
             "STAGE_RETRY",

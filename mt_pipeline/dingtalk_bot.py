@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from mt_pipeline.config import AppConfig
 from mt_pipeline.db import Database
+from mt_pipeline import rework
 from mt_pipeline.gates import evaluate_proof_of_work
 from mt_pipeline.stage_results import selftest_blocker
 from mt_pipeline.models import TaskStatus
@@ -1759,6 +1760,18 @@ class DingTalkControlPoller:
             TaskStatus.FAILED.value,
         ):
             return f"#{task['zentao_id']} 当前状态为 {STATUS_ZH.get(task['status'], task['status'])}，不在闸门 A。"
+
+        # 方案标注了外部 API 时必须明确授权或拒绝，对话里的口头同意不会自动生效。
+        rest, denied = re.subn(r"(?:^|(?<=\s))不调外部API(?=\s|$)", "", rest, flags=re.IGNORECASE)
+        ws = self._load_ws(task)
+        notes = rework.external_api_notes(ws.read_text(ws.plan_path)) if ws else []
+        if notes and not denied and not re.search(r"(?:^|\s)允许外部API\s*[=:：]\s*\S", rest, re.IGNORECASE):
+            listed = "\n".join(f"- {n}" for n in notes)
+            return (
+                f"⚠️ #{task['zentao_id']} 方案标注涉及外部 API，尚未批准：\n{listed}\n"
+                f"授权：`#{task['zentao_id']} 批准 允许外部API=<具体三方与接口范围>`\n"
+                f"不授权：`#{task['zentao_id']} 批准 不调外部API`（相关场景会被跳过，由你在审查后决定是否接受）"
+            )
 
         tokens = rest.split()
         selftest_mode = None

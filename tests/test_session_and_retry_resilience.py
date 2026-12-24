@@ -745,3 +745,140 @@ def test_reuse_only_for_proven_baseline_and_no_code_change(rework_runner, monkey
     assert selftest_proof(task, ws)[0] == "pass"
     if not docs_only:
         assert task["status"] == "WAIT_MR_APPROVAL" and ws.read_mr_draft()["commit_message"] == "原草稿"
+
+
+def _key_cases_plan(ws):
+    ws.write_text(ws.plan_path, """## 5. 自测验证清单
+| 编号 | 场景 | 操作与预期 |
+|---|---|---|
+| 1.1 | 主流程 | 提交成功 |
+| 2.1 | [关键] 推送 | 三方收到新单号 |
+| 3.1 | 筛选 | 只显示匹配项 |
+""")
+
+
+def test_skipped_key_case_waits_for_human_then_is_not_asked_again(rework_runner, monkeypatch):
+    from mt_pipeline.rework import plan_cases
+    from mt_pipeline.selftest_progress import load_progress, set_item
+
+    db, runner, ws, tid = rework_runner
+    _key_cases_plan(ws)
+    cases = plan_cases(ws.read_text(ws.plan_path))
+    db.mutate_extra_context(tid, lambda extra: extra.update(validation_cases=cases))
+    calls, drafts, started = [], [], []
+    monkeypatch.setattr(runner, "_stage_draft_mr", drafts.append)
+
+    def engine(cfg, **kw):
+        calls.append(kw["stage"])
+        if kw["stage"] == "selftest":
+            started.append({i["id"]: i["status"] for i in load_progress(ws.selftest_progress_path)["items"]})
+            set_item(ws.selftest_progress_path, "1.1", "pass")
+            set_item(ws.selftest_progress_path, "2.1", "skip", "未授权外部 API")
+            set_item(ws.selftest_progress_path, "3.1", "pass")
+            return _mock_result("主流程 traceUUID=mock-test")
+        return _mock_result("PASS\n# 代码没有新增问题")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    runner.retry_from_stage(tid, stage="selftest", sync=True)
+    task = db.get_task(tid)
+    assert task["status"] == "WAIT_REVIEW_DECISION", task["error_message"]
+    assert task["extra_context"]["selftest_gate"]["key_skipped"] == ["2.1"] and not drafts
+
+    # 续测会重新打开关键场景，已通过的不重做。
+    runner.retry_from_stage(tid, stage="selftest", resume_session=True, sync=True)
+    assert started[-1] == {"1.1": "pass", "2.1": "todo", "3.1": "pass"}
+    assert db.get_task(tid)["status"] == "WAIT_REVIEW_DECISION" and not drafts
+
+    runner.handle_review_decision(tid, decision="ignore", note="联调时再验", sync=True)
+    extra = db.get_task(tid)["extra_context"]
+    assert drafts == [tid] and extra["accepted_skips"] == ["2.1"]
+    assert "接受关键场景 2.1 未验证" in extra["review_acceptances"][-1]
+    assert "key_skipped" not in extra["selftest_gate"]
+
+    runner.retry_from_stage(tid, stage="selftest", sync=True)
+    assert drafts == [tid, tid], "已接受的关键场景不再重复询问"
+
+
+def test_manual_retest_scope_overrides_system_decision(rework_runner, monkeypatch):
+    from mt_pipeline.rework import plan_cases
+    from mt_pipeline.selftest_progress import load_progress, set_item
+
+    db, runner, ws, tid = rework_runner
+    _key_cases_plan(ws)
+    cases = plan_cases(ws.read_text(ws.plan_path))
+    db.mutate_extra_context(tid, lambda extra: extra.update(validation_cases=cases))
+    monkeypatch.setattr(runner, "_stage_draft_mr", lambda tid: None)
+    tested = []
+
+    def engine(cfg, **kw):
+        if kw["stage"] == "implement":
+            (kw["cwd"] / "Order.java").write_text("class Order {}\n")
+            return _mock_result("已修改\nIMPL_STATUS: COMPLETE\nTEST_DATA_DELTA: NONE")
+        if kw["stage"] == "selftest":
+            ids = [i["id"] for i in load_progress(ws.selftest_progress_path)["items"]]
+            tested.append(ids)
+            for key in ids:
+                set_item(ws.selftest_progress_path, key, "pass")
+            return _mock_result("复测通过 traceUUID=mock-test")
+        return _mock_result("PASS\n# 代码没有新增问题")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    runner.submit_code_feedback(tid, feedback="修正推送字段", retest_ids=["2.1"], sync=True)
+    task = db.get_task(tid)
+    assert tested == [["2.1"]], task["error_message"]
+    policy = task["extra_context"]["retest"]
+    assert policy["scope"] == "manual" and "人工指定复测 2.1" in policy["reason"]
+
+    # 下一次没有指定时恢复由系统判断。
+    runner.submit_code_feedback(tid, feedback="再改一处", sync=True)
+    assert db.get_task(tid)["extra_context"]["retest_ids"] == []
+    assert db.get_task(tid)["extra_context"]["retest"]["scope"] != "manual"
+
+
+def test_review_prompt_stays_within_argument_limit(rework_runner, monkeypatch):
+    db, runner, ws, tid = rework_runner
+    repo = Path(db.get_task(tid)["repo_path"])
+    for n in range(7):
+        (repo / f"Page{n}.java").write_text("中文注释说明" * 1000)
+    ws.write_text(ws.plan_path, "方案" * 6000)
+    seen = []
+
+    def engine(cfg, **kw):
+        seen.append(kw["prompt"])
+        return _mock_result("PASS\n# 代码没有新增问题")
+
+    monkeypatch.setattr(runner_mod, "run_engine", engine)
+    monkeypatch.setattr(runner, "_stage_draft_mr", lambda tid: None)
+    runner._stage_review(tid)
+    assert len(seen[0].encode()) <= runner_mod.PROMPT_ARG_MAX_BYTES
+    assert "以下文件未完整展示" in seen[0] and "`Page6.java`" in seen[0]
+
+
+def test_large_repo_gets_budget_left_by_small_repo(rework_runner, tmp_path):
+    db, runner, ws, tid = rework_runner
+    small, large = tmp_path / "small", tmp_path / "large"
+    for path in (small, large):
+        _init_git_repo(path)
+    (small / "a.txt").write_text("小改动\n")
+    for n in range(5):
+        (large / f"L{n}.txt").write_text(f"L{n}" * 1500)
+    db.mutate_extra_context(tid, lambda extra: extra.update(bound_repos=[
+        dict(project="trade_cloud", repo_path=str(large), repo_slot="cloud1", branch_name="master"),
+        dict(project="trade-web", repo_path=str(small), repo_slot="web1", branch_name="master"),
+    ]))
+    _, diff, _ = runner._collect_task_review_bundle(db.get_task(tid), max_chars=20_000)
+    assert "小改动" in diff and "未完整展示" not in diff
+    assert all(f"L{n}" * 1500 in diff for n in range(5))
+
+
+def test_fix_prompts_carry_whole_review_report_once(rework_runner):
+    from mt_pipeline.prompts import build_fix_review_resume_prompt, rework_context
+
+    db, _, ws, tid = rework_runner
+    report = "NEEDS_FIX\n" + "\n".join(f"- [P1 高风险] 第{n}条问题：" + "说明" * 60 for n in range(80))
+    ws.write_text(ws.review_report_path, report)
+    task = db.get_task(tid)
+    prompt = build_fix_review_resume_prompt(workspace=ws, review_md=ws.read_text(ws.review_report_path))
+    assert "第79条问题" in prompt
+    assert "第79条问题" not in rework_context(task, ws, prompt=prompt)
+    assert "第79条问题" in rework_context(task, ws)
