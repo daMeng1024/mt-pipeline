@@ -5,6 +5,8 @@ submitDialog.addEventListener('cancel', event => event.preventDefault());
 function submissionLabel(url, body) {
   if (url.endsWith('/acceptance/confirm')) return '正在提交验收报告确认';
   if (url.endsWith('/acceptance')) return '正在启动测试环境验收';
+  if (url === '/api/odc/tickets/preview') return '正在核对最新 SQL 和生产现状';
+  if (url === '/api/odc/tickets/resubmit') return '正在登记并提交 ODC 工单';
   if (url.endsWith('/master-release') || /^\/api\/master-release\/[^/]+$/.test(url)) {
     if (url.endsWith('/odc-check')) return '正在核对 ODC 状态';
     if (url.endsWith('/poll')) return '正在同步上线通知';

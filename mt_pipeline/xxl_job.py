@@ -176,13 +176,16 @@ class XxlAdmin:
                 raise FollowupError(f"{self.env.upper()} 启停结果未通过回读")
         return job
 
-    def first_run(self, job_id, since):
+    def last_run(self, job_id, since):
+        return self.first_run(job_id, since, order="DESC")
+
+    def first_run(self, job_id, since, *, order="ASC"):
         since = datetime.fromisoformat(since).strftime("%Y-%m-%d %H:%M:%S")
         rows = self.query(self.env, "information_schema",
                           "SELECT trigger_code, handle_code FROM `xxl-job21`.xxl_job_log "
-                          f"WHERE job_id={int(job_id)} AND trigger_time >= '{since}' ORDER BY id LIMIT 1")
+                          f"WHERE job_id={int(job_id)} AND trigger_time >= '{since}' ORDER BY id {order} LIMIT 1")
         if rows is None:
-            raise FollowupError(f"{self.env.upper()} 首次运行记录查询失败")
+            raise FollowupError(f"{self.env.upper()} 运行记录查询失败")
         if not rows:
             return ""
         trigger, handle = (int(rows[0][k] or 0) for k in ("trigger_code", "handle_code"))

@@ -10,7 +10,7 @@
    - 第三级：任何一步无把握或编译未过，立即 `merge --abort` / `reset --hard` 还原干净现场，暂停提单并在上线报告中提示人工介入。
 4. 生产 SQL 提取与 ODC 预检：
    - 提取禅道最新交付备注【相关SQL】与工作区 `sql/pending/`（剔除测试脚本与回退注释）；
-   - 按语法 + `ep-mysql-search` 只读查生产表行数判定 `AUTO`（立即执行）或 `TIMER`（22:00 定时），登记定稿指纹；
+   - 整理待执行 SQL 和执行方式（交付时确认过的优先，规则见 `sql_risk.py`），登记定稿指纹；
    - 待执行 SQL 未配置 ODC 或未启用上线轮询时保留 Draft。
 5. Master MR 去 Draft + 指派组长（`trade_cloud` / `trade-web` 指派 `wupy`）并回读校验。
 6. 全部 Master MR 合并后才向「个人工作消息处理」发送摘要，再按本次 SQL 指纹防重提单。EP、MX 定时任务开启后单独通知。
@@ -40,8 +40,10 @@ from mt_pipeline.acceptance_confirmation import (
 from mt_pipeline.acceptance_policy import acceptance_mode
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
-from mt_pipeline.release_followup import ReleaseFollowups, plan_hashes
-from mt_pipeline.release_odc import approved_batch_plan, ticket_views
+from mt_pipeline.release_followup import ReleaseFollowups, delivery_error, mr_key, plan_hashes
+from mt_pipeline.odc_tickets import release_progress
+from mt_pipeline.release_odc import apply_strategy, approved_batch_plan, ticket_views
+from mt_pipeline.release_reply import send_block_notice
 from mt_pipeline.xxl_job import FollowupError
 from mt_pipeline.engines import run_engine
 from mt_pipeline.gates import run_build_and_test_gate
@@ -50,6 +52,7 @@ from mt_pipeline.mr_watch import filter_resolvable_review_comments, watch_discov
 from mt_pipeline.multi_repo import get_task_bound_repos
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.odc_client import (
+    SUCCEEDED_STATUSES,
     OdcClient,
     OdcTicketResult,
 )
@@ -275,7 +278,7 @@ def parse_master_release_message(
 
     item_type, zentao_id = zt
     sender_name = (
-        str(msg.get("senderName") or msg.get("senderNick") or "").strip()
+        str(msg.get("senderName") or msg.get("senderNick") or msg.get("sender") or "").strip()
         or sender_oid[:12]
     )
     return (
@@ -541,7 +544,7 @@ def derive_task_release_status(
     返回 (release_phase, release_label)：
     - 非 DELIVERED -> ("", "")
     - 有未解决的开启审查评论 -> ("review_fixes", "已交付·待修N条评论")
-    - Master MR 已全部 merged -> ("merged", "已上线")
+    - Master MR 已全部 merged -> ("merged", "已上线")，生产 SQL 还没执行时为 ("merged", "已合并·待执行SQL")
     - 上线执行遇到冲突/阻断待介入 -> ("blocked", "上线待介入")
     - Master MR 已去 Draft 指派组长 -> ("promoted", "已提Master")
     - 已推 dev 等待测试测完通知 -> ("pending_test", "已交付·待测")
@@ -575,6 +578,10 @@ def derive_task_release_status(
         elif watch_master_mrs:
             merged = watch_merged
     if merged:
+        tickets = (mr_rel.get("followup") or {}).get("tickets") or []
+        executed = bool(tickets) and all(t["status"] in SUCCEEDED_STATUSES for t in tickets)
+        if mr_rel.get("odc_stage") and mr_rel.get("pending_sql_count") and not executed:
+            return "merged", "已合并·待执行SQL"
         return "merged", "已上线"
 
     if mr_rel.get("phase") == "blocked":
@@ -1318,7 +1325,7 @@ class MasterReleaseCoordinator:
         trigger_message: str = "",
         origin: Optional[Dict[str, str]] = None,
         dry_run: bool = False,
-        strategy_override: str = "",  # "" | "AUTO" | "TIMER"
+        strategy_override: str = "",  # "" | "AUTO" | "TIMER" | "MANUAL"
         acceptance: Optional[Tuple[int, ConfirmAcceptanceRequest]] = None,
     ) -> MasterReleaseReport:
         """执行完整的『冲突自愈 -> SQL 预检 -> Master MR 转正 -> 合并后通知与 ODC 提单』流程。"""
@@ -1412,7 +1419,7 @@ class MasterReleaseCoordinator:
             "scheduled_time_str": report.sql_plan.scheduled_time_str,
             "sql_hashes": plan_hashes(self, report.zentao_id, report.sql_plan),
             "defer_odc": bool(report.ok and not dry_run and report.sql_plan.has_pending_sql),
-            "high_risk": any(it.risk_level == "HIGH" for it in report.sql_plan.items if it.pending_envs),
+            "high_risk": report.sql_plan.high_risk,
             "sql_count": len(report.sql_plan.items),
             "pending_sql_count": sum(
                 1 for it in report.sql_plan.items if not it.is_fully_executed
@@ -1446,13 +1453,12 @@ class MasterReleaseCoordinator:
             "existing_odc_flows": list(report.existing_odc_flows),
         }
 
-        # 重复提 master 时 GitLab 只返回仍打开的 MR，不能因此丢掉先合并的仓库。
+        # 重复提 master 时 GitLab 只返回仍打开的 MR，之前登记的仓库要一起保留。
         prior = self.followups._get(tid)
         if prior and report.ok and not dry_run and prior["zid"] == report.zentao_id and prior["kind"] == report.item_type:
-            registered = {(m["project_path"], m["mr_iid"]) for m in prior["mrs"]}
-            current = {(m.project_path, m.mr_iid) for m in report.mrs}
-            if current < registered:
-                extra["master_release"]["mrs"] = prior["mrs"]
+            registered = {mr_key(m) for m in prior["mrs"]}
+            extra["master_release"]["mrs"] = prior["mrs"] + [
+                m for m in extra["master_release"]["mrs"] if mr_key(m) not in registered]
 
         update_kwargs: Dict[str, Any] = {"extra_context": extra}
         if (
@@ -1566,6 +1572,30 @@ class MasterReleaseCoordinator:
             self._save_state()
         return entry
 
+    def record_interrupted(self, signal: ReleaseTriggerSignal, trigger_source: str, error: str) -> MasterReleaseReport:
+        """自动上线中途报错时写入台账，不能让提 master 通知无声消失。"""
+        task, _ = self._find_local_task_and_workspace(signal.zentao_id, signal.item_type)
+        report = MasterReleaseReport(
+            zentao_id=signal.zentao_id, item_type=signal.item_type or (task or {}).get("item_type") or "task",
+            title=(task or {}).get("title") or f"#{signal.zentao_id}", dry_run=False,
+            trigger_source=trigger_source, sql_plan=SqlReleasePlan(),
+            blocked_reason=f"自动上线中途报错，重试后仍未完成：{error}。请核对 MR 状态后点「重跑」",
+        )
+        self._record_release_history(report)
+        # 异常原文只留在台账，群里不带。
+        report.blocked_reason = "自动上线中途报错，重试后仍未完成。请核对 MR 状态后在上线页点「重跑」"
+        return report
+
+    def notify_blocked(self, report: MasterReleaseReport, origin: Dict[str, str]) -> str:
+        """群消息触发的自动上线被拦时通知个人群。返回没发出去的原因。"""
+        state = dict(zid=report.zentao_id, kind=report.item_type, title=report.title, origin=origin,
+                     mrs=[dict(project_path=m.project_path, mr_iid=m.mr_iid, web_url=m.web_url) for m in report.mrs])
+        try:
+            send_block_notice(self.config, state, report.blocked_reason)
+        except Exception as exc:
+            return f"#{report.zentao_id} 上线被拦，通知没有发出：{delivery_error(exc)}"
+        return ""
+
     def get_overview_state(self) -> Dict[str, Any]:
         """返回供前端『Master 上线』看板渲染的历史台账与已转正单号集合（0 AI 额度）。"""
         with self._state_lock:
@@ -1584,6 +1614,7 @@ class MasterReleaseCoordinator:
                                    odc_stage=follow.get("odc_stage"), execution_strategy=follow["strategy"],
                                    scheduled_time_str=follow.get("scheduled"),
                                    batch_rows=(follow.get("approved_batch") or {}).get("rows"),
+                                   progress=release_progress(follow, self.followups.clock()),
                                    job_name=follow["spec"].get("name") if follow["configured"] else "")
                     break
         promoted_zids = sorted(
@@ -1737,17 +1768,7 @@ class MasterReleaseCoordinator:
                 schedule_minute=self.config.master_release.schedule_minute,
                 default_schema=self.config.master_release.default_schema,
             )
-        if strategy_override in ("AUTO", "TIMER") and sql_plan.has_pending_sql:
-            sql_plan.execution_strategy = strategy_override
-            if strategy_override == "TIMER" and not sql_plan.scheduled_time_ms:
-                from mt_pipeline.sql_risk import compute_next_schedule_time
-
-                ms, ts_s = compute_next_schedule_time(
-                    hour=self.config.master_release.schedule_hour,
-                    minute=self.config.master_release.schedule_minute,
-                )
-                sql_plan.scheduled_time_ms = ms
-                sql_plan.scheduled_time_str = ts_s
+        apply_strategy(self, local_task, sql_plan, strategy_override)
 
         report = MasterReleaseReport(
             zentao_id=zentao_id,
@@ -2035,9 +2056,11 @@ def format_master_release_markdown(report: MasterReleaseReport) -> str:
         if plan.execution_strategy == "ALREADY_EXECUTED":
             strat_zh = "✅ **全部已在生产库执行生效（无需再提 ODC 工单）**"
         elif plan.execution_strategy == "AUTO":
-            strat_zh = "⚡ **立即执行 (AUTO)**（判定不影响业务）"
+            strat_zh = "⚡ **审核通过后立即执行**"
+        elif plan.execution_strategy == "MANUAL":
+            strat_zh = "✋ **审核通过后，到 ODC 手动执行**"
         else:
-            strat_zh = f"🕙 **定时执行 (TIMER: `{plan.scheduled_time_str}`)**"
+            strat_zh = f"🕙 **审核通过后，定于 `{plan.scheduled_time_str}` 执行**"
         lines.append(f"- 执行策略：{strat_zh}")
         for idx, it in enumerate(plan.items, 1):
             env_tags: List[str] = []
@@ -2190,7 +2213,8 @@ class MasterReleasePoller:
                 self.coordinator._state.get("since_time")
                 or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             )
-            seen = set(self.coordinator._state.get("seen_msg_ids") or [])
+            # 保持先后顺序，超过上限时才能只丢最早的，避免刚处理过的消息被重复执行。
+            seen = dict.fromkeys(self.coordinator._state.get("seen_msg_ids") or [])
             deferred_counts: Dict[str, int] = dict(
                 self.coordinator._state.get("deferred_quote_counts") or {}
             )
@@ -2223,6 +2247,7 @@ class MasterReleasePoller:
         handled = 0
         latest_time = since_time
         advance_cursor = True
+        last_error = ""
 
         for m in messages_sorted:
             mid = str(m.get("openMessageId") or "").strip()
@@ -2240,8 +2265,9 @@ class MasterReleasePoller:
                 advance_cursor = False
                 continue
 
-            seen.add(mid)
+            seen[mid] = None
             deferred_counts.pop(mid, None)
+            prev_time = latest_time
             if advance_cursor and ctime and ctime > latest_time:
                 latest_time = ctime
 
@@ -2259,14 +2285,31 @@ class MasterReleasePoller:
                 f"「{mr_cfg.notify_group_name}」{signal.sender_name} 通知"
                 f"（{signal.create_time}）"
             )
-            self.coordinator.execute_release(
-                zentao_id=signal.zentao_id,
-                item_type=signal.item_type,
-                trigger_source=trig_src,
-                trigger_message=signal.raw_text,
-                origin=dict(account=self_oid),
-                dry_run=False,
-            )
+            try:
+                report = self.coordinator.execute_release(
+                    zentao_id=signal.zentao_id,
+                    item_type=signal.item_type,
+                    trigger_source=trig_src,
+                    trigger_message=signal.raw_text,
+                    origin=dict(account=self_oid),
+                    dry_run=False,
+                )
+            except Exception as exc:
+                # GitLab 等临时故障下一轮重试一次，再失败就写入台账。不影响后面的消息。
+                error = f"{type(exc).__name__} {str(exc)[:200]}"
+                if deferred_counts.pop("retry:" + mid, 0):
+                    report = self.coordinator.record_interrupted(signal, trig_src, error)
+                    last_error = (self.coordinator.notify_blocked(report, dict(account=self_oid))
+                                  or f"#{signal.zentao_id} 自动上线未完成，见下方台账")
+                else:
+                    deferred_counts["retry:" + mid] = 1
+                    seen.pop(mid)
+                    latest_time, advance_cursor = prev_time, False
+                    last_error = f"#{signal.zentao_id} 自动上线报错，下一轮重试：{error}"
+                continue
+            deferred_counts.pop("retry:" + mid, None)
+            if not report.ok:
+                last_error = self.coordinator.notify_blocked(report, dict(account=self_oid)) or last_error
             handled += 1
 
         with self.coordinator._state_lock:
@@ -2276,7 +2319,7 @@ class MasterReleasePoller:
             self.coordinator._save_state()
 
         self._last_polled_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self._last_error = ""
+        self._last_error = last_error
         self._handled_count += handled
         return {"handled": handled, "polled_at": self._last_polled_at}
 

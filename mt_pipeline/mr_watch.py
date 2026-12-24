@@ -979,12 +979,21 @@ class MrReviewPoller:
             {"preview": text[:200]},
         )
 
+    def _save_watch(self, task_id: int, watch: Dict[str, Any], *, merged: bool = False) -> None:
+        """只写回 mr_watch。拉取 GitLab 要几秒，整体写回会盖掉这期间更新的上线和工单状态。"""
+
+        def update(extra: Dict[str, Any]) -> None:
+            extra["mr_watch"] = watch
+            if merged and isinstance(extra.get("master_release"), dict):
+                extra["master_release"] = {**extra["master_release"], "phase": "merged"}
+
+        self.db.mutate_extra_context(task_id, update)
+
     def poll_task(self, task_id: int) -> Dict[str, Any]:
         """拉取单个任务的 MR 状态与新增评审评论（定时轮询与手工“立即拉取”共用）。"""
         task = self.db.get_task(task_id)
         if not task:
             raise MrWatchError(f"任务 #{task_id} 不存在")
-        extra = dict(task.get("extra_context") or {})
         watch = discover_task_mrs(task, self.config)
         hostname = watch.get("hostname") or (
             detect_gitlab_hostname(task["repo_path"]) if task.get("repo_path") else ""
@@ -992,8 +1001,7 @@ class MrReviewPoller:
         watch["hostname"] = hostname
         watch["last_polled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if not watch.get("mrs"):
-            extra["mr_watch"] = watch
-            self.db.update_task(task_id, extra_context=extra)
+            self._save_watch(task_id, watch)
             return {"new_count": 0, "mr_watch": watch, "auto_triggered": False}
 
         groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -1030,17 +1038,11 @@ class MrReviewPoller:
             watch["enabled"] = False
             watch["waiting_quiet_sec"] = 0
             watch["pending_comments"] = []
-            extra["mr_watch"] = watch
             master_mrs = [m for m in updated_mrs if m.get("target") == "master"]
-            update_kw: Dict[str, Any] = {"extra_context": extra}
-            if master_mrs and all(m.get("state") == "merged" for m in master_mrs):
-                if isinstance(extra.get("master_release"), dict):
-                    mr_rel = dict(extra["master_release"])
-                    mr_rel["phase"] = "merged"
-                    extra["master_release"] = mr_rel
-                if task.get("status") == "DELIVERED":
-                    update_kw["current_stage"] = "release"
-            self.db.update_task(task_id, **update_kw)
+            released = bool(master_mrs) and all(m.get("state") == "merged" for m in master_mrs)
+            self._save_watch(task_id, watch, merged=released)
+            if released and task.get("status") == "DELIVERED":
+                self.db.update_task(task_id, current_stage="release")
 
             states = ", ".join(f"{m.get('project_path', '')}!{m['iid']}({m['state']})" for m in updated_mrs)
             orig_slot = str(task.get("repo_slot") or "").strip()
@@ -1129,8 +1131,7 @@ class MrReviewPoller:
         if not actionable_pending and watch.get("escalated"):
             watch["escalated"] = False
             watch["escalate_reason"] = ""
-            extra["mr_watch"] = watch
-            self.db.update_task(task_id, extra_context=extra)
+            self._save_watch(task_id, watch)
 
         should_esc, esc_reason = evaluate_mr_watch_escalation(self.config, task, watch)
         auto_triggered = False
@@ -1140,8 +1141,7 @@ class MrReviewPoller:
             watch["escalated"] = True
             watch["escalate_reason"] = esc_reason
             watch["waiting_quiet_sec"] = 0
-            extra["mr_watch"] = watch
-            self.db.update_task(task_id, extra_context=extra)
+            self._save_watch(task_id, watch)
             if not already_esc or new_comments:
                 self.db.add_event(
                     task_id, "MR_WATCH_ESCALATED", f"MR 评审闭环触发熔断升级：{esc_reason}"
@@ -1161,8 +1161,7 @@ class MrReviewPoller:
             )
             if in_quiet:
                 watch["waiting_quiet_sec"] = remain
-                extra["mr_watch"] = watch
-                self.db.update_task(task_id, extra_context=extra)
+                self._save_watch(task_id, watch)
                 if new_comments:
                     self.db.add_event(
                         task_id,
@@ -1187,8 +1186,7 @@ class MrReviewPoller:
             return {"new_count": len(new_comments), "mr_watch": watch, "auto_triggered": auto_triggered}
 
         watch["waiting_quiet_sec"] = 0
-        extra["mr_watch"] = watch
-        self.db.update_task(task_id, extra_context=extra)
+        self._save_watch(task_id, watch)
 
         if new_comments:
             busy_hint = "（当前任务运行中，已排队未打断）" if is_busy else "（回复 `2` AI只读核实 / `3` 合并修复，或直接引用说要改哪几条）"
@@ -1217,8 +1215,7 @@ class MrReviewPoller:
             raise MrWatchError(f"任务 #{task_id} 不存在")
         if self.runner.is_running(task_id):
             raise MrWatchError("任务当前正在运行中，请稍后再发起只读核实")
-        extra = dict(task.get("extra_context") or {})
-        watch = dict(extra.get("mr_watch") or {})
+        watch = dict((task.get("extra_context") or {}).get("mr_watch") or {})
         pending = list(watch.get("pending_comments") or [])
         if not pending:
             raise MrWatchError("当前没有待处理的 MR 评审评论（可先拉取评审评论）")
@@ -1249,16 +1246,14 @@ class MrReviewPoller:
         task = self.db.get_task(task_id)
         if not task:
             raise MrWatchError(f"任务 #{task_id} 不存在")
-        extra = dict(task.get("extra_context") or {})
-        watch = dict(extra.get("mr_watch") or {})
+        watch = dict((task.get("extra_context") or {}).get("mr_watch") or {})
         pending = list(watch.get("pending_comments") or [])
         triage_map = parse_mr_triage_markdown(triage_md, pending)
         if not triage_map:
             return {"ok": True, "matched_count": 0, "mr_watch": watch}
         new_pending, matched = apply_triage_to_comments(pending, triage_map)
         watch["pending_comments"] = new_pending
-        extra["mr_watch"] = watch
-        self.db.update_task(task_id, extra_context=extra)
+        self._save_watch(task_id, watch)
         return {"ok": True, "matched_count": matched, "mr_watch": watch}
 
     def reply_and_resolve_comments(
@@ -1279,8 +1274,7 @@ class MrReviewPoller:
         if not items:
             raise MrWatchError("请至少选择 1 条评论")
 
-        extra = dict(task.get("extra_context") or {})
-        watch = dict(extra.get("mr_watch") or {})
+        watch = dict((task.get("extra_context") or {}).get("mr_watch") or {})
         project_path = str(watch.get("project_path") or "").strip()
         hostname = str(watch.get("hostname") or "").strip() or (
             detect_gitlab_hostname(task["repo_path"]) if task.get("repo_path") else ""
@@ -1395,8 +1389,7 @@ class MrReviewPoller:
 
         watch["pending_comments"] = pending
         watch["handled_comments"] = handled[-100:]
-        extra["mr_watch"] = watch
-        self.db.update_task(task_id, extra_context=extra)
+        self._save_watch(task_id, watch)
 
         ok_cnt = sum(1 for r in results if r.get("ok"))
         fail_cnt = len(results) - ok_cnt
@@ -1524,8 +1517,8 @@ class MrReviewPoller:
         if self.runner.is_running(task_id):
             raise MrWatchError("当前任务正在执行中，为避免打断请等本轮完成后再合并修复")
 
-        extra = dict(task.get("extra_context") or {})
-        watch = dict(watch_override if watch_override is not None else (extra.get("mr_watch") or {}))
+        saved = (task.get("extra_context") or {}).get("mr_watch") or {}
+        watch = dict(watch_override if watch_override is not None else saved)
         pending = list(watch.get("pending_comments") or [])
         if not pending:
             raise MrWatchError("当前暂无待处理的 MR 评审评论")
@@ -1534,8 +1527,7 @@ class MrReviewPoller:
         if should_esc and not override_escalation:
             watch["escalated"] = True
             watch["escalate_reason"] = esc_reason
-            extra["mr_watch"] = watch
-            self.db.update_task(task_id, extra_context=extra)
+            self._save_watch(task_id, watch)
             raise MrWatchError(f"已触发熔断升级：{esc_reason}（如确认需再修一轮请勾选人工放行）")
 
         wanted = {int(x) for x in note_ids} if note_ids else None
@@ -1572,8 +1564,7 @@ class MrReviewPoller:
         watch["escalated"] = False
         watch["escalate_reason"] = ""
         watch["waiting_quiet_sec"] = 0
-        extra["mr_watch"] = watch
-        self.db.update_task(task_id, extra_context=extra)
+        self._save_watch(task_id, watch)
 
         comments_text = format_mr_comments_for_fix(chosen, include_triage=True)
         self.runner.fix_mr_comments(
@@ -1610,11 +1601,9 @@ class MrReviewPoller:
                     try:
                         self.poll_task(t["id"])
                     except Exception as exc:
-                        extra = dict(t.get("extra_context") or {})
-                        w = dict(extra.get("mr_watch") or {})
+                        w = dict((t.get("extra_context") or {}).get("mr_watch") or {})
                         w["error_message"] = str(exc)[:300]
                         w["last_polled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        extra["mr_watch"] = w
-                        self.db.update_task(t["id"], extra_context=extra)
+                        self._save_watch(t["id"], w)
             except Exception:
                 pass

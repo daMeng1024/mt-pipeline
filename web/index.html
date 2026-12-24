@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261224-1" />
+  <link rel="stylesheet" href="/static/style.css?v=20261224-2" />
 </head>
 <body>
   <header>
@@ -19,6 +19,7 @@
     <nav class="top-page-tabs" id="topPageTabs" aria-label="主导航">
       <button type="button" class="top-tab-btn active" data-page="workbench" onclick="switchMainPage('workbench')">任务工作台</button>
       <button type="button" class="top-tab-btn" id="tabBtnRelease" data-page="release" onclick="switchMainPage('release')">Master 上线</button>
+      <button type="button" class="top-tab-btn" id="tabBtnOdc" data-page="odc" onclick="switchMainPage('odc')">ODC 工单 <span class="inbox-badge" id="odcBadge" style="display:none;background:#dc2626;" title="需处理的工单"></span></button>
       <button type="button" class="top-tab-btn" data-page="flowmap" onclick="switchMainPage('flowmap')">流程图</button>
       <button type="button" class="top-tab-btn" id="tabBtnCron" data-page="cron" onclick="switchMainPage('cron')">定时任务</button>
       <button type="button" class="top-tab-btn" id="tabBtnMemory" data-page="memory" style="display:none;" onclick="switchMainPage('memory')">记忆库</button>
@@ -108,8 +109,11 @@
     </div>
   </div>
 
-  <!-- 项目级页签：Master 上线 & ODC 工单工作台 -->
+  <!-- 项目级页签：Master 上线工作台 -->
   <div class="flowmap-page" id="releasePage" style="display:none;"></div>
+
+  <!-- 项目级页签：ODC 工单（上线工单与手工工单） -->
+  <div class="flowmap-page" id="odcPage" style="display:none;"></div>
 
   <!-- 项目级页签：任务全生命周期流程流转图 -->
   <div class="flowmap-page" id="flowmapPage" style="display:none;"></div>
@@ -497,13 +501,14 @@
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/workbench.js?v=20261222-6"></script>
+  <script src="/static/workbench.js?v=20261224-1"></script>
   <script src="/static/acceptance.js?v=20261222-6"></script>
   <script src="/static/requirement-sync.js?v=20261223-1"></script>
   <script src="/static/pick-list.js?v=20261224-1"></script>
-  <script src="/static/app.js?v=20261224-1"></script>
-  <script src="/static/release-followup.js?v=20261224-1"></script>
-  <script src="/static/release.js?v=20261223-2"></script>
+  <script src="/static/app.js?v=20261224-2"></script>
+  <script src="/static/release-followup.js?v=20261224-2"></script>
+  <script src="/static/release.js?v=20261224-1"></script>
+  <script src="/static/odc.js?v=20261224-1"></script>
   <script src="/static/cron.js?v=20261216-5"></script>
   <script src="/static/memory.js?v=20261216-5"></script>
 </body>

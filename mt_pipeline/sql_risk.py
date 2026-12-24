@@ -3,16 +3,12 @@
 职责：
 1. 从禅道交付备注（【相关SQL】/【需人工处理】）及任务工作区 `sql/pending/` 提取待上线生产 SQL，
    严格过滤测试造数/查询脚本与 `-- 回退` 注释，区分亿品(ep)与梦旋(mx)目标环境。
-2. 按确定性语法规则 + `ep-mysql-search` 生产只读查表行数（`information_schema.TABLES.TABLE_ROWS`）
-   判定执行策略：
-   - 不影响业务 -> `AUTO`（ODC 立即执行）：
-     * `CREATE TABLE` 新建表
-     * 配置/字典/角色/资源/打印模板白名单小表 `INSERT`（或实测行数 < 阈值的小表 `INSERT`）
-     * 仅含可空或带 `DEFAULT` 值的 `ALTER TABLE ... ADD COLUMN`，且目标生产表实测行数均 < 阈值（默认 100,000）
-   - 可能影响业务 -> `TIMER`（ODC 晚上 22:00 左右定时执行）：
-     * 大表（>= 100,000 行）`ALTER TABLE`、加/改索引、改/删列、无默认值 `NOT NULL` 加列
-     * 任何存量表 `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `TRUNCATE`
-     * 生产表行数查询失败时的安全保守兜底
+2. 判断执行方式，默认审核通过后立即执行 `AUTO`，只有两类例外：
+   - `TIMER`（晚上 22:00 定时）：大表批量修数据。表在 `small_table_max_rows`（默认 10 万）行以上，
+     且一次改动 `BATCH_FIX_ROWS` 行以上。没查到行数时按大表批量处理。
+   - `MANUAL`（人工到 ODC 点执行）：删表、删字段、改名，或新增没有默认值的必填字段。
+     线上旧代码晚上才换掉，提前执行会报错。
+   这里只给建议。交付时由人工确认，确认结果优先（见 `release_odc.apply_strategy`）。
 3. 同步提取禅道【需人工处理】及钉钉测试通知中的非 SQL 人工项（如 XXL-JOB 定时任务、角色授权、Nacos 配置）。
 """
 
@@ -27,22 +23,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-DEFAULT_SAFE_INSERT_TABLE_PATTERNS: Tuple[str, ...] = (
-    "sys_config",
-    "sys_config_*",
-    "sys_role",
-    "sys_role_*",
-    "sys_resource",
-    "sys_resource_*",
-    "sys_biz_dict",
-    "sys_biz_dict_*",
-    "sys_dict",
-    "sys_dict_*",
-    "print_template",
-    "print_template_*",
-    "sys_i18n*",
-    "i18n_*",
-)
+# 大表上一次改动这么多行才算批量修数据
+BATCH_FIX_ROWS = 1000
+# 逐条数影响行数的语句上限，超过就直接按批量处理，避免反复查生产库
+MAX_COUNTED_FIXES = 20
+
+_IDENT = r"(?:`[^`]+`|[A-Za-z0-9_$]+)"
+_TABLE = rf"{_IDENT}(?:\s*\.\s*{_IDENT})?"
+_DELETE_WHERE_RE = re.compile(
+    rf"^\s*DELETE\s+(?:LOW_PRIORITY\s+|QUICK\s+|IGNORE\s+)*FROM\s+{_TABLE}\s+WHERE\s+([\s\S]+)$", re.IGNORECASE)
+_UPDATE_WHERE_RE = re.compile(
+    rf"^\s*UPDATE\s+(?:LOW_PRIORITY\s+)?(?:IGNORE\s+)?{_TABLE}\s+SET\s+([\s\S]+?)\s+WHERE\s+([\s\S]+)$", re.IGNORECASE)
+_INSERT_SELECT_RE = re.compile(
+    rf"^\s*(?:INSERT|REPLACE)\s+(?:IGNORE\s+)?(?:INTO\s+)?{_TABLE}\s*(?:\([^)]*\)\s*)?(SELECT\s+[\s\S]+)$", re.IGNORECASE)
 
 EXCLUDED_SQL_DIR_NAMES: Set[str] = {
     "test",
@@ -94,7 +87,7 @@ class SqlItem:
     target_envs: List[str] = field(default_factory=lambda: [ENV_EP, ENV_MX])
     source: str = ""
     purpose: str = ""
-    risk_level: str = "HIGH"  # LOW | HIGH
+    risk_level: str = "HIGH"  # LOW 立即 | HIGH 晚上定时 | BREAKING 人工手动执行
     risk_reason: str = ""
     table_rows: Dict[str, Optional[int]] = field(default_factory=dict)
     executed_envs: Dict[str, str] = field(default_factory=dict)  # env_key -> 生产已执行核验证据
@@ -116,7 +109,7 @@ class SqlItem:
 @dataclass
 class SqlReleasePlan:
     items: List[SqlItem] = field(default_factory=list)
-    execution_strategy: str = "NONE"  # NONE | ALREADY_EXECUTED | AUTO | TIMER
+    execution_strategy: str = "NONE"  # NONE | ALREADY_EXECUTED | AUTO | TIMER | MANUAL
     scheduled_time_ms: Optional[int] = None
     scheduled_time_str: str = ""
     non_sql_todos: List[str] = field(default_factory=list)
@@ -134,6 +127,10 @@ class SqlReleasePlan:
     @property
     def all_executed_in_prod(self) -> bool:
         return self.has_sql and not self.has_pending_sql
+
+    @property
+    def high_risk(self) -> bool:
+        return any(it.risk_level != "LOW" for it in self.items if it.pending_envs)
 
     def partial_conflicts(self) -> List[str]:
         msgs: List[str] = []
@@ -425,25 +422,16 @@ def parse_stmt_type_and_table(
         sch, tbl = _parse_qualified_table(m_drop.group(1), default_schema)
         return "DROP_TABLE", sch, tbl
 
+    m_other = re.match(
+        r"^\s*(?:REPLACE\s+(?:INTO\s+)?|TRUNCATE\s+(?:TABLE\s+)?|RENAME\s+TABLE\s+"
+        rf"|(?:CREATE\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?|DROP\s+)INDEX\s+\S+\s+ON\s+)({ident_pat})",
+        s,
+        re.IGNORECASE,
+    )
+    if m_other:
+        sch, tbl = _parse_qualified_table(m_other.group(1), default_schema)
+        return "OTHER", sch, tbl
     return "OTHER", default_schema, ""
-
-
-def _matches_table_whitelist(
-    table_name: str, patterns: Sequence[str] = DEFAULT_SAFE_INSERT_TABLE_PATTERNS
-) -> bool:
-    low = (table_name or "").strip().lower()
-    if not low:
-        return False
-    for pat in patterns:
-        p = pat.strip().lower()
-        if not p:
-            continue
-        if p.endswith("*"):
-            if low.startswith(p[:-1]):
-                return True
-        elif low == p:
-            return True
-    return False
 
 
 def _split_top_level_commas(clause_text: str) -> List[str]:
@@ -470,57 +458,62 @@ def _split_top_level_commas(clause_text: str) -> List[str]:
     return parts
 
 
-def _inspect_alter_clauses_low_risk(sql: str) -> Tuple[bool, str]:
-    """判断 ALTER TABLE 是否仅包含低风险的『可空或带 DEFAULT 值的新增列』。
-    返回 (is_safe_add_column_only, detail_reason)。
-    """
-    stripped = _strip_quoted_literals(sql).strip().rstrip(";").strip()
-    m = re.match(
-        r"^\s*ALTER\s+TABLE\s+(?:`[^`]+`|[A-Za-z0-9_$]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_$]+))?\s+(.*)$",
-        stripped,
-        re.IGNORECASE | re.DOTALL,
+_ADD_COLUMN_RE = re.compile(
+    r"ADD\s+(?!(?:UNIQUE|INDEX|KEY|PRIMARY|FOREIGN|CONSTRAINT|FULLTEXT|SPATIAL|CHECK|PARTITION)\b)", re.IGNORECASE)
+
+
+def _alter_clauses(item: SqlItem) -> List[str]:
+    sql = _strip_quoted_literals(item.sql).strip().rstrip(";")
+    m = re.match(rf"ALTER\s+TABLE\s+{_TABLE}\s+([\s\S]*)$", sql, re.IGNORECASE)
+    return _split_top_level_commas(m.group(1)) if m else []
+
+
+def _breaks_old_code(item: SqlItem) -> str:
+    """线上旧代码晚上才换掉。提前执行会让旧代码报错的变更返回原因，其他返回空字符串。"""
+    if item.stmt_type == "DROP_TABLE":
+        return "删表"
+    if re.match(r"\s*RENAME\s+TABLE\b", item.sql, re.IGNORECASE):
+        return "表改名"
+    for clause in _alter_clauses(item):
+        if re.match(r"DROP\s+(?!INDEX\b|KEY\b|PRIMARY\b|FOREIGN\b|CONSTRAINT\b|CHECK\b|PARTITION\b)", clause, re.IGNORECASE):
+            return "删字段"
+        renamed = re.match(rf"CHANGE\s+(?:COLUMN\s+)?({_IDENT})\s+({_IDENT})", clause, re.IGNORECASE)
+        if renamed and renamed.group(1).strip("`").lower() != renamed.group(2).strip("`").lower():
+            return "字段改名"
+        if re.match(r"RENAME\s+(?!INDEX\b|KEY\b)", clause, re.IGNORECASE):
+            return "字段或表改名"
+        # 生产库是严格模式，旧代码插入时不带这个字段会直接报错。
+        if (_ADD_COLUMN_RE.match(clause) and re.search(r"\bNOT\s+NULL\b", clause, re.IGNORECASE)
+                and not re.search(r"\bDEFAULT\b|\bAUTO_INCREMENT\b", clause, re.IGNORECASE)):
+            return "新增必填字段没有默认值"
+    return ""
+
+
+def _is_data_fix(item: SqlItem) -> bool:
+    """会改动已有数据，或写入行数不定的语句。INSERT / REPLACE ... VALUES 只写几行，不算。"""
+    sql = _strip_quoted_literals(item.sql).strip()
+    return bool(
+        re.match(r"(?:UPDATE|DELETE|TRUNCATE)\b", sql, re.IGNORECASE)
+        or re.match(r"(?:INSERT|REPLACE)\b(?:(?!\bVALUES?\s*\()[\s\S])*?\bSELECT\b[\s\S]*\bFROM\b(?!\s+DUAL\b)", sql, re.IGNORECASE)
     )
-    if not m:
-        return False, "无法解析 ALTER TABLE 子句"
 
-    body = m.group(1).strip()
-    sub_clauses = _split_top_level_commas(body)
-    if not sub_clauses:
-        return False, "ALTER TABLE 子句为空"
 
-    high_risk_kw = re.compile(
-        r"\b(DROP|MODIFY|CHANGE|RENAME|INDEX|KEY|UNIQUE|FULLTEXT|SPATIAL|CONSTRAINT|FOREIGN|PARTITION|CONVERT|FORCE|OPTIMIZE|ALGORITHM\s*=\s*COPY|LOCK\s*=\s*(?:SHARED|EXCLUSIVE))\b",
-        re.IGNORECASE,
-    )
-
-    for sub in sub_clauses:
-        s_clean = sub.strip()
-        # 必须在检查 ADD COLUMN 前先查是否实际上是 ADD INDEX / ADD UNIQUE / ADD PRIMARY KEY / ADD CONSTRAINT
-        if re.match(
-            r"^ADD\s+(?:UNIQUE|INDEX|KEY|FULLTEXT|SPATIAL|PRIMARY|CONSTRAINT|FOREIGN)\b",
-            s_clean,
-            re.IGNORECASE,
-        ):
-            return False, f"包含索引或约束变更 ({s_clean.split()[1].upper()})"
-        if not re.match(r"^ADD\s+(?:COLUMN\s+)?", s_clean, re.IGNORECASE):
-            return False, f"包含非新增列操作 ({s_clean[:36]})"
-        # 移除开头的 ADD [COLUMN] <列名> 后检查剩余列属性中是否有高危关键字（注意排除 PRIMARY KEY / UNIQUE 等列级索引）
-        rest = re.sub(
-            r"^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:`[^`]+`|[A-Za-z0-9_$]+)\s+",
-            "",
-            s_clean,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-        m_hr = high_risk_kw.search(rest)
-        if m_hr:
-            return False, f"新增列附带索引/约束或改表选项 ({m_hr.group(1).upper()})"
-        has_not_null = bool(re.search(r"\bNOT\s+NULL\b", rest, re.IGNORECASE))
-        has_default = bool(re.search(r"\bDEFAULT\b", rest, re.IGNORECASE))
-        if has_not_null and not has_default:
-            return False, "新增 NOT NULL 列未声明 DEFAULT 默认值"
-
-    return True, "仅新增可空或带 DEFAULT 默认值列"
+def _count_changed_rows(item: SqlItem, env_k: str, prod_query: Optional[ProdQueryFn]) -> Optional[int]:
+    """只读数出会改多少行，数到 BATCH_FIX_ROWS 为止。没法数时返回 None。"""
+    if not prod_query or not all(re.match(r"^[A-Za-z0-9_$]+$", x) for x in (item.schema_name, item.table_name)):
+        return None
+    sql = item.sql.strip().rstrip(";").strip()
+    table = f"`{item.schema_name}`.`{item.table_name}`"
+    if m := _DELETE_WHERE_RE.match(sql):
+        source = f"SELECT 1 FROM {table} WHERE {m.group(1)}"
+    elif m := _UPDATE_WHERE_RE.match(sql):
+        source = f"SELECT 1 FROM {table} WHERE {m.group(2)}"
+    elif m := _INSERT_SELECT_RE.match(sql):
+        source = f"SELECT 1 FROM ({m.group(1)}) src"
+    else:
+        return None
+    rows = prod_query(env_k, item.schema_name, f"SELECT COUNT(*) AS n FROM ({source} LIMIT {BATCH_FIX_ROWS}) hit")
+    return int(rows[0]["n"]) if rows else None
 
 
 def make_ep_mysql_query_runner(
@@ -987,11 +980,7 @@ def _verify_insert_executed_in_env(
 
     # 若是 INSERT ... SELECT ... 且带 NOT EXISTS（上面子查询若引用了外层别名未独立跑通，直接跑完整 SELECT 部分）
     if re.search(r"\bNOT\s+EXISTS\s*\(", s, re.IGNORECASE):
-        m_ins_sel = re.match(
-            r"^\s*INSERT\s+(?:IGNORE\s+)?(?:INTO\s+)?(?:`[^`]+`|[A-Za-z0-9_$]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_$]+))?\s*(?:\([^)]*\)\s*)?(SELECT\s+[\s\S]+)$",
-            s,
-            re.IGNORECASE,
-        )
+        m_ins_sel = _INSERT_SELECT_RE.match(s)
         if m_ins_sel:
             sel_sql = m_ins_sel.group(1).strip()
             rows = prod_query(
@@ -1084,11 +1073,7 @@ def _verify_dml_update_or_delete_in_env(
     s = item.sql.strip().rstrip(";").strip()
 
     if item.stmt_type == "DELETE":
-        m_del = re.match(
-            r"^\s*DELETE\s+(?:LOW_PRIORITY\s+|QUICK\s+|IGNORE\s+)*FROM\s+(?:`[^`]+`|[A-Za-z0-9_$]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_$]+))?\s+WHERE\s+([\s\S]+)$",
-            s,
-            re.IGNORECASE,
-        )
+        m_del = _DELETE_WHERE_RE.match(s)
         if m_del:
             where_cl = m_del.group(1).strip()
             rows = prod_query(
@@ -1101,11 +1086,7 @@ def _verify_dml_update_or_delete_in_env(
         return None
 
     if item.stmt_type == "UPDATE":
-        m_upd = re.match(
-            r"^\s*UPDATE\s+(?:LOW_PRIORITY\s+)?(?:IGNORE\s+)?(?:`[^`]+`|[A-Za-z0-9_$]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_$]+))?\s+SET\s+([\s\S]+?)\s+WHERE\s+([\s\S]+)$",
-            s,
-            re.IGNORECASE,
-        )
+        m_upd = _UPDATE_WHERE_RE.match(s)
         if m_upd:
             set_part = m_upd.group(1).strip()
             where_cl = m_upd.group(2).strip()
@@ -1183,11 +1164,11 @@ def classify_sql_item(
     item: SqlItem,
     *,
     row_counter: Optional[RowCounterFn] = None,
+    prod_query: Optional[ProdQueryFn] = None,
     small_table_max_rows: int = 100_000,
-    safe_insert_patterns: Sequence[str] = DEFAULT_SAFE_INSERT_TABLE_PATTERNS,
     newly_created_tables: Optional[Set[str]] = None,
 ) -> SqlItem:
-    """对单条 SqlItem 填充 risk_level、risk_reason 与 table_rows（仅针对尚未在生产执行的 pending_envs 计算）。"""
+    """判断单条 SQL 什么时候执行，填充 risk_level、risk_reason 与 table_rows（只看还没执行的环境）。"""
     if item.is_fully_executed:
         envs_done = "、".join(
             f"{ENV_LABELS.get(k, k)}({v})" for k, v in item.executed_envs.items()
@@ -1196,90 +1177,46 @@ def classify_sql_item(
         item.risk_reason = f"已在生产执行生效：{envs_done}"
         return item
 
-    active_envs = item.pending_envs or list(item.target_envs)
-    created_set = {t.lower() for t in (newly_created_tables or set())}
-    tbl_low = (item.table_name or "").lower()
-
-    if item.stmt_type == "CREATE_TABLE":
-        item.risk_level = "LOW"
-        item.risk_reason = f"CREATE TABLE `{item.table_name}` 新建表不影响存量业务"
+    fix = _is_data_fix(item)
+    known = item.stmt_type != "OTHER" or bool(item.table_name)
+    clauses = _alter_clauses(item)
+    adds_only = bool(clauses) and all(_ADD_COLUMN_RE.match(c) for c in clauses)
+    item.risk_level = "LOW"
+    item.risk_reason = "修数据" if fix else {
+        "CREATE_TABLE": "新建表", "ALTER_TABLE": "加字段" if adds_only else "改表结构", "INSERT": "新增数据",
+    }.get(item.stmt_type, "改索引" if re.match(r"\s*(?:CREATE|DROP)\b", item.sql, re.IGNORECASE) else "写入数据")
+    if (item.table_name or "").lower() in {t.lower() for t in (newly_created_tables or set())}:
+        if item.stmt_type != "CREATE_TABLE":
+            item.risk_reason += "，表是同一批新建的"
         return item
-
-    if item.stmt_type == "INSERT":
-        if tbl_low in created_set:
-            item.risk_level = "LOW"
-            item.risk_reason = f"向同批次新建表 `{item.table_name}` 初始化插入数据"
-            return item
-        if _matches_table_whitelist(item.table_name, safe_insert_patterns):
-            item.risk_level = "LOW"
-            item.risk_reason = f"配置/字典/权限白名单小表 `{item.table_name}` INSERT"
-            return item
-        if row_counter and item.table_name:
-            counts: Dict[str, Optional[int]] = {}
-            for env_k in active_envs:
-                counts[env_k] = row_counter(env_k, item.schema_name, item.table_name)
-            item.table_rows = counts
-            if all(v is not None and v < small_table_max_rows for v in counts.values()):
-                rows_desc = ", ".join(f"{k}={v:,}" for k, v in counts.items() if v is not None)
-                item.risk_level = "LOW"
-                item.risk_reason = (
-                    f"小表 `{item.table_name}` INSERT（生产行数 {rows_desc} < {small_table_max_rows:,}）"
-                )
-                return item
-            rows_desc = ", ".join(
-                f"{k}={v:,}" if v is not None else f"{k}=未知"
-                for k, v in counts.items()
-            )
-            item.risk_level = "HIGH"
-            item.risk_reason = (
-                f"业务表 `{item.table_name}` INSERT（生产行数 {rows_desc}，按避峰策略定 22:00）"
-            )
-            return item
-
+    if breaking := _breaks_old_code(item):
+        item.risk_level = "BREAKING"
+        item.risk_reason = f"{breaking}，线上旧代码晚上才换掉，提前执行会报错"
+        return item
+    if not known:
         item.risk_level = "HIGH"
-        item.risk_reason = f"非白名单表 `{item.table_name or '未知'}` INSERT 且未获取生产表行数，保守定 22:00"
+        item.risk_reason = "没认出这条语句，先放到晚上执行"
+        return item
+    if not fix and (item.stmt_type != "ALTER_TABLE" or adds_only):  # OceanBase 加字段很快，不看表大小
         return item
 
-    if item.stmt_type == "ALTER_TABLE":
-        if tbl_low in created_set:
-            item.risk_level = "LOW"
-            item.risk_reason = f"修改同批次新建表 `{item.table_name}`"
-            return item
-        ok_add, add_reason = _inspect_alter_clauses_low_risk(item.sql)
-        if not ok_add:
-            item.risk_level = "HIGH"
-            item.risk_reason = f"ALTER TABLE `{item.table_name}` {add_reason}，选 22:00 定时"
-            return item
-        if not row_counter or not item.table_name:
-            item.risk_level = "HIGH"
-            item.risk_reason = f"ALTER TABLE `{item.table_name}` 未配置生产表行数探测器，保守定 22:00"
-            return item
-        counts = {}
-        for env_k in active_envs:
-            counts[env_k] = row_counter(env_k, item.schema_name, item.table_name)
-        item.table_rows = counts
-        if all(v is not None and v < small_table_max_rows for v in counts.values()):
-            rows_desc = ", ".join(f"{k}={v:,}" for k, v in counts.items() if v is not None)
-            item.risk_level = "LOW"
-            item.risk_reason = (
-                f"ALTER TABLE `{item.table_name}` {add_reason}，且生产表行数 {rows_desc} < {small_table_max_rows:,}"
-            )
-            return item
-        rows_desc = ", ".join(
-            f"{k}={v:,}" if v is not None else f"{k}=查询失败"
-            for k, v in counts.items()
-        )
-        item.risk_level = "HIGH"
-        item.risk_reason = (
-            f"ALTER TABLE `{item.table_name}` 生产表行数 {rows_desc}（阈值 {small_table_max_rows:,}），避峰定 22:00"
-        )
+    envs = item.pending_envs or list(item.target_envs)
+    counts = {e: row_counter(e, item.schema_name, item.table_name) if row_counter and item.table_name else None
+              for e in envs}
+    item.table_rows = counts
+    item.risk_reason += "，" + "、".join(
+        f"{ENV_LABELS.get(e, e)} {n:,} 行" if n is not None else f"{ENV_LABELS.get(e, e)}没查到行数"
+        for e, n in counts.items())
+    big = [e for e, n in counts.items() if n is None or n >= small_table_max_rows]
+    if not fix or not big:
         return item
-
-    # UPDATE / DELETE / DROP_TABLE / OTHER
+    # 定时核验只关心是否生效，不传 row_counter，也就不去数影响行数。
+    changed = [_count_changed_rows(item, e, prod_query) if row_counter else None for e in big]
+    if None not in changed and max(changed) < BATCH_FIX_ROWS:
+        item.risk_reason += f"，这次只改 {max(changed)} 行"
+        return item
     item.risk_level = "HIGH"
-    item.risk_reason = (
-        f"{item.stmt_type} `{item.table_name or '语句'}` 涉及存量数据变更或高危操作，选 22:00 定时"
-    )
+    item.risk_reason += "，没查到会改多少行" if None in changed else f"，这次要改 {BATCH_FIX_ROWS:,} 行以上"
     return item
 
 
@@ -1301,6 +1238,15 @@ def compute_next_schedule_time(
         target = target + timedelta(days=1)
     ms = int(target.timestamp() * 1000)
     return ms, target.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def use_strategy(
+    plan: SqlReleasePlan, strategy: str, now: Optional[datetime] = None, *, hour: int = 22, minute: int = 0
+) -> None:
+    """整张工单共用一种执行方式。定时的按当前时间重新计算执行时刻，其他方式清掉旧时刻。"""
+    plan.execution_strategy = strategy
+    plan.scheduled_time_ms, plan.scheduled_time_str = (
+        compute_next_schedule_time(now, hour=hour, minute=minute) if strategy == "TIMER" else (None, ""))
 
 
 def _infer_target_envs_from_hint(hint_text: str) -> Optional[List[str]]:
@@ -1458,7 +1404,7 @@ def remaining_release_todos(todos: List[str], *, has_sql: bool, managed_job: str
     """只去掉本次核验已接管的重复说明，混有其他操作的提醒仍保留。"""
     remaining = []
     for todo in todos:
-        if has_sql and re.match(r"^数据库变更[：:]", todo) and re.search(
+        if has_sql and re.match(r"^(?:数据库变更|SQL)\s*[：:]", todo, re.I) and re.search(
             r"【相关\s*SQL】|sql/pending/", todo, re.I
         ) and not re.search(r"权限|授权|角色|刷新|[配设]置|缓存|备份|手动|人工|修数|刷数据|同步|重启|另[外需]|[；;]", todo):
             continue
@@ -1561,7 +1507,6 @@ def build_sql_release_plan(
     schedule_hour: int = 22,
     schedule_minute: int = 0,
     default_schema: str = "trade_online",
-    safe_insert_patterns: Sequence[str] = DEFAULT_SAFE_INSERT_TABLE_PATTERNS,
 ) -> SqlReleasePlan:
     """提取生产上线 SQL 并完成业务影响分级与执行时间编排。"""
     sections = _split_zentao_bracket_sections(zentao_note_text)
@@ -1635,12 +1580,13 @@ def build_sql_release_plan(
         for it in deduped
         if it.stmt_type == "CREATE_TABLE" and it.table_name
     }
+    many = sum(not it.is_fully_executed and _is_data_fix(it) for it in deduped) > MAX_COUNTED_FIXES
     for it in deduped:
         classify_sql_item(
             it,
             row_counter=row_counter,
+            prod_query=None if many else prod_query,
             small_table_max_rows=small_table_max_rows,
-            safe_insert_patterns=safe_insert_patterns,
             newly_created_tables=created_tables,
         )
 
@@ -1659,14 +1605,7 @@ def build_sql_release_plan(
         plan.execution_strategy = "ALREADY_EXECUTED"
         return plan
 
-    if any(it.risk_level != "LOW" for it in pending_items):
-        plan.execution_strategy = "TIMER"
-        ms, ts_str = compute_next_schedule_time(
-            now, hour=schedule_hour, minute=schedule_minute
-        )
-        plan.scheduled_time_ms = ms
-        plan.scheduled_time_str = ts_str
-    else:
-        plan.execution_strategy = "AUTO"
-
+    levels = {it.risk_level for it in pending_items}
+    use_strategy(plan, "MANUAL" if "BREAKING" in levels else "TIMER" if "HIGH" in levels else "AUTO",
+                 now, hour=schedule_hour, minute=schedule_minute)
     return plan

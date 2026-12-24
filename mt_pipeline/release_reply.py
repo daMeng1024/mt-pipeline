@@ -9,7 +9,7 @@ from pathlib import Path
 
 from mt_pipeline.notifier import ShaniuNotifier
 from mt_pipeline.product_qa import _run_dws, get_self_dingtalk_info
-from mt_pipeline.release_odc import FAILED_STATUSES, status_label
+from mt_pipeline.odc_client import FAILED_STATUSES, SUCCEEDED_STATUSES, status_label
 from mt_pipeline.xxl_job import ENVS, ROUTES, WORK_GROUP, FollowupError, work_chat
 from mt_pipeline.zentao import parse_zentao_ref
 
@@ -29,7 +29,11 @@ def _sql_fields(state):
     label = "、".join(state["sql_types"]) or "生产 SQL"
     tickets = state["tickets"]
     auto = state["strategy"] == "AUTO" and not state.get("high_risk")
-    success = bool(tickets) and all(t.get("status") == "EXECUTION_SUCCEEDED" for t in tickets)
+    execution = {"AUTO": "审核通过后立即执行", "MANUAL": "审核通过后，到 ODC 手动执行"}.get(state["strategy"], "")
+    if state["strategy"] == "TIMER":  # 合并前的时刻只是预估，提单时才按当时时间确定
+        fixed = state.get("scheduled") and (state.get("merged") or state.get("odc_stage") != "waiting")
+        execution = f"审核通过后定于 {state['scheduled']} 执行" if fixed else "按合并后的排期执行"
+    success = bool(tickets) and all(t.get("status") in SUCCEEDED_STATUSES for t in tickets)
     if not state["pending"]:
         envs = "、".join(k.upper() for k in (state.get("hashes") or {})) or "生产库"
         if success and auto:
@@ -39,9 +43,6 @@ def _sql_fields(state):
         change = f"{label} 待提交 ODC 工单"
         if state.get("approved_batch"):
             change += f"（{state['approved_batch']['rows']} 条）"
-        execution = "审核通过后立即执行" if state["strategy"] == "AUTO" else "按合并后的排期执行"
-        if state.get("merged") and state["strategy"] == "TIMER" and state.get("scheduled"):
-            execution = f"审核通过后定于 {state['scheduled']} 执行"
         return [("变更", change), ("处理", ("通知后提单，" if state.get("merged") else "合并后提单，") + execution)]
     if state.get("odc_stage") == "submitting":
         return [("变更", f"{label} 工单提交结果待核实"), ("处理", "请核对 ODC，未自动重复提单")]
@@ -52,11 +53,8 @@ def _sql_fields(state):
     if success:
         return [("变更", f"{label} 工单执行成功"), ("处理", "生产效果待复核")]
     submitted = ("变更", f"{label} 已提交工单")
-    if auto:
-        return [submitted, ("影响", "评估不影响业务"), ("处理", "审核通过后自动执行")]
-    if state["strategy"] == "TIMER" and state.get("scheduled"):
-        return [submitted, ("影响", "可能影响业务"), ("处理", f"审核通过后定于 {state['scheduled']} 执行")]
-    return [submitted, ("影响", "可能影响业务"), ("处理", "需人工确认执行安排")]
+    return [submitted, ("影响", "可能影响业务" if state.get("high_risk") else "评估不影响业务"),
+            ("处理", execution or "需人工确认执行安排")]
 
 
 def sql_summary(state):
@@ -128,14 +126,15 @@ def started_text(state, *, base_url=""):
 def ticket_text(state, ticket, previous, *, base_url=""):
     kind, zid, url = parse_zentao_ref(str(state["zid"]), state.get("kind"), base_url=base_url)
     status = ticket["status"]
-    icon = "✅" if status == "EXECUTION_SUCCEEDED" else "⚠️" if status in FAILED_STATUSES else "📋"
+    icon = "✅" if status in SUCCEEDED_STATUSES else "⚠️" if status in FAILED_STATUSES else "📋"
     envs = next(("、".join(e.upper() for e in t["env_keys"]) for t in state.get("odc_tickets", [])
                  if ticket["id"] in t["flow_instance_ids"]), "")
+    todo = ["**处理：** 请到 ODC 手动执行"] if state.get("strategy") == "MANUAL" and status == "WAIT_FOR_EXECUTION" else []
     return "\n\n".join([
         f"{icon} **ODC 工单{status_label(status)}**",
         f"**{'缺陷' if kind == 'bug' else '任务'}：** [#{zid}]({url}) {_short_title(state)}".rstrip(),
         f"**工单：** [#{ticket['id']}]({ticket['url']}) {envs}".rstrip(),
-        f"**状态：** {status_label(previous)} → {status_label(status)}",
+        f"**状态：** {status_label(previous)} → {status_label(status)}", *todo,
     ])
 
 
@@ -175,6 +174,23 @@ def send_work_message(config, state, title, text):
     tracked = state["mrs"] + state.get("extra_mrs", [])
     if not state.get("merged") or not state["mrs"] or not all(m.get("already_merged") for m in tracked):
         raise FollowupError("Master MR 尚未全部合并")
+    _send(config, state, title, text)
+
+
+def send_block_notice(config, state, reason):
+    """上线被拦，等人处理。这是唯一不要求 Master MR 已全部合并的消息。"""
+    kind, zid, url = parse_zentao_ref(str(state["zid"]), state.get("kind"), base_url=config.paths.zentao_base_url)
+    links = [f"[{m['project_path'].split('/')[-1]} !{m['mr_iid']}]({m['web_url']})"
+             for m in state["mrs"] + state.get("extra_mrs", []) if m.get("web_url")]
+    _send(config, state, f"{'Bug' if kind == 'bug' else 'Task'} #{zid} 上线被拦", "\n\n".join([
+        "⚠️ **上线被拦，需要处理**",
+        f"**{'缺陷' if kind == 'bug' else '任务'}：** [#{zid}]({url}) {_short_title(state)}".rstrip(),
+        f"**原因：** {' '.join(reason.split())}",
+        *([f"**链接：** {' | '.join(links)}"] if links else []),
+    ]))
+
+
+def _send(config, state, title, text):
     try:
         _work_group(config, state)
     except FollowupError as exc:

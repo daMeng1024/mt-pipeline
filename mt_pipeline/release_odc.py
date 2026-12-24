@@ -2,33 +2,23 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from mt_pipeline.sql_risk import SqlItem, SqlReleasePlan, compute_next_schedule_time
+from mt_pipeline.odc_client import FAILED_STATUSES, TERMINAL_STATUSES, status_label
+from mt_pipeline.sql_risk import (
+    SqlItem, SqlReleasePlan, _normalize_sql_fingerprint, compute_next_schedule_time, use_strategy,
+)
 from mt_pipeline.xxl_job import ENVS, SHANGHAI, FollowupError
 
-
-FAILED_STATUSES = {
-    "EXECUTION_FAILED": "执行失败", "REJECTED": "审批驳回", "CANCELLED": "已取消",
-    "CANCELED": "已取消", "EXPIRED": "已过期", "WAIT_FOR_EXECUTION_EXPIRED": "等待执行超时",
-    "TERMINATED": "已终止",
-}
-TERMINAL_STATUSES = set(FAILED_STATUSES) | {"EXECUTION_SUCCEEDED"}
-STATUS_LABELS = {
-    **FAILED_STATUSES, "CREATED": "已创建", "APPROVING": "审核中", "APPROVED": "已通过审核",
-    "WAIT_FOR_EXECUTION": "等待执行", "WAIT_FOR_CONFIRM": "等待人工确认", "EXECUTING": "执行中",
-    "EXECUTION_SUCCEEDED": "执行成功",
-}
-
-
-def status_label(status):
-    return STATUS_LABELS.get(status, status)
+# 立即、晚上定时、人工手动执行，越靠后越谨慎
+CAUTION = ("AUTO", "TIMER", "MANUAL")
 
 
 def ticket_views(state):
-    return [dict(t, label=status_label(t["status"]), terminal=t["status"] in TERMINAL_STATUSES)
-            for t in state.get("tickets", [])]
+    return [dict(t, label=status_label(t["status"]), terminal=t["status"] in TERMINAL_STATUSES,
+                 failed=t["status"] in FAILED_STATUSES) for t in state.get("tickets", [])]
 
 
 def ticket_notice_due(ticket):
@@ -95,6 +85,29 @@ def approved_batch_plan(workspace, batch, query, schema):
         "ALREADY_EXECUTED" if item.is_fully_executed else batch["strategy"]))
 
 
+def sql_key(plan):
+    """判断两次整理出来的是不是同一份 SQL。只看语句和目标库，忽略空白和说明文字。"""
+    items = sorted([sorted(i.target_envs), _normalize_sql_fingerprint(i.sql)] for i in plan.items)
+    return hashlib.sha256(json.dumps(items).encode()).hexdigest()
+
+
+def apply_strategy(co, task, plan, override=""):
+    """执行方式的优先级：这次手动指定，其次交付时确认过的，最后才是规则建议。
+
+    确认之后 SQL 又变了，取确认值和规则建议里更谨慎的一个，不能拿旧的确认放行新 SQL。
+    """
+    if not plan.has_pending_sql:
+        return
+    strategy = override
+    sure = ((task or {}).get("extra_context") or {}).get("sql_strategy")
+    if sure and not override:
+        strategy = sure["strategy"] if sure["key"] == sql_key(plan) else max(
+            sure["strategy"], plan.execution_strategy, key=CAUTION.index)
+    if strategy:
+        cfg = co.config.master_release
+        use_strategy(plan, strategy, hour=cfg.schedule_hour, minute=cfg.schedule_minute)
+
+
 def submission_plan(co, state, plan, now):
     """执行策略沿用确认值，定时执行时间按实际合并后提单时刻重算。"""
     if plan.partial_conflicts():
@@ -103,7 +116,7 @@ def submission_plan(co, state, plan, now):
         state["odc_stage"] = "verified"
         return plan
     strategy = state["strategy"]
-    if strategy not in ("AUTO", "TIMER"):
+    if strategy not in CAUTION:
         raise FollowupError("未确认 ODC 执行策略，未提单")
     ms, at = None, ""
     if strategy == "TIMER":
@@ -112,6 +125,39 @@ def submission_plan(co, state, plan, now):
                                             minute=cfg.schedule_minute)
     state["scheduled"] = at
     return replace(plan, execution_strategy=strategy, scheduled_time_ms=ms, scheduled_time_str=at)
+
+
+def submitted_before(co, zid, plan, hashes):
+    """各环境待执行 SQL 的指纹，以及为它提过单的记录。
+
+    同一次交付可能部分生效，完整 SQL 或剩余 SQL 提过单都算，不能把缩水后的 SQL 当作一份新的提单授权。
+    """
+    prints = {e: co._sql_odc_fingerprint(zid, e, plan.build_sql_for_env(e)) for e in plan.envs_with_sql()}
+    with co._state_lock:
+        known = co._state.get("submitted_odc_fingerprints", {})
+        return prints, {e: known.get(hashes[e]) or known.get(fp) for e, fp in prints.items()}
+
+
+def register_sql(co, state, plan, hashes, now, *, strategy=""):
+    """按最新 SQL 重新登记，等待提单。调用方已确认没有在途工单，提单仍走 submit_after_merge 的全部核验。
+
+    失败、取消的旧单移入 superseded_tickets 并解除防重，执行成功的旧单继续占用原指纹，不会重复执行。
+    """
+    old = [t for t in state["tickets"] if t["status"] in FAILED_STATUSES]
+    state["tickets"] = [t for t in state["tickets"] if t not in old]
+    state.setdefault("superseded_tickets", []).extend(dict(t, replaced_at=str(now)) for t in old)
+    gone = {int(t["id"]) for t in state["superseded_tickets"]}
+    state["odc_tickets"] = [t for t in state.get("odc_tickets", []) if not gone.issuperset(t["flow_instance_ids"])]
+    with co._state_lock:
+        ledger = co._state.get("submitted_odc_fingerprints", {})
+        for key in [k for k, v in ledger.items()
+                    if k.startswith(f"{state['zid']}:") and gone.issuperset(map(int, v["flow_ids"]))]:
+            del ledger[key]
+    state.update(
+        hashes=hashes, sql_count=len(plan.items), pending=sum(not i.is_fully_executed for i in plan.items),
+        sql_types=[], sql_changed=False, strategy=strategy or plan.execution_strategy, scheduled="",
+        high_risk=plan.high_risk,
+        odc_stage="waiting" if plan.has_pending_sql else "verified" if plan.has_sql else "", error="")
 
 
 def submit_after_merge(co, state, plan, save, now):
@@ -132,13 +178,8 @@ def submit_after_merge(co, state, plan, save, now):
         save(state)
         return
 
-    envs = plan.envs_with_sql()
-    fingerprints = {e: co._sql_odc_fingerprint(state["zid"], e, plan.build_sql_for_env(e)) for e in envs}
-    with co._state_lock:
-        known = co._state.get("submitted_odc_fingerprints", {})
-        previous = {e: known.get(state["hashes"][e]) or known.get(fp) for e, fp in fingerprints.items()}
-    # 同一次交付可能部分生效，不能把缩水后的 SQL 当作一份新的提单授权。
-    pending = [e for e in envs if not previous[e]]
+    fingerprints, previous = submitted_before(co, state["zid"], plan, state["hashes"])
+    pending = [e for e, entry in previous.items() if not entry]
     tickets = {t["id"]: t for t in state["tickets"]}
     for entry in previous.values():
         if entry:
@@ -182,5 +223,6 @@ def submit_after_merge(co, state, plan, save, now):
                 ledger[fingerprints[env]] = ledger[state["hashes"][env]] = entry
             for fid, url in zip(ticket.flow_instance_ids, ticket.ticket_urls):
                 tickets[int(fid)] = dict(id=int(fid), url=url, status="已提交")
-    state.update(odc_stage="submitted", tickets=list(tickets.values()), odc_tickets=[asdict(t) for t in results])
+    state.update(odc_stage="submitted", tickets=list(tickets.values()),
+                 odc_tickets=state.get("odc_tickets", []) + [asdict(t) for t in results])
     save(state)

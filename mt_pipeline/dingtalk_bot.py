@@ -50,6 +50,7 @@ from mt_pipeline.product_qa import (
     send_inquiry_message,
 )
 from mt_pipeline.repo_pool import list_changed_relative_paths
+from mt_pipeline.sql_risk import build_sql_release_plan
 from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline.zentao import (
     ZentaoError,
@@ -1587,7 +1588,7 @@ class DingTalkControlPoller:
         if re.match(r"^(?:预检\s*master|master\s*预检)$", s, re.IGNORECASE):
             return True, ""
         m = re.match(
-            r"^(?:提|提到|提交|合|合并|上)\s*master(?:\s+(预检|dry[-_]?run|立即|立即执行|auto|定时|定时执行|timer))?$",
+            r"^(?:提|提到|提交|合|合并|上)\s*master(?:\s+(预检|dry[-_]?run|立即|立即执行|auto|定时|定时执行|timer|手动|手动执行|manual))?$",
             s,
             re.IGNORECASE,
         )
@@ -1600,6 +1601,8 @@ class DingTalkControlPoller:
             return False, "AUTO"
         if opt in ("定时", "定时执行", "timer"):
             return False, "TIMER"
+        if opt in ("手动", "手动执行", "manual"):
+            return False, "MANUAL"
         return False, ""
 
     def _cmd_master_release(
@@ -2037,10 +2040,13 @@ class DingTalkControlPoller:
             write_zentao_note=write_zentao_note,
             dry_run_only=False,
         )
+        has_sql = build_sql_release_plan(zentao_note_text=draft.get("zentao_note") or "",
+                                         sql_pending_dir=ws.dir / "sql/pending").has_sql
         return (
             f"🚀 已批准 #{task['zentao_id']} 执行 `mr-create.sh` 交付"
             f"（提交 {len(chosen_files)} 个文件，{'同步写禅道备注' if write_zentao_note else '不写禅道备注'}），"
             "完成后会自动通知本群。"
+            + ("\n本单有生产 SQL，执行方式按默认规则。要自己选，合并前到「ODC 工单」页改。" if has_sql else "")
         )
 
     def _cmd_poll_mr(self, task: Dict[str, Any]) -> str:

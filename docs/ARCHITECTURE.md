@@ -181,7 +181,7 @@ sequenceDiagram
 1. **主进程（`uvicorn mt_pipeline.app:app`）**：提供 HTTP API、静态控制台、极简阅读页与 SSE 推流。
 2. **4 个后台 0 额度轮询守护线程**（随 FastAPI 启动，日常空跑 0 AI 额度）：
    - `mt-dingtalk-control-poller`：每 15 秒轮询钉钉控制群新消息并路由指令；
-   - `mt-master-release-poller`：每 30 秒轮询钉钉「订单组代码提交通知群」测试 `@本人` 的提 master 通知，自动完成冲突自愈、生产 SQL 风险分级与 Master MR 去 Draft 指派组长。全部合并后通知并按需提 ODC 工单。
+   - `mt-master-release-poller`：每 30 秒轮询钉钉「订单组代码提交通知群」测试 `@本人` 的提 master 通知，自动完成冲突自愈、生产 SQL 风险分级与 Master MR 去 Draft 指派组长。全部合并后通知并按需提 ODC 工单。单条消息执行报错时下一轮重试一次，再失败写入上线台账；
    - `mt-product-qa-poller`：每 5 分钟轮询产品专项群/私聊回复并自动吸收；
    - `mt-mr-watch-poller` 每 5 分钟按仓库轮询评审意见。交付后按 `bound_repos` 中各自的分支登记 MR，旧任务在轮询时补查缺失仓库。`mr_watch.checked_slots` 记录查询成功的仓库槽位，避免将查询失败当作没有 MR。
      MR 以 `project_path + iid` 区分，评论携带所属项目和槽位，核实与修复轮次按任务汇总。闸门 B 仅自动回复本次交付仓库的评论，并使用对应提交号。全部仓库查询成功且 MR 均已合并或关闭后，才允许自动回收干净槽位。
@@ -219,15 +219,16 @@ sequenceDiagram
 | `mt_pipeline/product_qa.py` | 方案技术/业务问题自动拆分、钉钉项目表查产品/测试、建专项群/私聊发送与 5 分钟轮询防串单回读 |
 | `mt_pipeline/mr_watch.py` | GitLab MR 评审意见 0 额度轮询、结构化只读核实分流（`fix`/`wontfix`/`ask_product`）、一键回复并 `Resolve`、多评论批量打包与熔断升级（墙钟超时熔断仅限 `auto_fix` 全自动模式） |
 | `mt_pipeline/mr_deliver.py` | 工作区新增行尾空白自动清理与 `git diff --check` 预检、`mr-create.sh --dry-run` 预检与受控交付执行（逐文件 `git add`，绝不 `git add -A`） |
-| `mt_pipeline/sql_risk.py` | 生产上线 SQL 提取（禅道【相关SQL】+ `sql/pending/` 防测试造数/回退注释污染，区分亿品 `ep` / 梦旋 `mx`）、非 SQL 人工待办提取（定时任务/授权/配置），以及语法 + `ep-mysql-search` 生产表真实行数风险分级（立即执行 `AUTO` vs 晚上 22:00 定时 `TIMER`） |
-| `mt_pipeline/odc_client.py` | OceanBase Developer Center（ODC 4.4.x）纯标准库客户端：SPKI 公钥解析与 RSA PKCS#1 v1.5 密码加密、XSRF 会话管理、生产库自动发现、单库(`ASYNC`)/多库(`MULTIPLE_ASYNC`)工单提交与 `--check` CLI 只读自检 |
+| `mt_pipeline/sql_risk.py` | 生产上线 SQL 提取（禅道【相关SQL】+ `sql/pending/` 防测试造数/回退注释污染，区分亿品 `ep` / 梦旋 `mx`）、非 SQL 人工待办提取（定时任务/授权/配置），以及执行方式建议：默认审核通过后立即执行 `AUTO`，加字段不看表大小；10 万行以上的表一次改 1000 行以上才晚上 22:00 定时 `TIMER`；删表、删字段、改名和没有默认值的必填新字段等人工执行 `MANUAL` |
+| `mt_pipeline/odc_client.py` | OceanBase Developer Center（ODC 4.4.x）纯标准库客户端：SPKI 公钥解析与 RSA PKCS#1 v1.5 密码加密、XSRF 会话管理、生产库自动发现、单库(`ASYNC`)/多库(`MULTIPLE_ASYNC`)工单提交与 `--check` CLI 只读自检。工单状态的分类和中文名只在这里维护，提单防重、轮询、通知和页面共用 |
 | `mt_pipeline/master_release.py` | 轮询提交通知群，识别提 master 消息。负责跨仓 MR 检索、冲突处理、SQL 预检、Master MR 转正及报告留存。自动监听和网页触发均不向源群或控制群推送进度 |
-| `mt_pipeline/release_odc.py` | 只处理正式登记的待提单批次。全部 Master MR 合并、个人群通知成功后复用已确认的执行策略，定时时间按提单时刻重算。按库核验 SQL 指纹和历史工单，提交前落盘，结果不明时不自动重试。单库和多库请求均默认生成回滚备份 SQL。人工替换整批 DML 时仅使用本地台账指定的 DML 与只读核验附件，逐个校验文件摘要。 |
+| `mt_pipeline/release_odc.py` | 只处理正式登记的待提单批次。全部 Master MR 合并、个人群通知成功后复用已确认的执行策略，定时时间按提单时刻重算。按库核验 SQL 指纹和历史工单，提交前落盘，结果不明时不自动重试。单库和多库请求均默认生成回滚备份 SQL。人工替换整批 DML 时仅使用本地台账指定的 DML 与只读核验附件，逐个校验文件摘要。`register_sql` 按最新 SQL 重新登记：失败、取消的旧单移入 `superseded_tickets` 并解除防重，执行成功的旧单继续占用指纹 |
+| `mt_pipeline/odc_tickets.py`、`web/static/odc.js` | 「ODC 工单」页签和 `/api/odc/tickets*`。`classify` 按上线记录给出分组和下一步，上线台账的进度共用同一判断。打开页面时只读同步本人最近 50 条工单，只放内存、只用于显示，不改上线记录也不影响状态通知。「重新提单」先预览再确认，确认时重新核对 SQL 摘要，与轮询共用 `_exec_lock`，之后仍走合并、通知、防重和提单流程。有在途工单时接管，同一份 SQL 已执行成功时拒绝。闸门 B 的 SQL 执行方式确认也在这里（`/api/odc/delivery-sql`、`gateSqlBox`）：选择和 SQL 摘要存入 `extra_context.sql_strategy`，上线时由 `release_odc.apply_strategy` 取用，SQL 变过就取确认值与规则建议中更谨慎的 |
 | ODC 状态监控 | 本地和外部正式上线记录共用 `release_followup.py` 的轮询。每 5 分钟通过 `odc_client.py` 的工单详情接口核验编号、业务类型和禅道号。创建或审核中作为初始状态，之后只通知实际观察到的变化。每张工单独立保存当前状态、上次通知状态和发送结果。刷新不发消息，重启不重放。查询失败保留上次状态。成功、失败、驳回、取消、终止及过期后停止查询，全部成功后再核验 SQL。未成功的工单阻止定时任务开启。 |
 | `mt_pipeline/release_followup.py`、`web/static/release-followup.js` | 「11.上线」正式执行后的回读与操作共用 `POST /api/tasks/{id}/release-followup`。以原 SQL 指纹、工单 ID 和 MR 核验，刷新任务、台账和 `docs/master-release.md`。原执行日志留在轨迹。每五分钟复查尚未通知的合并记录，包括无 SQL、无定时任务的记录。发送前逐仓只读复核已知 Master MR 和同单其他提交人后补的 MR，关闭或查询失败不视为合并。转正、指派仍只操作本人 MR。外部单跟踪通知和已登记的 ODC 提单，不操作定时任务。轮询器从 `master_release.state_file` 恢复排期及两次发送状态 |
 | `mt_pipeline/delivery_jobs.py` | 正式交付成功后，使用交付备注及本轮 trade_cloud 的 dev MR 核实新增 Handler、分支和分片能力。公共测试执行器与 `mttest` 共用 test 账号，按执行器和 Handler 串行查重，已有任务不改。新建任务始终暂停，结果写入交付回读、轨迹和交付通知。单个执行器失败不阻断另一个或重跑交付。 |
 | `mt_pipeline/xxl_job.py`、`mt_pipeline/release_deployment.py` | 仅自动配置明确新增的每日空参数任务。调度中心登录读取公共 Agent 目录的 XXL-JOB 配置。新建时从工作区根目录下的 `ongoing/xxl-job/chooseChat.json` 读取「个人工作消息处理」的 `result.chatId`，群配置无效时不新建。建单后回读邮箱、群和暂停状态。全部合并并完成暂停配置后，EP / MX 于次日北京时间 09:00 进行开启检查，包括合并、SQL、工单、执行器心跳及两边注册日志。未通过保持暂停，五分钟后重查。人工确认部署可替代注册日志，其余检查仍执行。只启停，不立即触发。首跑失败通知「个人工作消息处理」。 |
-| `mt_pipeline/release_reply.py` | 由傻妞1号向「个人工作消息处理」发送 Markdown。复用 `paths.agent_root_dir` 下的 `config/dingtalk/daily-review-webhook.json`，与每日夸夸使用同一机器人。禁止回退到本人、测试群或研发控制群。dws 核对身份、`chooseChat.json` 的 `openConversationId` 与实时群名，核验失败不发送。合并通知和 EP、MX 均开启后的通知分别记录发送时间和正文摘要。明确拒绝时记录脱敏错误并于下轮重试。结果不明时只读核对群、机器人、时间、标题和正文，匹配后记下群消息时间。满 5 分钟、群记录完整且消息缺失、原文未变时，轮询最多补发一次。手动刷新和没有摘要的旧开启通知只核对，不补发。已合并历史记录不重放 |
+| `mt_pipeline/release_reply.py` | 由傻妞1号向「个人工作消息处理」发送 Markdown。除「上线被拦」（`send_block_notice`）外，都要求 Master MR 已全部合并。复用 `paths.agent_root_dir` 下的 `config/dingtalk/daily-review-webhook.json`，与每日夸夸使用同一机器人。禁止回退到本人、测试群或研发控制群。dws 核对身份、`chooseChat.json` 的 `openConversationId` 与实时群名，核验失败不发送。合并通知和 EP、MX 均开启后的通知分别记录发送时间和正文摘要。明确拒绝时记录脱敏错误并于下轮重试。结果不明时只读核对群、机器人、时间、标题和正文，匹配后记下群消息时间。满 5 分钟、群记录完整且消息缺失、原文未变时，轮询最多补发一次。手动刷新和没有摘要的旧开启通知只核对，不补发。已合并历史记录不重放 |
 | `mt_pipeline/zentao.py` | 禅道 Task/Bug 拉取、待办池扫描与 Markdown 渲染 |
 | `mt_pipeline/acceptance_confirmation.py` | `POST /api/tasks/{id}/acceptance/confirm` 校验最新真实通过的执行 ID、报告摘要和人工确认。只给本人必测任务提供确认入口。使用任务互斥和上线锁，`acceptance_confirm` 记录执行状态。发送前后用 `ACCEPTANCE_NOTE` 事件持久化 `unverified` / `sent`，保存报告与附件摘要，调用 `acceptance_zentao.py` 发送。结果不明时只核实已有备注和附件，兼容旧版纯文本回读。核验生产 SQL 后转正并指派 `wupy`，不合并 MR。全部合并后按需提 ODC |
 | `mt_pipeline/acceptance_zentao.py` | 独立进程复用配置的禅道 API 脚本登录并上传本轮脱敏 Markdown 快照。仅模板生成富文本，报告文本转义。验收确认回读备注并按禅道文件编号下载，SHA-256 与预览一致才允许上线 |
@@ -248,7 +249,7 @@ sequenceDiagram
 | `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「任务工作台 / Master 上线 / 流程图 / 定时任务 / 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；11 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
 | `web/static/pick-list.js` | 审查意见和复测场景的逐条勾选清单，供审查决策区和「提意见改代码」弹窗使用 |
 | `web/static/workbench.js` | 前台提交通过原生模态对话框防止重复操作，响应、异常或等待超时后解锁。后台读请求与启动时的额度同步不锁屏。提供刷新按钮反馈、详情加载占位、失败重试和窄屏队列切换 |
-| `web/static/release.js` | 任务工作台「11.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验/提单与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听与 ODC 连通状态巡检、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转 |
+| `web/static/release.js` | 任务工作台「11.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听状态、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转。工单只显示一行状态，处理入口在 `odc.js` |
 | `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |
 | `web/static/memory.js` | 「🧠 记忆库」页签前端：展示 Claude / AGY / Codex 记忆开关与本地 Hook 状态徽标，并同源内嵌完整 `mem web` 看板 |
 

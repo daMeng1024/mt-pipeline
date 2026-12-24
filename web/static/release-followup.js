@@ -10,7 +10,7 @@ function releaseFollowupHtml(t, rel) {
     `<button class="mini-btn" ${disabled} onclick="runReleaseFollowup(${id}, '${action}', this)">${esc(label)}</button>`;
   const buttons = [btn('refresh', '刷新上线状态')];
   const ready = state.configured && rows.length === 2;
-  const blocked = state.tickets?.some(t => t.terminal && t.status !== 'EXECUTION_SUCCEEDED');
+  const blocked = state.tickets?.some(t => t.failed ?? (t.terminal && t.status !== 'EXECUTION_SUCCEEDED'));
   if (ready && !blocked && rows.some(([, j]) => !j.running)) buttons.push(btn('start', '一键开启 EP / MX'));
   if (ready && rows.some(([, j]) => j.running)) buttons.push(btn('pause', '暂停 EP / MX'));
   if (state.auto_at) buttons.push(btn('cancel', '取消自动开启'));

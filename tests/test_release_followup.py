@@ -8,7 +8,7 @@ import pytest
 from mt_pipeline import master_release, release_followup as follow, release_reply
 from mt_pipeline.master_release import MasterReleaseCoordinator
 from mt_pipeline.release_deployment import verify_handler
-from mt_pipeline.sql_risk import build_sql_release_plan, remaining_release_todos
+from mt_pipeline.sql_risk import SqlReleasePlan, build_sql_release_plan, remaining_release_todos
 from mt_pipeline.xxl_job import ENVS, FollowupError, XxlAdmin, job_form, parse_job
 from mt_pipeline.trace import TaskEventBus
 from tests.test_master_release import _make_test_env
@@ -25,6 +25,9 @@ def test_only_remove_managed_duplicates():
     assert SQL not in p.non_sql_todos and JOB in p.non_sql_todos
     assert remaining_release_todos(p.non_sql_todos, has_sql=True, managed_job=JOB) == ["Nacos：刷新配置"]
     assert remaining_release_todos([SQL], has_sql=False) == [SQL]
+    ticket = "SQL：发版前提工单，在亿品、梦旋生产库分别执行上方【相关SQL】中的 2 条 DDL"
+    assert remaining_release_todos([ticket, "SQL：【相关SQL】执行后手动刷新缓存"], has_sql=True) == [
+        "SQL：【相关SQL】执行后手动刷新缓存"]
     mixed = [SQL + "另需手动授权", "测试群消息附带提醒：提master@孟田 定时任务 每天凌晨1点"]
     assert remaining_release_todos(mixed, has_sql=True, managed_job=JOB) == mixed
 
@@ -77,7 +80,8 @@ def flow(tmp_path, monkeypatch):
     gl.api.return_value = dict(target_branch="master", changes=[
         dict(new_path="trade-module/trade-crawler/src/main/java/Prime.java", diff='+ @XxlJob("PrimeHandler")')])
     co = MasterReleaseCoordinator(cfg, db, pool, Mock(), gitlab_client=gl, event_bus=TaskEventBus())
-    f = SimpleNamespace(now=datetime(2026, 12, 23, 10), jobs={}, issued=[], fail=None, sent=[], co=co, tid=task["id"])
+    f = SimpleNamespace(now=datetime(2026, 12, 23, 10), jobs={}, issued=[], fail=None, sent=[], rerun="失败",
+                        co=co, tid=task["id"])
 
     class Client:
         def __init__(self, config, env, spec, query):
@@ -105,9 +109,14 @@ def flow(tmp_path, monkeypatch):
         def first_run(self, job_id, since):
             return "失败" if self.env == "ep" else "成功"
 
+        def last_run(self, job_id, since):
+            return f.rerun
+
     monkeypatch.setattr(follow, "verify_registration", lambda *_: None)
     f.alert = Mock()
     monkeypatch.setattr(follow, "send_work_message", f.alert)
+    f.block = Mock()
+    monkeypatch.setattr(follow, "send_block_notice", f.block)
 
     def send(cfg, state, *, started=False):
         assert state["merged"]
@@ -119,6 +128,68 @@ def flow(tmp_path, monkeypatch):
     f.run = lambda action, **kwargs: f.runner.run(f.tid, action, **kwargs)
     f.configure = lambda: f.run("configure", daily="09:30", name="[amazon]时间爬取", route="CONSISTENT_HASH")
     return f
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_stuck_release_is_reported_once_until_it_recovers(flow, external):
+    f = flow
+    good = f.co.gitlab.get_mr_fresh.return_value
+    good["state"] = "opened"
+    if external:
+        entry = dict(item_type="task", zentao_id="555", title="外部", mrs=[
+            dict(project_path="root/trade_cloud", mr_iid=5, web_url="https://example.test/5")], sql_count=0)
+        f.runner.track_external(entry, SqlReleasePlan(), REF)
+    else:
+        f.run("release", origin=REF)
+
+    def tick(error=None):
+        f.co.gitlab.get_mr_fresh.side_effect = error
+        f.now += timedelta(minutes=5)
+        f.runner.tick()
+
+    stuck = follow.FollowupError("SQL 与本次上线记录不一致")
+    tick(TimeoutError())
+    tick()
+    tick(TimeoutError())
+    tick(stuck)
+    f.block.assert_not_called()  # 每次错误都不同或已恢复，是抖动
+    f.block.side_effect = release_reply.WorkChatUnavailable("群不可用")
+    tick(stuck)
+    f.block.side_effect = None
+    tick(stuck)  # 上次确认没发出去，补发
+    f.co._state = f.co._load_state()
+    tick(stuck)
+    assert f.block.call_count == 2 and f.block.call_args.args[2] == str(stuck)
+    tick()
+    tick(stuck)
+    tick(stuck)
+    assert f.block.call_count == 3 and not f.alert.called and not f.sent
+
+
+def test_old_error_is_not_reported_after_upgrade(flow):
+    f = flow
+    f.co.gitlab.get_mr_fresh.side_effect = follow.FollowupError("旧错误")
+    f.run("release", origin=REF)
+    del f.co._state["release_followups"][str(f.tid)]["alerted"]
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    f.block.assert_not_called()
+
+
+def test_block_notice_does_not_need_merged_mrs(monkeypatch, tmp_path):
+    cfg, *_ = _make_test_env(tmp_path)
+    monkeypatch.setattr(release_reply, "_work_group", lambda *_: "g")
+    monkeypatch.setattr(release_reply, "_work_robot", lambda *_: ("t", "s"))
+    send = Mock(return_value=(True, ""))
+    monkeypatch.setattr(release_reply.ShaniuNotifier, "send_robot_markdown", send)
+    state = dict(zid="19036", kind="task", title="【海外仓】头程差异", mrs=[
+        dict(project_path="root/trade_cloud", mr_iid=9, web_url="https://example.test/9")])
+    release_reply.send_block_notice(cfg, state, "冲突自动消解失败\n请人工处理")
+    title, text = send.call_args.args[2:]
+    assert title == "Task #19036 上线被拦" and "**原因：** 冲突自动消解失败 请人工处理" in text
+    assert "[trade_cloud !9](https://example.test/9)" in text
+    with pytest.raises(follow.FollowupError):
+        release_reply.send_work_message(cfg, state, "x", "y")  # 其余消息仍要求全部合并
 
 
 def test_recovery_approval_live_report_and_first_run(flow, tmp_path):
@@ -292,7 +363,7 @@ def test_personal_markdown_links_and_timer(tmp_path, monkeypatch, kind, label):
     chat.write_text(json.dumps(dict(method="chooseChat", success=True, result=group)))
     state = dict(zid="18980", kind=kind, title="核验装箱数量", sql_count=2, pending=1, sql_types=["DDL", "DML"],
                  tickets=[dict(id=12, url="https://odc.example/#/task?taskId=12", status="APPROVING")],
-                 strategy="TIMER", scheduled="2026-12-23 22:00", merged=True, origin=REF,
+                 strategy="TIMER", scheduled="2026-12-23 22:00", high_risk=True, merged=True, origin=REF,
                  mrs=[dict(project_path="root/cloud", mr_iid=2, already_merged=True)])
     text = release_reply.reply_text(state, base_url=cfg.paths.zentao_base_url)
     assert "DDL、DML" in text and "可能影响业务" in text and "22:00" in text
@@ -509,6 +580,26 @@ def test_refresh_after_start_never_sends_first_run_alert(flow):
     f.now += timedelta(minutes=5)
     f.runner.tick()
     f.alert.assert_called_once()
+
+
+def test_rerun_after_failed_first_run_updates_page_without_second_alert(flow):
+    f = flow
+    f.configure()
+    f.run("start", deployed=True)
+    for _ in range(2):
+        f.now += timedelta(minutes=5)
+        f.runner.tick()
+    assert f.runner._get(f.tid)["jobs"]["ep"]["first"] == "失败"
+    f.rerun = "成功"
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    s = f.runner._get(f.tid)
+    assert s["jobs"]["ep"]["first"] == "失败，重跑后成功" and s["jobs"]["mx"]["first"] == "成功"
+    f.alert.assert_called_once()
+    checked = s["checked_at"]
+    f.now += timedelta(minutes=5)
+    f.runner.tick()
+    assert f.runner._get(f.tid)["checked_at"] == checked  # 有定论后停止查询
 
 
 def test_group_lookup_failure_is_safe_to_retry_before_send(flow, monkeypatch):

@@ -28,13 +28,25 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from mt_pipeline.sql_risk import ENV_EP, ENV_LABELS, ENV_MX, SqlReleasePlan
 
 
-IN_FLIGHT_ODC_STATUSES = {
-    "CREATED",
-    "APPROVING",
-    "WAIT_FOR_EXECUTION",
-    "EXECUTING",
-    "WAIT_FOR_CONFIRM",
+# ODC 官方 FlowStatus 的全部取值，按“还会变化 / 走完 / 未成功”分三类。提单防重、轮询、通知和页面都引用这里。
+# CANCELED、EXPIRED、TERMINATED、APPROVED 不在官方枚举内，保留用于兼容旧版本。
+IN_FLIGHT_STATUSES = {
+    "CREATED": "已创建", "APPROVING": "审核中", "APPROVED": "已通过审核", "WAIT_FOR_EXECUTION": "等待执行",
+    "WAIT_FOR_CONFIRM": "等待人工确认", "EXECUTING": "执行中", "ROLLBACKING": "回滚中",
 }
+SUCCEEDED_STATUSES = {"EXECUTION_SUCCEEDED": "执行成功", "COMPLETED": "已完成"}
+FAILED_STATUSES = {
+    "EXECUTION_FAILED": "执行失败", "EXECUTION_ABNORMAL": "执行异常", "EXECUTION_EXPIRED": "执行超时",
+    "REJECTED": "审批驳回", "APPROVAL_EXPIRED": "审批超时", "WAIT_FOR_EXECUTION_EXPIRED": "等待执行超时",
+    "PRE_CHECK_FAILED": "预检查失败", "ROLLBACK_SUCCEEDED": "已回滚", "ROLLBACK_FAILED": "回滚失败",
+    "CANCELLED": "已取消", "CANCELED": "已取消", "EXPIRED": "已过期", "TERMINATED": "已终止",
+}
+TERMINAL_STATUSES = {**SUCCEEDED_STATUSES, **FAILED_STATUSES}
+STATUS_LABELS = {**IN_FLIGHT_STATUSES, **TERMINAL_STATUSES}
+
+
+def status_label(status: str) -> str:
+    return STATUS_LABELS.get(status, status)
 
 
 class OdcError(RuntimeError):
@@ -514,6 +526,28 @@ class OdcClient:
             raise OdcError("ODC 工单详情不完整或与本次上线不匹配")
         return dict(id=int(flow_id), status=status, url=self.ticket_web_url(int(flow_id), task_type))
 
+    def list_recent_flow_instances(self, *, size: int = 50) -> List[Dict[str, Any]]:
+        """只读取本人最近提交的变更工单，供工单页对照。单库和多库工单在同一个列表里返回。"""
+        self.ensure_login()
+        resp = self._request_json(
+            "GET", "/api/v2/flow/flowInstances/",
+            params={"page": 1, "size": size, "taskType": "ASYNC", "createdByCurrentUser": "true",
+                    "approveByCurrentUser": "false", "containsAll": "false"},
+        )
+        rows = (resp.get("data") or {}).get("contents")
+        if not isinstance(rows, list):
+            raise OdcError("ODC 工单列表返回不完整")
+        return [
+            {
+                "id": int(r["id"]), "status": str(r.get("status") or "").upper(),
+                "url": self.ticket_web_url(int(r["id"]), r["type"]),
+                "description": str(r.get("description") or ""),
+                "strategy": r.get("executionStrategy"), "execution_ms": r.get("executionTime"),
+                "create_ms": r.get("createTime"), "complete_ms": r.get("completeTime"),
+            }
+            for r in rows if r.get("id") and r.get("type") in ("ASYNC", "MULTIPLE_ASYNC")
+        ]
+
     def find_related_flow_instances(
         self, zentao_id: str, *, size: int = 30, strict: bool = False
     ) -> List[Dict[str, Any]]:
@@ -576,8 +610,9 @@ class OdcClient:
                         "id": fid,
                         "task_type": actual_type,
                         "status": status,
-                        "in_flight": status in IN_FLIGHT_ODC_STATUSES,
-                        "succeeded": status == "EXECUTION_SUCCEEDED",
+                        "label": status_label(status),
+                        "in_flight": status in IN_FLIGHT_STATUSES,
+                        "succeeded": status in SUCCEEDED_STATUSES,
                         "description": desc,
                         "create_time": item.get("createTime"),
                         "url": self.ticket_web_url(fid, actual_type),

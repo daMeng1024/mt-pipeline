@@ -95,6 +95,24 @@ def test_poll_two_projects_with_same_iid_and_reply_to_original_thread(review):
     assert derive_task_release_status(poller.db.get_task(tid))[0] == "merged"
 
 
+def test_poll_keeps_release_state_written_meanwhile(review, monkeypatch):
+    poller, tid, states, *_ = review
+    real = mr_watch.fetch_mr_review_comments
+
+    def slow(*args, **kwargs):  # 拉取期间，上线轮询刚好更新了工单阶段
+        poller.db.mutate_extra_context(tid, lambda x: x["master_release"].update(odc_stage="submitted"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mr_watch, "fetch_mr_review_comments", slow)
+    for state, phase in (("opened", "promoted"), ("merged", "merged")):
+        poller.db.mutate_extra_context(tid, lambda x: x.update(
+            master_release=dict(phase="promoted", odc_stage="waiting")))
+        states.update(dict.fromkeys(states, state))
+        poller.poll_task(tid)
+        extra = poller.db.get_task(tid)["extra_context"]
+        assert extra["master_release"] == dict(phase=phase, odc_stage="submitted") and extra["mr_watch"]["mrs"]
+
+
 def test_backfill_existing_watch_preserves_history_and_retries_discovery(review):
     poller, tid, states, failed, writes = review
     states[CLOUD, 1] = states[CLOUD, 2] = "merged"

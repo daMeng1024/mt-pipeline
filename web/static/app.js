@@ -2075,6 +2075,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         <label class="check-row">
           <input type="checkbox" id="chkWriteZentao" ${previouslyDelivered ? '' : 'checked'} /> 同步写入禅道备注（禅道备注删不掉${previouslyDelivered ? '，检测到本单已成功写过禅道备注，默认不重复勾选' : '，请核对下方纯文本内容'}）
         </label>${gateMrReplyHtml}
+        ${gateSqlBox(t.id, draft.zentao_note)}
         ${pow?.has_blocking_issues ? `
         <div style="margin:8px 0;padding:8px;border:1px dashed #dc2626;border-radius:6px;background:#fff;">
           <label class="check-row" style="color:#991b1b;">
@@ -2133,7 +2134,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         title: '禅道备注（纯文本，绝不写测试库自测 SQL）',
         badgeHtml: deliveredBadge,
         defaultOpen: true,
-        bodyHtml: `<textarea id="draftZentaoNote" class="code-area" style="min-height:220px;">${esc(draft.zentao_note || '')}</textarea>`,
+        bodyHtml: `<textarea id="draftZentaoNote" class="code-area" style="min-height:220px;" onchange="loadGateSql(${t.id}, this.value)">${esc(draft.zentao_note || '')}</textarea>`,
       })}
     `;
   } else if (activeStage === 'deliver') {
@@ -3604,7 +3605,7 @@ async function absorbProductReplies(taskId) {
 
 function switchMainPage(page) {
   const feat = state.health?.features || {};
-  const allowed = ['release', 'flowmap'];
+  const allowed = ['release', 'odc', 'flowmap'];
   if (feat.cron_admin !== false) allowed.push('cron');
   if (feat.memory_web) allowed.push('memory');
   state.mainPage = allowed.includes(page) ? page : 'workbench';
@@ -3613,11 +3614,13 @@ function switchMainPage(page) {
   });
   const wb = document.getElementById('workbenchGrid');
   const rp = document.getElementById('releasePage');
+  const op = document.getElementById('odcPage');
   const fm = document.getElementById('flowmapPage');
   const cp = document.getElementById('cronPage');
   const mp = document.getElementById('memoryPage');
   if (wb) wb.style.display = state.mainPage === 'workbench' ? '' : 'none';
   if (rp) rp.style.display = state.mainPage === 'release' ? 'block' : 'none';
+  if (op) op.style.display = state.mainPage === 'odc' ? 'block' : 'none';
   if (fm) fm.style.display = state.mainPage === 'flowmap' ? 'block' : 'none';
   if (cp) cp.style.display = state.mainPage === 'cron' ? 'block' : 'none';
   if (mp) mp.style.display = state.mainPage === 'memory' ? 'block' : 'none';
@@ -3627,6 +3630,8 @@ function switchMainPage(page) {
   });
   if (state.mainPage === 'release') {
     if (typeof loadReleasePage === 'function') loadReleasePage();
+  } else if (state.mainPage === 'odc') {
+    loadOdcPage();
   } else if (state.mainPage === 'flowmap') {
     renderFlowmapPage();
   } else if (state.mainPage === 'cron') {
@@ -4813,11 +4818,7 @@ async function triggerMasterRelease(taskId, dryRun) {
   const selEl = document.getElementById(`relTaskStrategySelect-${taskId}`);
   const strategyOverride = selEl ? selEl.value : '';
   if (!dryRun) {
-    const stratTip = strategyOverride === 'AUTO'
-      ? '【审核通过后立即执行 SQL】'
-      : strategyOverride === 'TIMER'
-        ? '【强制晚上 22:00 定时执行 SQL】'
-        : '【自动按生产库核验与表行数判定立即 / 22:00 定时】';
+    const stratTip = `【${SQL_RUN_TEXT[strategyOverride] || '按交付时确认的方式执行 SQL'}】`;
     if (!confirm(`确认执行 11.上线 自动化？\n\n• 冲突处理：如有冲突先自动尝试合入最新 master\n• Master MR 去掉 Draft 并指派组长 wupy\n• 全部合并后通知个人群，再按需提交 ODC 工单 ${stratTip}`)) {
       return;
     }
@@ -6309,15 +6310,18 @@ async function approveMr(taskId, dryRunOnly) {
   ).length;
   const force_ignore_pow = !!document.getElementById('chkForcePow')?.checked;
   const force_reason = (document.getElementById('powForceReason')?.value || '').trim();
+  let sql_strategy = '';
   if (!dryRunOnly) {
     if (!files.length) { alert('请至少勾选 1 个要提交的文件'); return; }
     const mrReplyTip = autoReplyEl
       ? (auto_reply_mr_comments ? `，并自动回复/Resolve ${replyTaCnt} 条 MR 评论` : '（不自动回复 MR 评论）')
       : '';
+    const sql = await gateSqlChoice(taskId, document.getElementById('draftZentaoNote')?.value || '');
+    sql_strategy = sql.strategy;
     const ok = confirm(
       `确认执行真实交付吗？\n\n将执行 git add（${files.length} 个文件）、commit、push、创建 MR` +
       (write_zentao_note ? ' 并写入禅道备注（删不掉）' : '（不写禅道备注）') +
-      mrReplyTip + '。'
+      mrReplyTip + '。' + sql.tip
     );
     if (!ok) return;
   }
@@ -6331,6 +6335,7 @@ async function approveMr(taskId, dryRunOnly) {
         dry_run_only: dryRunOnly,
         force_ignore_pow,
         force_reason,
+        sql_strategy,
         ...readDraftForm(),
       }),
     });
@@ -6638,6 +6643,8 @@ async function boot() {
   // 静默拉取指派给我的禅道待办计数和 AI 套餐额度，不阻塞首屏
   loadZentaoInbox(false).catch(() => {});
   loadQuotas(false).catch(() => {});
+  refreshOdcBadge().catch(() => {});
+  setInterval(() => refreshOdcBadge().catch(() => {}), 60000);
   document.addEventListener('click', (e) => {
     const comboItem = e.target.closest('.model-combo-item');
     if (comboItem && comboItem.dataset.stage) {

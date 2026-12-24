@@ -289,8 +289,8 @@ class MasterReleaseConfig(BaseModel):
 
     # SQL 业务影响与定时更新阈值
     default_schema: str = "trade_online"
-    small_table_max_rows: int = 100_000  # 小表可空/默认值加列或插入判立即执行的行数上限
-    schedule_hour: int = 22  # 有业务影响的 SQL 定时执行小时（默认晚上 22:00）
+    small_table_max_rows: int = 100_000  # 达到这个行数算大表，批量修数据建议晚上执行
+    schedule_hour: int = 22  # 选择晚上执行时的时间点（默认 22:00）
     schedule_minute: int = 0
 
     # Master MR 冲突自动处理护栏

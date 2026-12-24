@@ -38,6 +38,7 @@ from mt_pipeline.config import AppConfig, load_config
 from mt_pipeline.cron_admin import CronAdmin, build_cron_router
 from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
 from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
+from mt_pipeline.odc_tickets import OdcTicketDesk, build_odc_router
 from mt_pipeline.db import Database
 from mt_pipeline import requirement_sync, rework
 from mt_pipeline.engines import format_takeover_command
@@ -366,6 +367,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         cron_admin = CronAdmin.from_config(cfg)
         app.include_router(build_cron_router(cron_admin))
         app.include_router(build_cron_ai_router(CronAiAssistant.from_config(cfg, cron_admin)))
+
+    # ---------- ODC 工单页（汇总上线工单与手工工单，按最新 SQL 重新提单） ----------
+    odc_desk = OdcTicketDesk(ctx.master_release)
+    app.include_router(build_odc_router(odc_desk))
 
     # ---------- 本地记忆库看板（按需拉起本机 mem web + 同源反代，0 AI 额度） ----------
     if cfg.memory_web.enabled:
@@ -2150,10 +2155,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                             + "；".join(failed_labels)[:240],
                         )
 
+        sql_note = ""
+        if req.sql_strategy and not req.dry_run_only and task.get("workspace_dir"):
+            text = odc_desk.confirm_delivery(task, ws.read_mr_draft()["zentao_note"], req.sql_strategy)
+            sql_note = f"，生产 SQL {text}" if text else ""
         action_desc = (
             "人工触发 mr-create.sh --dry-run 预检"
             if req.dry_run_only
-            else f"人工批准交付（闸门 B 通过），勾选 {len(req.files)} 个文件，写禅道备注={req.write_zentao_note}，自动回复MR评论={req.auto_reply_mr_comments}"
+            else f"人工批准交付（闸门 B 通过），勾选 {len(req.files)} 个文件，写禅道备注={req.write_zentao_note}，自动回复MR评论={req.auto_reply_mr_comments}{sql_note}"
         )
         ctx.db.add_event(task_id, "MR_APPROVED", action_desc, {"files": req.files})
         ctx.runner.deliver_mr(

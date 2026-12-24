@@ -251,6 +251,11 @@ class ApproveMrRequest(BaseModel):
         description="交付证明（Proof of Work）有未达标项时，人工勾选确认强制放行",
     )
     force_reason: str = Field(default="", description="强制放行原因说明")
+    sql_strategy: str = Field(
+        default="",
+        pattern="^(|AUTO|TIMER|MANUAL)$",
+        description="交付时确认的生产 SQL 执行方式，空表示没有 SQL 或沿用默认规则",
+    )
 
 
 class RetryStageRequest(BaseModel):
@@ -438,6 +443,6 @@ class MasterReleaseRequest(BaseModel):
     )
     strategy_override: str = Field(
         default="",
-        pattern="^(|AUTO|TIMER|auto|timer)$",
-        description="可选：人工覆盖 SQL 执行时间策略（AUTO=强制立即执行，TIMER=强制22:00定时）",
+        pattern="^(|AUTO|TIMER|MANUAL|auto|timer|manual)$",
+        description="可选：这次指定 SQL 执行方式（AUTO=立即，TIMER=22:00 定时，MANUAL=人工到 ODC 执行）",
     )

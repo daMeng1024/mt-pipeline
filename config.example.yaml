@@ -241,7 +241,7 @@ master_release:
     "root/backend-service": "team_lead_username"
     "web/web-app": "team_lead_username"
   default_schema: "trade_online"
-  small_table_max_rows: 100000
+  small_table_max_rows: 100000  # 达到这个行数算大表，批量修数据建议晚上执行
   schedule_hour: 22
   schedule_minute: 0
   auto_resolve_conflicts: true

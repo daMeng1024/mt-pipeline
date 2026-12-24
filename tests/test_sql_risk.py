@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+import pytest
+
 from mt_pipeline.sql_risk import (
     ENV_EP,
     ENV_MX,
@@ -80,53 +82,100 @@ INSERT INTO sys_role (app_code, name) VALUES ('lms', '视频专员');
     assert "绑定「视频专员」角色" in plan.non_sql_todos[0]
 
 
-def test_large_table_or_index_or_update_routes_to_22_timer() -> None:
-    note_big = """
-【相关SQL】
-用途：大表加列
-执行说明：亿品、梦旋两库
-ALTER TABLE plat_order_main ADD COLUMN ext_flag tinyint(1) NULL COMMENT '标记';
-"""
-    now_day = datetime(2026, 12, 17, 15, 0, 0, tzinfo=TZ_CN)
-    plan = build_sql_release_plan(
-        zentao_note_text=note_big,
-        row_counter=lambda e, s, t: 3_500_000 if e == "ep" else 40_000,
-        now=now_day,
-    )
-    assert plan.execution_strategy == "TIMER"
-    assert plan.scheduled_time_str == "2026-12-17 22:00:00"
-    assert plan.items[0].risk_level == "HIGH"
-    assert "3,500,000" in plan.items[0].risk_reason
+def _plan(sql: str, *, rows=3_500_000, changed=None, **kwargs):
+    """changed：大表修数据时生产库数出来的行数，None 表示查询失败。"""
+    asked = []
 
-    # 索引变更即使表很小也必须走 22:00 定时
-    note_idx = """
-【相关SQL】
-用途：加索引
-ALTER TABLE msg_self_img ADD INDEX idx_video_time (video_time);
-"""
-    plan_idx = build_sql_release_plan(
-        zentao_note_text=note_idx,
-        row_counter=lambda e, s, t: 100,
-        now=now_day,
-    )
-    assert plan_idx.execution_strategy == "TIMER"
+    def query(env, schema, text):
+        if "COUNT(*)" not in text:
+            return None
+        asked.append(text)
+        return None if changed is None else [{"n": changed}]
 
-    # 存量表 UPDATE 必须走 22:00 定时，且若已过 21:55 则顺延至次日 22:00
-    note_upd = """
-【相关SQL】
-用途：历史数据回填
-UPDATE msg_self_img SET need_video = 0 WHERE need_video IS NULL;
-"""
-    late_now = datetime(2026, 12, 17, 21, 57, 0, tzinfo=TZ_CN)
-    plan_upd = build_sql_release_plan(
-        zentao_note_text=note_upd,
-        trigger_message="提到master++定时任务 每天凌晨1点 执行一次",
-        row_counter=lambda e, s, t: 500,
-        now=late_now,
-    )
-    assert plan_upd.execution_strategy == "TIMER"
-    assert plan_upd.scheduled_time_str == "2026-12-18 22:00:00"
-    assert any("定时任务" in td for td in plan_upd.non_sql_todos)
+    kwargs.setdefault("now", datetime(2026, 12, 17, 15, 0, 0, tzinfo=TZ_CN))
+    plan = build_sql_release_plan(zentao_note_text="【相关SQL】\n" + sql, row_counter=lambda e, *_: (
+        rows if e == "ep" or rows is None else 40_000), prod_query=query, **kwargs)
+    return plan, asked
+
+
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE ship ADD COLUMN flag tinyint(1) NULL COMMENT '改用 DROP COLUMN 前的标记';",
+    "ALTER TABLE ship ADD COLUMN flag int NOT NULL DEFAULT 0, ADD INDEX idx_flag (flag);",
+    "ALTER TABLE ship CHANGE name `name` varchar(200) NULL;",
+    "ALTER TABLE ship DROP INDEX idx_a, RENAME INDEX idx_b TO idx_c;",
+    "CREATE INDEX idx_flag ON ship (flag);",
+    "CREATE TABLE ship_log (id bigint PRIMARY KEY, name varchar(9) NOT NULL);",
+    "INSERT INTO ship (id, name) VALUES (1, 'SELECT a FROM b');",
+    "INSERT INTO ship (id, value) SELECT 1, 'a' FROM dual;",
+    "REPLACE INTO ship (id) VALUES (1);",
+])
+def test_everything_else_runs_right_after_approval(sql) -> None:
+    plan, asked = _plan(sql)
+    assert plan.execution_strategy == "AUTO" and not plan.scheduled_time_str and not plan.high_risk
+    assert not asked
+
+
+def test_adding_columns_ignores_table_size_but_other_ddl_shows_it() -> None:
+    item = _plan("ALTER TABLE ship ADD COLUMN flag int NULL, ADD note varchar(9) NULL;")[0].items[0]
+    assert item.risk_reason == "加字段" and not item.table_rows
+    item = _plan("ALTER TABLE ship ADD INDEX idx_flag (flag);")[0].items[0]
+    assert item.risk_reason == "改表结构，亿品 3,500,000 行、梦旋 40,000 行"
+
+
+@pytest.mark.parametrize("sql, rows, changed, reason", [
+    ("UPDATE ship SET a = 1 WHERE b = 2;", 3_500_000, 1000, "这次要改 1,000 行以上"),
+    ("UPDATE ship SET a = 1 WHERE b = 2;", 3_500_000, None, "没查到会改多少行"),
+    ("UPDATE ship SET a = 1 WHERE b = 2;", None, None, "亿品没查到行数"),
+    ("UPDATE ship SET a = 1;", 3_500_000, 5, "没查到会改多少行"),
+    ("DELETE FROM ship WHERE b = 2;", 3_500_000, 1000, "这次要改 1,000 行以上"),
+    ("TRUNCATE TABLE ship;", 3_500_000, 5, "没查到会改多少行"),
+    ("INSERT INTO ship (a) SELECT a FROM old_ship;", 3_500_000, 1000, "这次要改 1,000 行以上"),
+])
+def test_only_batch_fix_on_large_table_waits_for_the_night(sql, rows, changed, reason) -> None:
+    plan, _ = _plan(sql, rows=rows, changed=changed)
+    assert plan.execution_strategy == "TIMER" and plan.scheduled_time_str == "2026-12-17 22:00:00"
+    assert reason in plan.items[0].risk_reason and plan.high_risk
+
+
+def test_small_fix_runs_now_and_late_batch_moves_to_next_night() -> None:
+    plan, asked = _plan("UPDATE ship SET a = 1 WHERE b = 2;", changed=5)
+    assert plan.execution_strategy == "AUTO" and "这次只改 5 行" in plan.items[0].risk_reason
+    # 只查大表所在的库，数到上限就停
+    assert asked == ["SELECT COUNT(*) AS n FROM (SELECT 1 FROM `trade_online`.`ship` WHERE b = 2 LIMIT 1000) hit"]
+    assert _plan("UPDATE ship SET a = 1;", rows=500)[0].execution_strategy == "AUTO"
+    late = datetime(2026, 12, 17, 21, 57, 0, tzinfo=TZ_CN)
+    plan, _ = _plan("UPDATE ship SET a = 1;", now=late, trigger_message="提到master++定时任务 每天凌晨1点 执行一次")
+    assert plan.scheduled_time_str == "2026-12-18 22:00:00"
+    assert any("定时任务" in td for td in plan.non_sql_todos)
+
+
+@pytest.mark.parametrize("sql, reason", [
+    ("DROP TABLE ship;", "删表"),
+    ("RENAME TABLE ship TO ship2;", "表改名"),
+    ("ALTER TABLE ship ADD COLUMN a int NULL, DROP COLUMN `b`;", "删字段"),
+    ("ALTER TABLE ship DROP b;", "删字段"),
+    ("ALTER TABLE ship CHANGE COLUMN `b` c int NULL;", "字段改名"),
+    ("ALTER TABLE ship RENAME COLUMN b TO c;", "字段或表改名"),
+    ("ALTER TABLE ship ADD COLUMN a int NOT NULL COMMENT 'DEFAULT 0';", "新增必填字段没有默认值"),
+])
+def test_changes_that_break_running_code_wait_for_a_human(sql, reason) -> None:
+    plan, _ = _plan(sql, rows=10)
+    assert plan.execution_strategy == "MANUAL" and not plan.scheduled_time_str
+    assert plan.items[0].risk_reason.startswith(reason)
+
+
+def test_whole_ticket_follows_its_most_cautious_statement() -> None:
+    fix, drop = "UPDATE ship SET a = 1 WHERE b = 2;", "ALTER TABLE ship DROP COLUMN b;"
+    assert _plan("INSERT INTO ship (id) VALUES (1);\n" + fix, changed=1000)[0].execution_strategy == "TIMER"
+    assert _plan(fix + "\n" + drop, changed=1000)[0].execution_strategy == "MANUAL"
+    # 同一批新建的表没有旧代码和存量数据
+    assert _plan("CREATE TABLE ship (id int);\n" + fix + "\n" + drop)[0].execution_strategy == "AUTO"
+
+
+def test_many_fixes_are_not_counted_one_by_one_in_production() -> None:
+    sql = "\n".join(f"UPDATE ship SET a = 1 WHERE id = {i};" for i in range(21))
+    plan, asked = _plan(sql, changed=1)
+    assert plan.execution_strategy == "TIMER" and not asked
 
 
 def test_sql_pending_dir_filters_test_scripts_and_splits_ep_mx(tmp_path: Path) -> None:
