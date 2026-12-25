@@ -15,6 +15,7 @@ import threading
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from mt_pipeline.config import AppConfig
 
@@ -76,10 +77,22 @@ def parse_zentao_ref(
     return item_type, zentao_id, url
 
 
-def _strip_html(raw_html: str) -> str:
+def _keep_link(match: re.Match[str]) -> str:
+    url = quote(html.unescape(match.group(1)).strip(), safe="%/:=&?~#+!$,;'@()*[]")
+    label = match.group(2)  # 里面可能包着图片，标签留给后面统一处理
+    shown = html.unescape(re.sub(r"<[^>]+>", "", label))
+    return label if url in shown else f"{label} {url} "
+
+
+def _strip_html(raw_html: str, *, keep_links: bool = False) -> str:
     if not raw_html:
         return ""
-    text = re.sub(r"(?i)<br\s*/?>", "\n", raw_html)
+    text = raw_html
+    if keep_links:
+        text = re.sub(
+            r"""(?is)<a\b[^>]*?href=["'](https?://[^"']+)["'][^>]*>(.*?)</a>""", _keep_link, text
+        )
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(p|div|li|tr|h[1-6])>", "\n", text)
     # 保留图片 src 线索
     text = re.sub(
@@ -193,7 +206,7 @@ def render_zentao_markdown(
     raw_body = inner.get("steps") if item_type == "bug" else inner.get("desc")
     if not raw_body:
         raw_body = inner.get("desc") or inner.get("steps") or ""
-    body_text = _strip_html(str(raw_body or ""))
+    body_text = _strip_html(str(raw_body or ""), keep_links=True)
     if manual_desc:
         body_text = (
             (body_text + "\n\n" + manual_desc).strip()
@@ -234,7 +247,7 @@ def render_zentao_markdown(
         for a in actions:
             if not isinstance(a, dict):
                 continue
-            comment = _strip_html(str(a.get("comment") or ""))
+            comment = _strip_html(str(a.get("comment") or ""), keep_links=True)
             if not comment:
                 continue
             actor = a.get("actor") or ""

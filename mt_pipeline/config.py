@@ -38,6 +38,7 @@ class PathsConfig(BaseModel):
     zentao_api_script: str = ""
     zentao_python: str = "python3"
     zentao_base_url: str = ""
+    seafile_download_script: str = ""
     mr_create_script: str = ""
     build_queue_script: str = ""
     trade_cloud_local_script: str = ""

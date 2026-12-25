@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from mt_pipeline import seafile_docs
 from mt_pipeline.config import AppConfig
 from mt_pipeline.multi_repo import (
     get_task_bound_repos,
@@ -278,7 +279,7 @@ def build_clarify_prompt(
 
 ## 强约束（必须遵守）
 1. **严格只读**：禁止修改任何业务仓库文件、禁止切分支/提交、禁止写数据库、禁止发外部通知。
-2. **以禅道图文与历史备注为主，允许轻查代码术语**：优先阅读下方禅道原文、历史备注与附件图片；只有当禅道里出现含糊的内部黑话、缩写、枚举状态或不确定页面/按钮叫什么时，允许用只读工具（`codegraph` / `Grep` / `Read`）轻量查一下仓库中的页面文案或枚举定义把术语翻译准。**不要做全仓技术调用链深扫，不要写代码改动方案**（技术方案由下一阶段 ANALYZE 负责）。
+2. **以禅道图文与历史备注为主，允许轻查代码术语**：优先阅读下方禅道原文、历史备注、附件图片和「需求附件」列出的本机文件；只有当禅道里出现含糊的内部黑话、缩写、枚举状态或不确定页面/按钮叫什么时，允许用只读工具（`codegraph` / `Grep` / `Read`）轻量查一下仓库中的页面文案或枚举定义把术语翻译准。**不要做全仓技术调用链深扫，不要写代码改动方案**（技术方案由下一阶段 ANALYZE 负责）。
 3. **纯业务语言**：正文和流程图中**禁止出现 `.java`/`.vue` 文件名、类名、方法名、代码行号或底层数据库表字段名**；全部翻译成业务角色、页面名称、按钮动作与业务状态。
 4. **禁止走交互式 Plan Mode 写盘**：不要写入 `~/.claude/plans/`，不要调用 `ExitPlanMode`，直接在本轮最终回复中输出完整 Markdown 正文（流水台会自动保存到 `{workspace.requirement_path}`）。
 
@@ -570,7 +571,7 @@ def build_implement_prompt(
 
 ## 已批准实施方案（{workspace.plan_path}）
 {plan_md[:12000]}
-{extra_block}
+{seafile_docs.prompt_section(workspace.read_text(workspace.zentao_md_path))}{extra_block}
 
 ## 输出要求
 完成代码和单测编写后，把改动清单与说明写入 `{workspace.implement_report_path}`（并在回复中给出简洁总结）：
@@ -687,7 +688,7 @@ def build_fix_fresh_prompt(
 
 ## 已批准方案（{workspace.plan_path}）
 {plan_md}
-
+{seafile_docs.prompt_section(workspace.read_text(workspace.zentao_md_path))}
 ## 当前分支改动差异
 {diff_bundle[:14000]}
 

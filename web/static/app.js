@@ -63,7 +63,7 @@ const STEPS = [
     label: '1.接单',
     short: '拉禅道 · 锁独立仓库 · 建任务目录',
     mode: '只读 · 不改代码',
-    desc: '拉取禅道 Task/Bug 详情与附件，自动分配并锁定空闲干净的独立仓库槽位，初始化 ~/agent-workspace 任务目录与 zentao.md。',
+    desc: '拉取禅道 Task/Bug 详情，下载引用的 Seafile 文件，自动分配并锁定空闲干净的独立仓库槽位，初始化 ~/agent-workspace 任务目录与 zentao.md。',
     canRetry: true,
   },
   {
@@ -3776,7 +3776,7 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
     '  classDef stIdle fill:#f8fafc,stroke:#94a3b8,stroke-width:1.3px,color:#334155;',
     '',
     '  G_entry(["禅道待办池选入 / 手工录单"]) --> S_intake',
-    `  S_intake["1.接单 (intake)\\n拉禅道 · 锁干净独立仓库 · 建 zentao.md${stageStats('intake')}"] --> S_clarify`,
+    `  S_intake["1.接单 (intake)\\n拉禅道 · 下载 Seafile 文件 · 锁干净独立仓库 · 建 zentao.md${stageStats('intake')}"] --> S_clarify`,
     `  S_clarify["2.需求解读 (clarify)\\n几句大白话 + 流程图重写需求 requirement.md${stageStats('clarify')}"] -- "自动衔接 · 不卡点" --> S_analyze`,
     `  S_analyze["3.方案 (analyze)\\n只读扫仓写 plan.md · 拆技术与业务问题${stageStats('analyze')}"] --> G_gateA`,
     '  G_gateA{"🛑 闸门 A：方案审批\\n(你定技术+部分业务 / 其余问产品)"}',

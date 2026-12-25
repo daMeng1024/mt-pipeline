@@ -74,7 +74,7 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  S0(["录单 / 禅道待办池"]) --> S1["1. INTAKE\n拉禅道 · 锁干净槽位 · 建工作区"]
+  S0(["录单 / 禅道待办池"]) --> S1["1. INTAKE\n拉禅道 · 下载 Seafile 文件 · 锁干净槽位 · 建工作区"]
   S1 --> S1B["2. CLARIFY\n大白话 + Mermaid 流程图\n重写需求 requirement.md"]
   S1B -->|"自动衔接"| S2["3. ANALYZE\n只读扫库写 plan.md\n另外两家复核、作者改稿\n拆分技术/业务问题"]
   S2 --> GA{{"🛑 闸门 A\nWAIT_PLAN_APPROVAL"}}
@@ -216,6 +216,8 @@ sequenceDiagram
 | 模块 | 职责 |
 |---|---|
 | `mt_pipeline/app.py` | FastAPI 应用入口、生命周期管理、全部 REST/SSE API、图片附件上传/读取、极简全文阅读页 `GET /api/tasks/{id}/docs/{kind}`、会话轮次统计 |
+| `mt_pipeline/seafile_docs.py` | 接单时从禅道正文、备注和用户补充里找 Seafile 文件链接，调用 `paths.seafile_download_script` 下载到 `docs/attachments/`，清单写在 `zentao.md` 原始描述之前。下载不到且本地没有同名文件时停在接单。文件夹等链接只列出，不下载 |
+| `mt_pipeline/xlsx_text.py` | 用标准库把 xlsx 转成 Markdown 表格，标出划掉的内容和隐藏表，补齐纵向合并的单元格，解出表内图片 |
 | `mt_pipeline/runner.py` | 11 阶段流水线核心状态机编排器（1.接单 ～ 9.交付主干 + 10.验收 + 11.上线协同）、需求解读自动衔接、跨阶段 Fresh Context 切换、构建锁排队等待与失败带错回炉、离开自测自动停本槽位服务、交付预检拦截安全回退闸门 B、预算熔断校验、节点摘要通知 |
 | `mt_pipeline/engines.py` | 多引擎（`claude` / `agy` / `codex` / `mock`）无头命令行构造、流式输出解析、偶发网络重试、`--resume` 增量费用水位去重、熔断与取消控制 |
 | `mt_pipeline/gates.py` | 确定性硬门禁：全局 `build-queue.sh` 构建锁与状态探测（含 `EXIT=3` 资源锁冲突零额度识别）、按槽位隔离停止受管本地服务、Maven/Gradle 命令推断、Surefire/JUnit 解析、交付证明（PoW）、范围漂移预检（含 `.jsp` 与 `jsp/js` 简写展开）、跨单改同文件冲突预警 |
@@ -291,6 +293,7 @@ mt/
 └── ~/agent-workspace/{tasks|bugs}/{zentao_id}-{slug}/  # Task 用 tasks，Bug 用 bugs，已绑定的历史目录按 workspace_dir 读取
     ├── docs/
     │   ├── zentao.md                # 工单原文与补充说明
+    │   ├── attachments/             # 接单时下载的 Seafile 文件，Excel 另转一份 .md 给 AI 读
     │   ├── requirement.md           # 大白话 + Mermaid 业务流程图需求解读
     │   ├── plan.md                  # 实施方案（闸门 A 审批对象）
     │   ├── plan-review.md / .json   # 方案复核记录（最近一轮）

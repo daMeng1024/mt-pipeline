@@ -14,6 +14,7 @@ paths:
   zentao_api_script: ""
   zentao_python: "python3"
   zentao_base_url: "https://zentao.example.com/zentao"
+  seafile_download_script: ""  # 接单时下载禅道引用的 Seafile 文件
   mr_create_script: ""
   build_queue_script: ""
   trade_cloud_local_script: ""

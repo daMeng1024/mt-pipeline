@@ -116,7 +116,7 @@ from mt_pipeline.selftest_progress import (
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
-from mt_pipeline import plan_review, requirement_sync, rework
+from mt_pipeline import plan_review, requirement_sync, rework, seafile_docs
 from mt_pipeline.stage_results import (
     assess_selftest, business_items, current_selftest, ignore_review_blocker, implementation_result,
     pending_schema_files, pending_selftest, selftest_blocker, selftest_proof, unresolved_selftest,
@@ -2384,6 +2384,12 @@ class PipelineRunner:
                 workspace=ws,
                 zentao_api_script=self.config.paths.zentao_api_script,
             )
+            docs = seafile_docs.fetch_docs(
+                zentao_md,
+                script=self.config.paths.seafile_download_script,
+                target_dir=ws.docs_dir / "attachments",
+            )
+            zentao_md = seafile_docs.add_section(zentao_md, docs)
             ws.write_text(ws.zentao_md_path, zentao_md)
 
             extra_mut["target_projects"] = target_projects
@@ -2416,7 +2422,8 @@ class PipelineRunner:
                 if keep_slot
                 else f"免锁只读参考 {primary_ref['name']}，待批准方案后锁定编码仓"
             )
-            summary = f"已接单《{title}》（初判项目：{proj_disp}，{lock_note}，计划分支：{branch_name}）"
+            doc_note = f"，已下载附件 {len(docs)} 份" if docs else ""
+            summary = f"已接单《{title}》（初判项目：{proj_disp}，{lock_note}，计划分支：{branch_name}{doc_note}）"
             self.db.finish_step_run(run_id, status="SUCCESS", exit_code=0, summary=summary)
             self.db.add_event(task_id, "INTAKE_DONE", summary)
         except Exception as exc:
