@@ -182,7 +182,7 @@ class ConfirmSelftestRequest(BaseModel):
         default_factory=list,
         description="通过 /attachments 上传后的图片文件名列表",
     )
-    passed: bool = Field(default=True, description="true=进入审查；false=打回编码修复")
+    passed: bool = Field(default=True, description="true=起草 MR；false=打回编码修复")
     fresh_session: bool = Field(
         default=True,
         description="打回修复时默认开新会话（Fresh Context），取消勾选可强行续聊原编码会话",

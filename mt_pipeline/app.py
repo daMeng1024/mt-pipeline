@@ -47,7 +47,7 @@ from mt_pipeline.engine_models import EngineModelCatalog
 from mt_pipeline.gates import (
     detect_cross_task_file_conflicts, evaluate_proof_of_work, parse_review_verdict,
 )
-from mt_pipeline.stage_results import current_selftest, selftest_blocker
+from mt_pipeline.stage_results import current_selftest, ignore_review_blocker, selftest_blocker, unit_only_blocker
 from mt_pipeline.models import (
     AbsorbProductReplyRequest,
     ApproveMrRequest,
@@ -1841,7 +1841,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
         updates: Dict[str, Any] = {}
         if req.selftest_mode is not None:
-            if req.selftest_mode.value == "unit_only" and (blocker := selftest_blocker(task)):
+            if req.selftest_mode.value == "unit_only" and (blocker := unit_only_blocker(task)):
                 raise HTTPException(status_code=409, detail=blocker)
             updates["selftest_mode"] = req.selftest_mode.value
         if req.test_command is not None:
@@ -2020,9 +2020,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(
                 status_code=409, detail=f"当前状态 {task['status']} 不在审查决策阶段"
             )
-        if req.decision == "ignore" or (req.selftest_mode and req.selftest_mode.value == "unit_only"):
-            if blocker := selftest_blocker(task):
-                raise HTTPException(status_code=409, detail=blocker)
+        blocker = ignore_review_blocker(task) if req.decision == "ignore" else ""
+        if not blocker and req.selftest_mode and req.selftest_mode.value == "unit_only":
+            blocker = unit_only_blocker(task)
+        if blocker:
+            raise HTTPException(status_code=409, detail=blocker)
         merged_note, valid_imgs = _merge_text_and_images(
             task,
             req.note,
@@ -2058,7 +2060,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if ids and (left := failed - set(ids)):
             raise HTTPException(status_code=400, detail=f"上次失败的场景必须一并复测：{'、'.join(sorted(left))}")
 
-    # ---------- 编码后人工提意见改代码（含 7.审查通过 / 8.闸门B / 9.已交付槽位续接） ----------
+    # ---------- 编码后人工提意见改代码（含 6.审查 / 7.自测 / 8.闸门B / 9.已交付槽位续接） ----------
     @app.post("/api/tasks/{task_id}/code-feedback")
     def submit_code_feedback(task_id: int, req: CodeFeedbackRequest) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
@@ -2085,7 +2087,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 status_code=409,
                 detail="当前任务尚未进入编码阶段，请直接在「3.方案」中继续对话修订方案",
             )
-        if req.selftest_mode and req.selftest_mode.value == "unit_only" and (blocker := selftest_blocker(task)):
+        if req.selftest_mode and req.selftest_mode.value == "unit_only" and (blocker := unit_only_blocker(task)):
             raise HTTPException(status_code=409, detail=blocker)
         merged_fb, valid_imgs = _merge_text_and_images(
             task,
@@ -2469,7 +2471,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
-        if req.selftest_mode and req.selftest_mode.value == "unit_only" and (blocker := selftest_blocker(task)):
+        if req.selftest_mode and req.selftest_mode.value == "unit_only" and (blocker := unit_only_blocker(task)):
             raise HTTPException(status_code=409, detail=blocker)
         _check_retest_ids(task, req.retest_ids or [])
         merged_extra, valid_imgs = _merge_text_and_images(

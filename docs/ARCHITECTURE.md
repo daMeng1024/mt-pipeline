@@ -88,20 +88,23 @@ flowchart LR
   S3 -->|"PARTIAL 最多续做 2 轮"| S3
   S3 -->|"COMPLETE"| S4["5. BUILD_TEST\n全局 BUILD 锁编译与单测\n(EXIT=3 锁冲突 0 额度保护)"]
   S4 -->|"真实编译单测失败自动修 ≤2 轮"| S3
-  S4 --> S5["6. SELFTEST\nunit_only / auto_local(绿框高亮截图) / manual_local"]
-  SP -.->|"限时汇合注入单号 (Soft-fail)"| S5
+  S4 --> S5["6. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
+  S4 -.->|"只改了测试代码，沿用上次审查和自测"| S7
+  S5 -->|"结论不明 / NEEDS_FIX / 硬性阻断"| GR{{"🔍 审查与自测决策\nWAIT_REVIEW_DECISION"}}
+  S5 -->|"PASS / PASS_WITH_NOTES"| S6["7. SELFTEST\nunit_only / auto_local(绿框高亮截图) / manual_local"]
+  SP -.->|"限时汇合注入单号 (Soft-fail)"| S6
 
-  S5 -->|"manual_local 模式"| GM{{"🧪 人工自测\nWAIT_MANUAL_SELFTEST"}}
+  S6 -->|"manual_local 模式"| GM{{"🧪 人工自测\nWAIT_MANUAL_SELFTEST"}}
   GM -->|"打回修复 (Fresh Context)"| S3
-  GM -->|"确认通过"| S6
+  GM -->|"确认通过"| S7
 
-  S5 -->|"仅单测或业务打卡完成，含失败项"| S6["7. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
-  S6 -->|"自测失败 / 结论不明 / NEEDS_FIX / 硬性阻断"| GR{{"🔍 审查决策\nWAIT_REVIEW_DECISION"}}
+  S6 -->|"自测失败 / 关键场景跳过，附已有审查意见"| GR
+  S6 -.->|"自测期间代码变了"| S5
   GR -->|"按审查修复 (Fresh Context)"| S3
-  GR -->|"补测失败项"| S5
+  GR -->|"忽略审查但还没自测，或补测失败项"| S6
   GR -->|"自测无阻断，人工接受审查意见"| S7
 
-  S6 -->|"PASS / PASS_WITH_NOTES"| S7["8. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
+  S6 -->|"通过"| S7["8. DRAFT_MR\n起草 Commit/MR/禅道备注\n执行 mr-create.sh --dry-run"]
   S7 --> GB{{"🛑 闸门 B\nWAIT_MR_APPROVAL\n交付证明 PoW + 逐文件勾选"}}
 
   GB -->|"批准交付"| S8["9. DELIVER\n执行 mr-create.sh\npush + 建 dev/master MR + 写禅道"]
@@ -127,9 +130,17 @@ flowchart LR
 - 方案审批可以确认测试库已就绪。自动自测发现 `sql/pending` 下的表结构变更时，要求先只读核对并打卡 `0.ddl`。人工自测会收到待核对清单。
 - 自动自测按报告和打卡记录写入 `extra_context.selftest_gate`。准备项 `0.x` 不计业务通过。
   环境、权限、预算受阻时标 `blocked`。全部跳过、打卡未完成或缺报告时停在自测阶段，续测保留通过项和明确排除项。
-  部分可选场景跳过时标黄并列出编号。业务失败时标红，仍进行一次只读审查，汇总后停在 `WAIT_REVIEW_DECISION`。
+  部分可选场景跳过时标黄并列出编号。业务失败时标红，附上已有审查意见停在 `WAIT_REVIEW_DECISION`，不再重跑审查。
   失败项须复测通过。忽略审查、重跑草稿、切至仅单测或强行交付均不能清除失败记录。
-- 关键场景是主流程 `1.1` 和方案中标了 `[关键]` 的场景。被跳过时记入 `selftest_gate.key_skipped`，审查后停在 `WAIT_REVIEW_DECISION`。
+- 编译通过后先审查、再自测。`selftest_gate.status=pending` 表示本轮还没自测，此时不能起草或交付，忽略审查会继续到自测。
+  `retest.review` 记录审查时的代码标识和是否放行。`runner._advance_checks` 按这两项决定下一步，同一份代码不重复审查，代码变了才重审。
+- 返工按本轮实际改动分级，结果记在 `extra_context.retest.scope`：
+  - `unchanged`、`docs`：沿用上次的编译、审查和自测。
+  - `tests`：只改了 `src/test/`，重跑编译和单测，不审查、不启动服务。删除测试不算这一级。
+  - `ui`、`local`、`manual`：编译、审查，再测受影响的场景。上一轮还没自测就再次返工时，合并两轮的场景。
+  - `full`：范围不明、改了表结构或测试数据，编译、审查，再测全部场景。
+  前三级都要求上次审查已放行、自测已通过，否则照常审查。交付提交的内容与自测过的一致时，更新已验证的代码标识，交付后的返工同样按上面分级。
+- 关键场景是主流程 `1.1` 和方案中标了 `[关键]` 的场景。被跳过时记入 `selftest_gate.key_skipped`，自测后停在 `WAIT_REVIEW_DECISION`。
   人工可以回到自测补测，也可以接受未验证。接受后记入 `extra_context.accepted_skips`，不再重复询问，重新批准方案时清空。
 - 方案用 `⚠️ 涉及外部 API：说明` 标出待授权调用。批准时既未授权也未确认不授权，接口返回 409，钉钉回复提示，任务不变。
   重跑自测时可以补填授权范围，事件记为 `EXTERNAL_API_AUTHORIZED`。

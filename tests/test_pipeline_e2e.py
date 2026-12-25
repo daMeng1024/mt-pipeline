@@ -363,21 +363,13 @@ def test_db_migration_and_review_p0_autofix_and_manual_selftest(
     tid = resp.json()["task"]["id"]
     runner.wait_for_idle(tid, timeout=10)
 
-    # 批准方案 -> BUILD_TEST 首次失败自动修复 -> 第 2 次通过 -> 停在 WAIT_MANUAL_SELFTEST
+    # 批准方案 -> BUILD_TEST 首次失败自动修复 -> 第 2 次通过 -> REVIEW 首次报 P0 -> 停在 WAIT_REVIEW_DECISION
     client.post(f"/api/tasks/{tid}/approve-plan", json={})
     runner.wait_for_idle(tid, timeout=10)
     assert build_calls["n"] == 2
-    assert client.get(f"/api/tasks/{tid}").json()["task"]["status"] == "WAIT_MANUAL_SELFTEST"
-
-    # 人工确认自测通过 -> REVIEW 首次报 P0 -> 停在 WAIT_REVIEW_DECISION
-    client.post(
-        f"/api/tasks/{tid}/confirm-selftest",
-        json={"evidence_note": "页面验证通过，traceUUID=T1", "passed": True},
-    )
-    runner.wait_for_idle(tid, timeout=10)
     assert client.get(f"/api/tasks/{tid}").json()["task"]["status"] == "WAIT_REVIEW_DECISION"
 
-    # 选择 fix 回炉修复 -> 重跑 BUILD_TEST + manual_local -> 确认后 REVIEW PASS -> 到达 WAIT_MR_APPROVAL
+    # 选择 fix 回炉修复 -> 重跑 BUILD_TEST -> REVIEW PASS -> 停在人工自测 -> 确认后到达 WAIT_MR_APPROVAL
     client.post(
         f"/api/tasks/{tid}/review-decision",
         json={"decision": "fix", "note": "补上判空"},

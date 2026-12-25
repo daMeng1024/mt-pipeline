@@ -598,13 +598,18 @@ def test_partial_completion_then_ui_retest_and_missing_verdict(rework_runner, mo
             set_item(ws.selftest_progress_path, "1.1", "pass", "主流程冒烟")
             set_item(ws.selftest_progress_path, "2.1", "pass", "表单已回填")
             return _mock_result("复测通过 traceUUID=ui-test")
+        if stage == "draft_mr":
+            return _mock_result("{}")
         assert stage == "review" and "review-verdict" in kw["prompt"] and "后段验收场景" in kw["prompt"]
         return _mock_result("工具受限，未完成审查")
 
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     runner._run_mr_comments_fix(tid, comments_text="修复表单回填文案", note_ids=[5], extra_note="", fresh_session=True)
     assert db.get_task(tid)["status"] == "WAIT_REVIEW_DECISION", db.get_task(tid)["error_message"]
-    assert calls == ["implement", "implement", "selftest", "review"]
+    assert calls == ["implement", "implement", "review"], "审查没有结论时先停下，不开始自测"
+    assert db.get_task(tid)["extra_context"]["selftest_gate"]["status"] == "pending"
+    runner.handle_review_decision(tid, decision="ignore", note="按正文核对过", sync=True)
+    assert calls[3:5] == ["selftest", "draft_mr"], db.get_task(tid)["error_message"]
 
 
 def test_no_review_when_all_business_checks_skipped(rework_runner, monkeypatch):
@@ -686,7 +691,7 @@ def test_business_failure_gets_one_readonly_review_then_requires_retest(rework_r
     runner.retry_from_stage(tid, stage="selftest", resume_session=True, sync=True)
     assert not selftest_blocker(db.get_task(tid), ws)
     assert all(i["status"] == "pass" for i in load_progress(ws.selftest_progress_path)["items"])
-    assert drafts == [tid] and calls.count("review") == 2
+    assert drafts == [tid] and calls.count("review") == 1, "代码没变，补测后不重复审查"
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -727,7 +732,7 @@ def test_reuse_only_for_proven_baseline_and_no_code_change(rework_runner, monkey
     build = db.create_step_run(task_id=tid, stage="build_test", engine="mock")
     db.finish_step_run(build, status="SUCCESS", exit_code=0)
     runner._stage_selftest(tid)
-    ws.write_text(ws.review_report_path, "PASS")
+    ws.write_text(ws.review_report_path, REVIEW_PASS)
     ws.write_mr_draft({"commit_message": "原草稿"})
     db.update_task(tid, status="WAIT_MR_APPROVAL", current_stage="draft_mr")
     stages = []
@@ -740,10 +745,10 @@ def test_reuse_only_for_proven_baseline_and_no_code_change(rework_runner, monkey
 
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     monkeypatch.setattr(runner, "_stage_build_test_with_autofix", lambda tid: stages.append("build"))
-    monkeypatch.setattr(runner, "_stage_review", lambda tid: stages.append("review") or True)
+    monkeypatch.setattr(runner, "_stage_draft_mr", lambda tid: stages.append("draft"))
     runner.submit_code_feedback(tid, feedback="核实说明", sync=True)
     task = db.get_task(tid)
-    assert stages == (["implement", "review"] if docs_only else ["implement"]), task["error_message"]
+    assert stages == (["implement", "draft"] if docs_only else ["implement"]), task["error_message"]
     assert task["extra_context"]["selftest_gate"]["reused"]
     assert selftest_proof(task, ws)[0] == "pass"
     if not docs_only:

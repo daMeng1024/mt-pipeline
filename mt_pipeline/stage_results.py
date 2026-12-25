@@ -56,7 +56,7 @@ def assess_selftest(progress: dict | None, report: str, required: list[dict] | N
                     accepted_skips: list[str] | None = None) -> dict:
     """fail 仍需只读审查汇总，blocked 则留在自测补证。未通过的项不得靠下一轮跳过消除。
 
-    key_skipped 是被跳过的关键场景，审查后由人工决定补测或接受，已接受的不再重复询问。
+    key_skipped 是被跳过的关键场景，自测后由人工决定补测或接受，已接受的不再重复询问。
     """
     stats = summarize(progress)
     counts = stats["counts"]
@@ -133,13 +133,50 @@ def current_selftest(task: dict, workspace: TaskWorkspace) -> dict:
     return {}
 
 
-def selftest_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
+def pending_selftest(gate: dict) -> dict:
+    """新一轮构建开始时把上一轮结论标为待测。失败项留给本轮复测，was 记住上轮没有通过。"""
+    was = gate.get("was") or (gate.get("status") if gate.get("status") in ("fail", "blocked") else "")
+    kept = {k: v for k, v in gate.items() if k not in ("reused", "was")}
+    return {**kept, "status": "pending", "detail": "本轮自测还没开始", **({"was": was} if was else {})}
+
+
+def unresolved_selftest(gate: dict) -> bool:
+    """有失败或阻塞还没复测通过，包括上轮失败、本轮还没开始测的情况。"""
+    return gate.get("status") in ("fail", "blocked") or bool(gate.get("was"))
+
+
+def _gate_of(task: dict, workspace: TaskWorkspace | None) -> dict:
     if workspace is None:
         workspace = TaskWorkspace("", task["workspace_dir"]) if task.get("workspace_dir") else None
-    gate = current_selftest(task, workspace) if workspace else (task.get("extra_context") or {}).get("selftest_gate", {})
+    return current_selftest(task, workspace) if workspace else (task.get("extra_context") or {}).get("selftest_gate") or {}
+
+
+def selftest_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
+    """起草和交付前的硬门禁。"""
+    gate = _gate_of(task, workspace)
+    if gate.get("status") == "pending":
+        return "本轮改动还没自测，不能进入草稿或交付。请先完成审查和自测。"
     if gate.get("status") in ("fail", "blocked"):
         return "自测未通过，不能进入草稿或交付。请修复或补测。" + gate["detail"]
     return ""
+
+
+def unit_only_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
+    """切到仅单测不能绕过还没复测通过的业务失败。"""
+    gate = _gate_of(task, workspace)
+    if unresolved_selftest(gate):
+        detail = "未通过场景 " + "、".join(gate.get("failed_ids") or ["见自测报告"]) if gate["status"] == "pending" else gate["detail"]
+        return "上次自测没有通过，不能改用仅单测代替。请修复或补测。" + detail
+    return ""
+
+
+def ignore_review_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
+    """忽略审查只放行审查意见。本轮还没自测时放行到自测，已测出的失败不能忽略。"""
+    if _gate_of(task, workspace).get("status") != "pending":
+        return selftest_blocker(task, workspace)
+    if task.get("status") == "WAIT_REVIEW_DECISION" or task.get("current_stage") in ("review", "selftest"):
+        return ""
+    return "本轮还没进行到审查，没有可忽略的审查意见。请先重跑失败的步骤。"
 
 
 def selftest_proof(task: dict[str, Any], workspace: TaskWorkspace) -> tuple[str, str]:

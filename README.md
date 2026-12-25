@@ -22,7 +22,7 @@ flowchart LR
                                                                                      │
                                                                     🛑 闸门 A（你拍板分流 / 续聊 / 问产品）
                                                                                      │
-  [4. IMPLEMENT 切分支编码] → [5. BUILD_TEST 确定性构建单测] → [6. SELFTEST 绿框高亮自测] → [7. REVIEW 独立审查+漂移] → [8. DRAFT_MR 起草交付包]
+  [4. IMPLEMENT 切分支编码] → [5. BUILD_TEST 确定性构建单测] → [6. REVIEW 独立审查+漂移] → [7. SELFTEST 绿框高亮自测] → [8. DRAFT_MR 起草交付包]
                                                                                                                                │
                                                                                                         🛑 闸门 B（交付证明核验 / 勾文件 / 核草稿）
                                                                                                                                │

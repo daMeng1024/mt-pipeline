@@ -389,7 +389,7 @@
     </div>
   </div>
 
-  <!-- 提意见改代码弹窗（适用于 4.编码 之后全阶段，含 7.审查通过 / 8.闸门B / 9.已交付） -->
+  <!-- 提意见改代码弹窗（适用于 4.编码 之后全阶段，含 6.审查 / 7.自测 / 8.闸门B / 9.已交付） -->
   <div class="modal-mask" id="codeFeedbackModal">
     <div class="modal" style="width:650px;max-width:96vw;">
       <div class="modal-head">
@@ -407,7 +407,7 @@
             ondrop="handleSlotDrop(event, state.codeFeedbackTaskId, 'codeFeedbackModal')">
             <div id="imgStrip_codeFeedbackModal"></div>
             <textarea id="codeFeedbackInput" rows="5"
-              placeholder="例如：&#10;1、AmazonFbaShipPrimeTimeParser.java 里日期为空时不要覆盖原值&#10;2、补充单测覆盖 US 低价站点&#10;（支持 Ctrl+V 粘贴截图，修完自动跑构建/自测/审查并停在闸门 B）"
+              placeholder="例如：&#10;1、AmazonFbaShipPrimeTimeParser.java 里日期为空时不要覆盖原值&#10;2、补充单测覆盖 US 低价站点&#10;（支持 Ctrl+V 粘贴截图，修完自动跑构建/审查/自测并停在闸门 B）"
               oninput="setComposerDraft('codeFeedbackModal', this.value)"
               onpaste="handleSlotPaste(event, state.codeFeedbackTaskId, 'codeFeedbackModal')"
               onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();submitCodeFeedbackModal();}"></textarea>
@@ -506,7 +506,7 @@
   <script src="/static/requirement-sync.js?v=20261223-1"></script>
   <script src="/static/pick-list.js?v=20261225-1"></script>
   <script src="/static/plan-review.js?v=20261224-1"></script>
-  <script src="/static/app.js?v=20261225-1"></script>
+  <script src="/static/app.js?v=20261225-2"></script>
   <script src="/static/release-followup.js?v=20261224-2"></script>
   <script src="/static/release.js?v=20261224-1"></script>
   <script src="/static/odc.js?v=20261224-1"></script>

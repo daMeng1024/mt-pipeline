@@ -26,7 +26,7 @@ from mt_pipeline.config import AppConfig
 from mt_pipeline.db import Database
 from mt_pipeline import rework
 from mt_pipeline.gates import evaluate_proof_of_work
-from mt_pipeline.stage_results import selftest_blocker
+from mt_pipeline.stage_results import current_selftest, ignore_review_blocker, selftest_blocker, unit_only_blocker
 from mt_pipeline.models import TaskStatus
 from mt_pipeline.mr_watch import format_mr_comments_brief
 from mt_pipeline.multi_repo import (
@@ -138,7 +138,7 @@ def format_next_actions_menu(
             return "1=自测通过 | 2=看自测（有问题直接引用回复文字/截图打回）"
         return (
             f"👉 {ref_tip}（测出问题可直接引用说现象/发图打回）：\n"
-            "1. 自测通过，进入独立审查\n"
+            "1. 自测通过，起草 MR\n"
             "2. 看自测报告"
         )
     if status == TaskStatus.WAIT_REVIEW_DECISION.value:
@@ -147,7 +147,7 @@ def format_next_actions_menu(
         return (
             f"👉 {ref_tip}（也可直接引用说修改意见/发图回炉修复）：\n"
             "1. 按审查意见回炉修复\n"
-            "2. 忽略阻断，直接起草 MR\n"
+            "2. 忽略阻断，继续下一步（还没自测就先自测，测过则起草 MR）\n"
             "3. 看完整审查报告"
         )
     if status == TaskStatus.WAIT_MR_APPROVAL.value:
@@ -1197,7 +1197,7 @@ class DingTalkControlPoller:
             for e in events
         )
         err_part = f"\n阻塞原因：{task['error_message'][:300]}" if task.get("error_message") else ""
-        stage_labels = [("clarify", "解读"), ("analyze", "方案"), ("implement", "编码"), ("selftest", "自测"), ("review", "审查")]
+        stage_labels = [("clarify", "解读"), ("analyze", "方案"), ("implement", "编码"), ("review", "审查"), ("selftest", "自测")]
         eng_summary = " / ".join(
             f"{lbl}={self.runner.resolve_stage_engine(task, sk).engine}"
             for sk, lbl in stage_labels
@@ -1773,7 +1773,7 @@ class DingTalkControlPoller:
             return (
                 f"⚠️ #{task['zentao_id']} 方案标注涉及外部 API，尚未批准：\n{listed}\n"
                 f"授权：`#{task['zentao_id']} 批准 允许外部API=<具体三方与接口范围>`\n"
-                f"不授权：`#{task['zentao_id']} 批准 不调外部API`（相关场景会被跳过，由你在审查后决定是否接受）"
+                f"不授权：`#{task['zentao_id']} 批准 不调外部API`（相关场景会被跳过，由你在自测后决定是否接受）"
             )
 
         tokens = rest.split()
@@ -1781,7 +1781,7 @@ class DingTalkControlPoller:
         extra_instr = rest
         if tokens and tokens[0].lower() in ("unit_only", "auto_local", "manual_local"):
             selftest_mode = tokens[0].lower()
-            if selftest_mode == "unit_only" and (blocker := selftest_blocker(task)):
+            if selftest_mode == "unit_only" and (blocker := unit_only_blocker(task)):
                 return blocker
             extra_instr = " ".join(tokens[1:]).strip()
             self.db.update_task(tid, selftest_mode=selftest_mode)
@@ -1832,7 +1832,7 @@ class DingTalkControlPoller:
         self.runner.approve_plan_and_continue(tid, extra_instructions=merged_extra)
         return (
             f"✅ #{task['zentao_id']} 方案已批准（自测模式：`{mode_now}`{img_tip}），"
-            "已启动「编码 → 构建单测 → 自测 → 独立审查 → MR草稿」，到人工决策点会自动通知本群。"
+            "已启动「编码 → 构建单测 → 独立审查 → 自测 → MR草稿」，到人工决策点会自动通知本群。"
         )
 
     def _cmd_ask_product(self, task: Dict[str, Any], *, channel_override: str = "") -> str:
@@ -1920,7 +1920,7 @@ class DingTalkControlPoller:
             tid, evidence_note=merged_ev, passed=passed, fresh_session=True
         )
         return (
-            f"✅ #{task['zentao_id']} 已确认人工自测通过{img_tip}，进入独立代码审查。"
+            f"✅ #{task['zentao_id']} 已确认人工自测通过{img_tip}，开始起草 MR 与禅道备注。"
             if passed
             else f"🔧 #{task['zentao_id']} 已打回编码修复{img_tip}（开新会话），修完自动重跑构建与自测。"
         )
@@ -1937,7 +1937,7 @@ class DingTalkControlPoller:
         tid = int(task["id"])
         if self.runner.is_running(tid):
             return f"#{task['zentao_id']} 正在运行中。"
-        if decision == "ignore" and (blocker := selftest_blocker(task)):
+        if decision == "ignore" and (blocker := ignore_review_blocker(task)):
             return blocker
         merged_note, img_cnt = self._append_dingtalk_media(
             task,
@@ -1951,11 +1951,14 @@ class DingTalkControlPoller:
             ),
         )
         img_tip = f"（附 {img_cnt} 张图）" if img_cnt else ""
+        ws = self._load_ws(task)
+        untested = bool(ws) and current_selftest(task, ws).get("status") == "pending"
+        next_step = "开始自测，通过后起草 MR" if untested else "开始起草 MR 与禅道备注"
         self.runner.handle_review_decision(tid, decision=decision, note=merged_note, fresh_session=True)
         return (
             f"🔧 #{task['zentao_id']} 已启动全新会话按审查意见回炉修复{img_tip}。"
             if decision == "fix"
-            else f"✅ #{task['zentao_id']} 已忽略审查阻断{img_tip}，开始起草 MR 与禅道备注。"
+            else f"✅ #{task['zentao_id']} 已忽略审查阻断{img_tip}，{next_step}。"
         )
 
     def _cmd_deliver_mr(
@@ -2131,7 +2134,7 @@ class DingTalkControlPoller:
             selftest_mode = "unit_only" if tok == "仅单测" else tok
             fb_text = (m_mode.group(2) or "").strip()
 
-        if selftest_mode == "unit_only" and (blocker := selftest_blocker(task)):
+        if selftest_mode == "unit_only" and (blocker := unit_only_blocker(task)):
             return blocker
         merged_fb, img_cnt = self._append_dingtalk_media(
             task,
@@ -2188,7 +2191,7 @@ class DingTalkControlPoller:
         retest = res.get("retest_ids")
         return (
             f"🔧 已打包 {res['consumed_count']} 条 MR 评审评论启动合并修复{img_tip}"
-            f"（第 {res['fix_rounds']} 轮，全新上下文），修完自动跑构建/自测/审查并停在闸门 B。\n"
+            f"（第 {res['fix_rounds']} 轮，全新上下文），修完自动跑构建/审查/自测并停在闸门 B。\n"
             + (f"🧪 本轮只复测 {'、'.join(retest)}" if retest else "🧪 复测范围按实际改动判断，说不清时完整回归")
         )
 

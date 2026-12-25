@@ -180,6 +180,52 @@ def _changes(before: Snapshot, after: Snapshot, key: str) -> list[str] | None:
         return None
 
 
+# 这几级沿用上次的审查和自测结论，不再启动服务。tests 仍会重跑编译和单测。
+REUSE = ("unchanged", "docs", "tests")
+
+
+def _is_test(key: str) -> bool:
+    return "/src/test/" in "/" + key.split("::", 1)[1]
+
+
+def _is_doc(key: str) -> bool:
+    path = Path(key.split("::", 1)[1])
+    return path.suffix.lower() in (".md", ".rst") and ("docs" in path.parts or path.name == "README.md")
+
+
+def merge_scope(prev: dict, now: dict) -> dict:
+    """上一轮改动还没自测就再次返工（多为审查先打回）时，合并两轮的复测范围，不退回完整回归。"""
+    if "full" in (prev["scope"], now["scope"]):
+        return dict(now, scope="full")
+    result = dict(now, reason=f"上一轮改动还没自测，两轮合并复测。{now['reason']}",
+                  files=sorted({*prev.get("files", []), *now.get("files", [])}))
+    if prev["scope"] in REUSE and now["scope"] in REUSE:
+        return dict(result, scope=max(prev["scope"], now["scope"], key=REUSE.index))
+    scopes = [p["scope"] for p in (prev, now) if p["scope"] not in REUSE]
+    scope = next((s for s in ("manual", "ui") if s in scopes), "local")
+    return dict(result, scope=scope, ids=sorted({*prev.get("ids", []), *now.get("ids", [])}))
+
+
+def delivered_as_tested(before: Snapshot | None, after: Snapshot | None, cleaned: list[str]) -> bool:
+    """交付只是把已验证的内容提交了，没有混入其他改动。cleaned 是交付前清理掉的本地临时测试。"""
+    if not before or not after or before.context != after.context or before.roots != after.roots:
+        return False
+    try:
+        for slot, root in before.roots.items():
+            old, new = before.heads[slot].splitlines(), after.heads[slot].splitlines()
+            if old != new and (old[1:] != new[1:] or _git(root, "rev-parse", "HEAD^@").decode().split() != old[:1]):
+                return False
+        for key, data in before.files.items():
+            slot, rel = key.split("::", 1)
+            path = before.roots[slot] / rel
+            if key not in cleaned and (path.read_bytes() if path.exists() else None) != data:
+                return False
+        # 提交后工作区里只能剩下交付前就有、没勾选的改动。
+        return all(key in before.files for key in after.files)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+
+
 def retest_scope(before: Snapshot | None, after: Snapshot | None, *, baseline: str,
                  cases: list[dict], target: str, report: str) -> dict:
     """仅有可信全量验证且变更范围明确时缩小复测，任何不确定情况回退全量。"""
@@ -196,11 +242,13 @@ def retest_scope(before: Snapshot | None, after: Snapshot | None, *, baseline: s
         return dict(result, reason="测试数据已变化，完整回归")
     if not keys:
         return dict(result, scope="unchanged", reason="返工前后代码内容一致")
+    code = [k for k in keys if not _is_doc(k)]
+    # 删除测试会让验证变弱，按普通代码处理。
+    if code and all(_is_test(k) and after.files.get(k) is not None for k in code):
+        return dict(result, scope="tests", reason="只改了测试代码，编译和单测通过即可")
     changes = []
-    for key in keys:
+    for key in code:
         path = Path(key.split("::", 1)[1])
-        if path.suffix.lower() in (".md", ".rst") and ("docs" in path.parts or path.name == "README.md"):
-            continue
         delta = _changes(before, after, key)
         if not delta:
             return result

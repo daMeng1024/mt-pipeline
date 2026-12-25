@@ -903,11 +903,17 @@ def rework_context(task: dict, workspace: TaskWorkspace, *, prompt: str = "") ->
     if review and review in prompt:
         review = ""
     decisions = extra.get("review_acceptances") or []
+    selftest_title, selftest_note = "自测结论与复现记录", ""
+    if gate.get("status") == "pending":
+        selftest_title = "上一轮自测记录（仅供参考）"
+        failed = "、".join(gate.get("failed_ids") or [])
+        selftest_note = ("。自测安排在审查之后，不要因为缺少本轮自测证据提问题，也不要把下面的记录当成本轮已验证"
+                         + (f"。上一轮未通过的场景 {failed}，请核对代码是否已修复" if failed else ""))
     return (
         case_text(extra.get("validation_cases") or [])
         + ("\n## 审批补充要求\n" + extra["approval_notes"] if extra.get("approval_notes") else "")
         + ("\n## 人工已确认的审查取舍（仅适用于原问题）\n" + "\n".join(decisions) if decisions else "")
-        + ("\n## 自测结论与复现记录\n" + gate["detail"] + "\n"
+        + (f"\n## {selftest_title}\n" + gate["detail"] + selftest_note + "\n"
            + workspace.read_text(workspace.selftest_report_path)[:2600] if gate else "")
         + (f"\n## 上一轮审查（历史参考，完整记录见 {workspace.review_report_path}）\n"
            + review if review else "")
@@ -970,7 +976,7 @@ def build_selftest_prompt(
              if selected_cases(task) else
              f"开始前把方案中的每个验证点各拆一条，执行 {progress_cli} init，"
              "每行输入 编号|场景|操作与预期，主流程编号 1.1，准备项用 0.x。")
-    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 6：本地受管自测与证据采集（SELFTEST）】。
+    return f"""你是用户的 WSL2 研发自动化代理，当前处于【阶段 7：本地受管自测与证据采集（SELFTEST）】。
 
 ## 强约束（必须遵守）
 1. 禁止只做“服务启动/登录冒烟”，必须按方案中的业务场景进入真实入口验证，并查库/查日志回读确认结果。
@@ -1104,7 +1110,7 @@ def build_selftest_resume_prompt(
 {plan_md[:12000]}
 """
 
-    return f"""当前处于【阶段 6：本地受管自测（SELFTEST · 断点续测）】。
+    return f"""当前处于【阶段 7：本地受管自测（SELFTEST · 断点续测）】。
 上一轮自测中途结束，进度文件 `{workspace.selftest_progress_path}` 已开启续测保护（已完成 {len(done_lines)}/{len(items)} 项，剩余 {len(todo_lines)} 项待补测）。
 
 ## 断点续测硬规则（必须遵守）
@@ -1181,7 +1187,7 @@ def build_review_prompt(
     )
 
     policy = (task.get("extra_context") or {}).get("retest") or {}
-    return f"""你是用户的独立代码审查与需求验收代理，当前处于【阶段 7：推送前独立代码审查 + 需求覆盖与越界检查（REVIEW）】。
+    return f"""你是用户的独立代码审查与需求验收代理，当前处于【阶段 6：推送前独立代码审查 + 需求覆盖与越界检查（REVIEW）】。
 
 ## 强约束（必须遵守）
 1. **严格只读**：不得修改任何代码文件、不切分支、不提交、不发布 GitLab 评论。
