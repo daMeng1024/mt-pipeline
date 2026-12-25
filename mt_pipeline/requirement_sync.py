@@ -65,7 +65,8 @@ def status(db: Database, tid: int, plan: str, *, notes: str | None = None) -> di
 def record_plan(db: Database, tid: int, old: str, new: str, source: str) -> None:
     if not db.list_events(tid, limit=1, types=STATE_EVENTS):
         initial = old if body(old) else new
-        baseline = status(db, tid, initial)["synced"]
+        # 首版方案刚由需求解读生成，出稿和复核改稿算同一版。
+        baseline = status(db, tid, initial)["synced"] if body(old) else version(new)
         db.add_event(tid, "REQUIREMENT_SYNC_BASE", "已记录初始方案版本，用于后续联动检查",
                      {"synced": baseline})
     diff = changes(old, new)

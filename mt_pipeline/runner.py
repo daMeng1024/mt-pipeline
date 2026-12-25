@@ -114,7 +114,7 @@ from mt_pipeline.selftest_progress import (
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
-from mt_pipeline import requirement_sync, rework
+from mt_pipeline import plan_review, requirement_sync, rework
 from mt_pipeline.stage_results import (
     assess_selftest, business_items, current_selftest, implementation_result, pending_schema_files,
     selftest_blocker, selftest_proof,
@@ -757,6 +757,13 @@ class PipelineRunner:
                 fresh_session=fresh_session,
             )
 
+    def review_plan(self, task_id: int, *, sync: bool = False) -> None:
+        """闸门 A 手动复核当前方案。"""
+        if sync:
+            self._run_plan_review(task_id)
+        else:
+            self._spawn(task_id, self._run_plan_review)
+
     def approve_plan_and_continue(
         self,
         task_id: int,
@@ -1070,6 +1077,37 @@ class PipelineRunner:
             )
         except Exception as exc:
             self._fail_task(task_id, "analyze", str(exc))
+
+    def _run_plan_review(self, task_id: int) -> None:
+        task = self.db.get_task(task_id)
+        assert task is not None
+        self.db.update_task(
+            task_id, status=TaskStatus.ANALYZING.value, current_stage="analyze", error_message=""
+        )
+        self._publish_state(task_id)
+        try:
+            ws = self._load_workspace(task)
+            eng_cfg = self.resolve_stage_engine(task, "analyze")
+            eng_cfg.readonly = True
+            prev_plan = ws.read_text(ws.plan_path)
+            session_id = self._resolve_reusable_session_id(
+                task_id, stage="analyze", target_engine=eng_cfg.engine,
+                raw_sid=(task.get("session_map") or {}).get("analyze"),
+            ) or ""
+            review = plan_review.run_plan_review(
+                self, task, ws, Path(task["repo_path"]),
+                author_cfg=eng_cfg, session_id=session_id, trigger="manual",
+            )
+            self._finish_plan_stage(
+                task_id, ws, eng_cfg=eng_cfg, prev_plan=prev_plan, source="方案复核",
+                chat_reply="已复核当前方案。", session_id=session_id,
+                is_revision=True, review=review,
+            )
+        except Exception as exc:
+            # 方案本身没坏，回到闸门 A，不标失败。
+            self.db.update_task(task_id, status=TaskStatus.WAIT_PLAN_APPROVAL.value, current_stage="analyze")
+            self.db.add_event(task_id, "PLAN_REVIEW_FAILED", f"方案复核没有完成：{str(exc)[:300]}")
+            self._publish_state(task_id)
 
     def _continue_from_build_test(
         self, task_id: int, *, from_standalone_build: bool = False
@@ -2053,7 +2091,7 @@ class PipelineRunner:
             )
 
         def _save_session_if_engine_matches(sid: str) -> None:
-            if not sid or stage == "acceptance":
+            if not sid or stage in ("acceptance", plan_review.STAGE):
                 return
             latest = self.db.get_task(task_id)
             if not latest:
@@ -2568,7 +2606,8 @@ class PipelineRunner:
             effective_feedback = str(history_messages[-1].get("content") or "").strip()
             feedback_ts = str(history_messages[-1].get("created_at") or "")
 
-        if prev_sid and effective_feedback:
+        chat_round = bool(prev_sid and effective_feedback)
+        if chat_round:
             prompt = build_plan_chat_resume_prompt(
                 workspace=ws,
                 user_message=effective_feedback,
@@ -2696,19 +2735,62 @@ class PipelineRunner:
                 "检测到只读分析阶段工作区文件列表出现变化，请核实仓库状态",
             )
 
+        self.db.finish_step_run(
+            run_id,
+            status="SUCCESS",
+            exit_code=0,
+            summary=f"方案已写入 {ws.plan_path}"
+            + (f"（${result.cost_usd:.3f}）" if result.cost_usd > 0 else ""),
+            command=result.command_display,
+            session_id=result.session_id,
+            cost_usd=result.cost_usd,
+            duration_ms=result.duration_ms,
+        )
+        review = None
+        if self.config.plan_review.auto and not chat_round:
+            review = plan_review.run_plan_review(
+                self, task, ws, repo_path,
+                author_cfg=eng_cfg, session_id=result.session_id, trigger="auto",
+            )
+        self._finish_plan_stage(
+            task_id,
+            ws,
+            eng_cfg=eng_cfg,
+            prev_plan=prev_plan_backup,
+            source="方案续聊" if effective_feedback else "重新分析",
+            chat_reply=chat_reply,
+            session_id=result.session_id,
+            is_revision=bool(effective_feedback),
+            review=review,
+        )
+
+    def _finish_plan_stage(
+        self,
+        task_id: int,
+        ws: TaskWorkspace,
+        *,
+        eng_cfg: StageEngineConfig,
+        prev_plan: str,
+        source: str,
+        chat_reply: str,
+        session_id: str,
+        is_revision: bool,
+        review: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """方案定稿后的收尾：记录版本、识别仓库、预警冲突，进入闸门 A 并通知。出稿和手动复核共用。"""
+        task = self.db.get_task(task_id)
+        assert task is not None
+        if review:
+            chat_reply = review["reply"] or chat_reply
+            session_id = review["session_id"] or session_id
+        review_line = plan_review.summary_line(review)
+        reply_text = chat_reply or "已更新方案（docs/plan.md），请审阅技术/业务待确认项。"
         self.db.add_message(
             task_id,
             stage="analyze",
             role="assistant",
-            content=(
-                chat_reply
-                or (
-                    "已基于原会话更新方案（docs/plan.md）。"
-                    if prev_sid
-                    else "已完成只读分析并生成初始方案（docs/plan.md），请审阅技术/业务待确认项。"
-                )
-            ),
-            session_id=result.session_id,
+            content=f"{reply_text}\n\n{review_line}" if review_line else reply_text,
+            session_id=session_id,
         )
         # 自动从 plan.md 拆分技术/业务待确认问题，若有业务问题则自动准备产品沟通草稿（不自动发送）
         try:
@@ -2723,7 +2805,7 @@ class PipelineRunner:
         # 提取方案预计改动文件与 AI 核实后的目标修改仓库清单（0 AI 额度）
         plan_text_now = ws.read_text(ws.plan_path)
         requirement_sync.record_plan(
-            self.db, task_id, prev_plan_backup, plan_text_now, "方案续聊" if effective_feedback else "重新分析"
+            self.db, task_id, prev_plan, plan_text_now, source
         )
         known_projs = known_project_names(self.config)
         cur_targets = get_task_target_projects(task, known_projs)
@@ -2761,17 +2843,6 @@ class PipelineRunner:
                 for c in conflicts[:3]
             )
 
-        self.db.finish_step_run(
-            run_id,
-            status="SUCCESS",
-            exit_code=0,
-            summary=f"方案已写入 {ws.plan_path}"
-            + (f"（${result.cost_usd:.3f}）" if result.cost_usd > 0 else ""),
-            command=result.command_display,
-            session_id=result.session_id,
-            cost_usd=result.cost_usd,
-            duration_ms=result.duration_ms,
-        )
         self.db.update_task(
             task_id,
             status=TaskStatus.WAIT_PLAN_APPROVAL.value,
@@ -2790,7 +2861,6 @@ class PipelineRunner:
             else "待确认：无"
         )
         reply_clean = (chat_reply or "").strip()
-        is_revision = bool(effective_feedback)
 
         if is_revision and reply_clean:
             # 续聊/修订轮次：直接推送 AI 本轮的增量回答与变更结论，绝不再重复贴 plan.md 开头静态摘要
@@ -2820,6 +2890,8 @@ class PipelineRunner:
                 )
             if q_parts:
                 body_text = f"{body_text}\n\n" + "\n\n".join(q_parts)
+        if review:
+            body_text = f"{body_text}\n\n{plan_review.notice(review)}"
 
         req_doc_line = (
             f"📖 需求解读+流程图：{self._doc_url(task_id, 'requirement')}\n"

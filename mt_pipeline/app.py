@@ -40,7 +40,7 @@ from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
 from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
 from mt_pipeline.odc_tickets import OdcTicketDesk, build_odc_router
 from mt_pipeline.db import Database
-from mt_pipeline import requirement_sync, rework
+from mt_pipeline import plan_review, requirement_sync, rework
 from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_defaults import GlobalEngineDefaultsManager
 from mt_pipeline.engine_models import EngineModelCatalog
@@ -53,6 +53,7 @@ from mt_pipeline.models import (
     ApproveMrRequest,
     ApprovePlanRequest,
     ChatPlanRequest,
+    PlanReviewRequest,
     ClarifyRequirementRequest,
     CodeFeedbackRequest,
     ConfirmSelftestRequest,
@@ -636,6 +637,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 artifacts["selftest_progress"]["stall_alert_min"] = (
                     ctx.config.pipeline.selftest_stall_alert_min
                 )
+            artifacts["plan_review"] = plan_review.load_review(ws)
             proof_of_work = evaluate_proof_of_work(task, ws)
 
         changed_files = collect_task_changed_files(
@@ -816,6 +818,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 "stage_budgets": stage_budgets,
             },
             "plan_chat_session": plan_chat_session,
+            "plan_reviewers": [
+                plan_review.engine_label(r.engine)
+                for r in plan_review.pick_reviewers(
+                    ctx.config, ctx.runner.resolve_stage_engine(task, "analyze").engine
+                )
+            ],
             "plan_chat_rounds": plan_chat_session["session_resume_rounds"],
             "plan_chat_fresh_hint": plan_chat_session["fresh_hint"],
             "changed_files": changed_files,
@@ -1503,6 +1511,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         doc_map = {
             "requirement": (ws.requirement_path, "需求解读与流程图 (requirement.md)"),
             "plan": (ws.plan_path, "实施方案 (plan.md)"),
+            "plan_review": (ws.plan_review_path, "方案复核记录 (plan-review.md)"),
             "review": (ws.review_report_path, "独立代码审查 (code-review.md)"),
             "acceptance": (ws.acceptance_path, "公共测试环境验收报告"),
             "selftest": (ws.selftest_report_path, "本地自测报告 (selftest-report.md)"),
@@ -1684,6 +1693,26 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             task_id, message=final_message, fresh_session=req.fresh_session
         )
         return {"ok": True, "images": valid_img_names}
+
+    @app.post("/api/tasks/{task_id}/review-plan")
+    def review_plan_api(task_id: int, req: PlanReviewRequest) -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        if ctx.runner.is_running(task_id):
+            raise HTTPException(status_code=409, detail="任务正在执行中")
+        if task.get("status") != TaskStatus.WAIT_PLAN_APPROVAL.value or not task.get("workspace_dir"):
+            raise HTTPException(status_code=409, detail="只有等待批准的方案可以复核")
+        author = ctx.runner.resolve_stage_engine(task, "analyze").engine
+        if not plan_review.pick_reviewers(ctx.config, author):
+            raise HTTPException(status_code=400, detail="未配置复核引擎，请在 config.yaml 的 plan_review.reviewers 填写")
+        ws = TaskWorkspace(ctx.config.paths.agent_workspace_root, task["workspace_dir"])
+        if req.plan_content and req.plan_content.strip():
+            requirement_sync.save_plan(ctx.db, task_id, ws, req.plan_content, "复核前手工")
+        if not ws.read_text(ws.plan_path).strip():
+            raise HTTPException(status_code=409, detail="还没有方案可以复核")
+        ctx.runner.review_plan(task_id)
+        return {"ok": True}
 
     @app.post("/api/tasks/{task_id}/clarify")
     def clarify_requirement_api(

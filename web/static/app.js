@@ -79,7 +79,7 @@ const STEPS = [
     label: '3.方案',
     short: '只读扫库 · 写 plan.md · 拆分问题（停闸门A）',
     mode: '只读 · 停在闸门 A',
-    desc: '结合需求解读只读扫描仓库代码，输出大白话摘要、改动范围与「技术待你定 / 业务问产品」清单到 docs/plan.md，自动匹配钉钉项目表产品/测试同事，停在闸门 A 等你确认。',
+    desc: '结合需求解读只读扫描仓库代码，输出大白话摘要、改动范围与「技术待你定 / 业务问产品」清单到 docs/plan.md，自动匹配钉钉项目表产品/测试同事，出稿后由另外两家模型挑问题，核实改完再停在闸门 A 等你确认。',
     canRetry: true,
   },
   {
@@ -967,6 +967,7 @@ function renderTaskList() {
 function normalizeStageTab(tab) {
   const legacyMap = {
     plan: 'analyze',
+    plan_review: 'analyze',
     zentao: 'intake',
     mr: 'draft_mr',
     verify: 'build_test',
@@ -1745,7 +1746,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           ${chatMsgsHtml}
           ${isAnalyzing ? `
             <div class="chat-msg thinking">
-              <div class="chat-meta"><span class="pulse-dot"></span>AI 方案代理正在思考并更新方案...</div>
+              <div class="chat-meta"><span class="pulse-dot"></span>${lp?.stage === 'plan_review' ? `${esc((d.plan_reviewers || []).join('、'))} 正在复核方案，核实改完后给你最终版...` : 'AI 方案代理正在思考并更新方案...'}</div>
               <div id="chatThinkingText">${esc(liveSummary)}</div>
             </div>` : ''}
         </div>
@@ -1774,6 +1775,8 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         </div>
         ` : ''}
       </div>
+
+      ${renderPlanReview(t, d)}
 
       ${showGateA ? `
       <div class="gate-banner">
@@ -1844,7 +1847,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           rows: 2,
           placeholder: '可选：批准时附带给编码阶段的补充要求（支持 Ctrl+V 粘贴截图 / 拖拽图片）...',
           disabled: Boolean(t.is_running),
-          hintText: '支持 Ctrl+V 贴图给编码代理参考',
+          hintText: planReviewGateHint(d) || '支持 Ctrl+V 贴图给编码代理参考',
           rightHtml: `<button class="success" ${t.is_running?'disabled':''} onclick="approvePlan(${t.id})">✓ 批准方案并开始编码 → 构建单测 → 自测 → 审查</button>`,
         })}
       </div>` : ''}

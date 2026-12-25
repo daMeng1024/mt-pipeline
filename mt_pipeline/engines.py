@@ -864,6 +864,9 @@ def _run_mock_stage(
         workspace.write_text(workspace.review_report_path, report)
         out = "[mock] 独立审查通过"
 
+    elif stage == "plan_review":
+        out = '[mock] 方案复核完成，没有发现问题\n```plan-review-json\n{"findings": []}\n```'
+
     elif stage == "acceptance":
         out = "验收结论：阻塞\nmock 仅演练流程，未打开真实浏览器，不能判定通过。"
 

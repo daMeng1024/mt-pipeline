@@ -135,6 +135,14 @@ class PipelineBehaviorConfig(BaseModel):
     build_lock_poll_sec: int = 20  # BUILD_TEST 排队等待全局 RUN 锁释放的探测间隔秒数
 
 
+class PlanReviewConfig(BaseModel):
+    """方案复核。engines 按阶段一对一，放不下多个复核引擎，所以单列一段。"""
+
+    auto: bool = True  # 首版方案和新会话重分析后自动复核；续聊不自动跑，可在闸门 A 手动点
+    # 取与方案作者不同的前两家。留空表示不启用
+    reviewers: List["StageEngineConfig"] = Field(default_factory=list)
+
+
 class GitConfig(BaseModel):
     branch_author: str = "dev"
     no_proxy_hosts: List[str] = Field(
@@ -334,6 +342,7 @@ class AppConfig(BaseModel):
     mr_watch: MrWatchConfig = Field(default_factory=MrWatchConfig)
     quotas: QuotaConfig = Field(default_factory=QuotaConfig)
     pipeline: PipelineBehaviorConfig = Field(default_factory=PipelineBehaviorConfig)
+    plan_review: PlanReviewConfig = Field(default_factory=PlanReviewConfig)
     projects: Dict[str, ProjectHarnessConfig] = Field(default_factory=_default_projects)
     git: GitConfig = Field(default_factory=GitConfig)
     cron_admin: CronAdminConfig = Field(default_factory=CronAdminConfig)

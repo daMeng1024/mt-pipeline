@@ -76,7 +76,7 @@ flowchart TB
 flowchart LR
   S0(["录单 / 禅道待办池"]) --> S1["1. INTAKE\n拉禅道 · 锁干净槽位 · 建工作区"]
   S1 --> S1B["2. CLARIFY\n大白话 + Mermaid 流程图\n重写需求 requirement.md"]
-  S1B -->|"自动衔接"| S2["3. ANALYZE\n只读扫库写 plan.md\n拆分技术/业务问题"]
+  S1B -->|"自动衔接"| S2["3. ANALYZE\n只读扫库写 plan.md\n另外两家复核、作者改稿\n拆分技术/业务问题"]
   S2 --> GA{{"🛑 闸门 A\nWAIT_PLAN_APPROVAL"}}
 
   GA -->|"你逐条拍板 / 续聊 / 吸收产品钉钉回复"| S2
@@ -237,7 +237,8 @@ sequenceDiagram
 | `mt_pipeline/codex_cli.py` | 解析 `codex exec --json` 的会话、工具、回复、失败与 token 事件。只在收到 `turn.completed` 后交付最终回复，按工具条目 ID 计次 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI / Codex 套餐额度只读缓存查询。Codex 通过本机 app-server 标准输入输出调用 `account/rateLimits/read`，不创建对话 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
-| `mt_pipeline/selftest_data_prep.py` | 后台测试数据并行准备协调器（与 `IMPLEMENT` + `BUILD_TEST` 并行）：阶段 A 按定稿方案走公共测试环境正常业务流程预造单据（数据库只读、不起本地 Java 服务、业务仓只读），阶段 B 在编码后 0 AI 额度解析 `TEST_DATA_DELTA` 按需增量补造，锁死外部三方 API 显式白名单门禁，进入 `SELFTEST` 前限时汇合软降级 |
+| `mt_pipeline/plan_review.py`、`web/static/plan-review.js` | 方案复核。`_stage_analyze` 出稿后（续聊除外）或 `POST /api/tasks/{id}/review-plan` 触发，状态保持 `ANALYZING`。从 `plan_review.reviewers` 取与作者不同的前两家，以 `plan_review` 步骤并行只读运行，意见按 `plan-review-json` 代码块解析。作者在原会话以 `analyze` 步骤逐条给出 `adopted` / `rejected` / `ask_user` 并改稿，未回应的条目归为 `ask_user`。某一家失败、改稿不完整或被中止时保留原方案进入闸门 A。记录里的 `plan_hash` 用于判断复核后方案是否又改过。只提示，不拦截批准 |
+| `mt_pipeline/selftest_data_prep.py` | 后台测试数据并行准备协调器（与 `IMPLEMENT` + `BUILD_TEST` 并行）：阶段 A 按定稿方案走公共测试环境正常业务流程预造单据（数据库只读、不起本地 Java 服务、业务仓只读），阶段 B 在编码后 0 AI 额度解析 `TEST_DATA_DELTA` 按需增量补造，锁死外部三方 API 显式白名单门禁，进入 `SELFTEST` 前限时汇合软降级。引擎默认跟随自测，可用 `engines.prep_test_data` 单独指定 |
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`，续测保护 `resuming` 防止 `init` 清空已通过项）与后台监控（失败/排查、超时未打卡控制群告警） |
 | `mt_pipeline/stage_results.py` | 解析编码完成度，识别待核对的表结构变更，核验自测打卡和本轮交付证据 |
 | `mt_pipeline/rework.py` | 提取固定验收清单，比较多仓返工前后实际改动，决定是否复用证据和复测哪些场景 |
@@ -278,6 +279,7 @@ mt/
     │   ├── zentao.md                # 工单原文与补充说明
     │   ├── requirement.md           # 大白话 + Mermaid 业务流程图需求解读
     │   ├── plan.md                  # 实施方案（闸门 A 审批对象）
+    │   ├── plan-review.md / .json   # 方案复核记录（最近一轮）
     │   ├── implement-report.md      # 编码实现报告
     │   ├── build-test-report.md     # 编译与单测硬门禁报告
     │   ├── selftest-data.md         # 并行准备的测试数据清单（正常业务流程预造单号与核验快照）

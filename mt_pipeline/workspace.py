@@ -195,6 +195,14 @@ class TaskWorkspace:
         return self.docs_dir / "plan.md"
 
     @property
+    def plan_review_path(self) -> Path:
+        return self.docs_dir / "plan-review.md"
+
+    @property
+    def plan_review_json_path(self) -> Path:
+        return self.docs_dir / "plan-review.json"
+
+    @property
     def implement_report_path(self) -> Path:
         return self.docs_dir / "implement-report.md"
 

@@ -111,6 +111,10 @@ class SyncRequirementRequest(BaseModel):
     check_only: bool = False
 
 
+class PlanReviewRequest(BaseModel):
+    plan_content: Optional[str] = None  # 页面上改过但未保存的方案
+
+
 class ChatPlanRequest(BaseModel):
     message: str = Field(default="", description="回答待确认取舍点、追问或纠偏指令（可仅发图片）")
     images: List[str] = Field(

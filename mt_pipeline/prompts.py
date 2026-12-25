@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -414,6 +415,108 @@ def build_plan_chat_resume_prompt(
 3. 请严格按两段格式直接输出：
    - 第一段用 `{CHAT_REPLY_START}` 和 `{CHAT_REPLY_END}` 包裹：用 4~10 行大白话**逐条直接回答用户本轮提出的每个问题/决策**，并列出本轮改动了方案哪几处、还剩哪几项待确认（这段会直接显示在控制台对话气泡里）。
    - 第二段紧接在 `{CHAT_REPLY_END}` 之后：输出**更新后的完整 Markdown 实施方案**（将直接保存覆盖 `{workspace.plan_path}`），已拍板的待确认项移出 `5.1/5.2` 并明确写入正文，方案最末尾保留或按最新拍板更新单独一行 `TARGET_PROJECTS: <实际需改项目1>[, <项目2>]`。
+"""
+
+
+def build_plan_review_prompt(
+    *,
+    config: AppConfig,
+    task: Dict[str, Any],
+    workspace: TaskWorkspace,
+    repo_path: Path,
+    plan_md: str,
+    previous: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """另一家模型只读复核方案。只找会让方案失败的问题，不评文风。"""
+    zentao_md = workspace.read_text(workspace.zentao_md_path)
+    projects = get_task_target_projects(task, known_project_names(config))
+    harness = "\n\n".join(
+        h for h in (render_project_harness_block(config, p).strip() for p in projects) if h
+    )
+    refs = render_readonly_all_projects_block(config, task, repo_path)
+    handled = [i for i in previous or [] if i.get("result") in ("adopted", "rejected")]
+    previous_block = (
+        "\n## 上一轮复核已处理的意见（没有新证据不要重复提）\n"
+        + "\n".join(f"- {i.get('title')}：{str(i.get('reason') or '')[:200]}" for i in handled)
+        + "\n"
+        if handled
+        else ""
+    )
+    return f"""你是独立的方案复核人。下面的实施方案由另一个模型写成，还没开始编码。请对照真实代码和需求原文，找出按它做会出错或漏掉的地方。
+
+## 强约束
+1. **严格只读**：不改任何文件，不切分支，不提交，不写数据库，不发通知。
+2. 先读代码再下结论。每条意见必须有 `文件:行号` 或需求原文作依据，并给出一个具体的会出错的操作步骤。拿不出就不要提。
+3. 不提文风、命名、排版和「可以更好」的建议，不扩大需求范围。
+4. 方案「已拍板决策」里用户定过的口径不要重新争论，除非代码证明它做不到。
+5. 最多 6 条，最严重的放前面。没有问题就返回空列表，不要凑数。
+
+## 重点检查
+- 方案引用的代码、字段、已有保护是否真是它说的那样？检查的时机和对象对不对？
+- 需求原文有没有漏做或做偏？同一条件的其他入口（列表、导出、打印、批量、定时任务、App）是否漏改？
+- 并发修改、旧页面重复提交、撤销或作废后重做、改单号、旧数据缺字段时会怎样？
+- 自测清单能否证明需求可用？会出错的场景是否没有对应的检查点？
+
+{harness}
+
+{refs}## 任务
+- 禅道：{task['item_type']}-{task['zentao_id']} | {task['title']}
+- 参考仓库：{repo_path}
+
+## 需求原文
+{zentao_md[:6000]}
+{previous_block}
+## 待复核的方案
+{plan_md[:24000]}
+
+## 输出要求
+直接输出最终答复，用中文，以下面的代码块结尾。内容必须是合法 JSON，没有问题时 findings 为 []。
+level 只有两种：P1 表示按方案做会出错或需求不满足，P2 表示影响较小但确实有漏洞。
+
+```plan-review-json
+{{"findings": [{{"level": "P1", "title": "一句话说清问题", "evidence": "文件:行号和代码实际行为", "scenario": "怎样操作会出错", "suggestion": "方案该怎么改"}}]}}
+```
+"""
+
+
+def build_plan_revise_prompt(
+    *, workspace: TaskWorkspace, plan_md: str, findings: List[Dict[str, Any]]
+) -> str:
+    """作者逐条核实复核意见并改稿。提示词自带方案全文，原会话失效时也能用。"""
+    return f"""另外的模型复核了你的实施方案，意见如下。这些**不是用户的意见**，可能有误报。请逐条回读代码核实，再决定要不要改方案。严格保持只读，不改业务代码。
+
+## 复核意见
+```json
+{json.dumps(findings, ensure_ascii=False, indent=2)}
+```
+
+## 当前方案（以此为准，用户可能在页面上改过）
+{plan_md}
+
+## 每条意见三选一
+- `adopted`：核实后问题成立，已改进方案。需要产品定口径的，写进「5.2 业务/需求待确认」，也算 adopted。
+- `rejected`：核实后不成立。reason 写出推翻它的 `文件:行号` 或需求原文。
+- `ask_user`：你核实后仍拿不准，或双方都有依据，或它与用户已拍板的口径冲突。reason 写清双方依据和你倾向哪边。这类不要改进方案，留给用户判断。
+
+不要因为对方语气肯定就采纳，也不要为了省事驳回。没有查到证据时选 `ask_user`。
+
+## 改稿要求
+1. 坚持最小改动，只改采纳的部分，其余内容保持原样。已拍板决策必须全部保留，复核意见不算用户拍板。
+2. 「## 自测验证清单」保持三列表格 | 编号 | 场景 | 操作与预期 |，已有编号不变，新增场景接着往后编。方案正文直接写最终做法，不写「根据复核意见」。
+3. 不要写文件，不要写入 `~/.claude/plans/`，不要调用 `ExitPlanMode`。
+
+## 输出要求（按顺序三段）
+第一段，逐条结论，必须覆盖上面每个 id，内容是合法 JSON：
+```plan-review-json
+{{"decisions": [{{"id": "Codex-1", "result": "adopted", "reason": "核实依据，以及改了方案哪里"}}]}}
+```
+
+第二段，给用户看的说明，他没看过初稿。用 3~8 行大白话写方案核心结论、最关键的待确认点，以及复核让方案多了哪些改动：
+{CHAT_REPLY_START}
+（说明）
+{CHAT_REPLY_END}
+
+第三段，紧接着输出改好的**完整** Markdown 方案（保存到 `{workspace.plan_path}`），末尾保留单独一行 `TARGET_PROJECTS: ...`。一条都没采纳时省略第三段。
 """
 
 

@@ -80,6 +80,28 @@ pipeline:
   # BUILD_TEST 排队等待 RUN 锁释放的轮询间隔（秒）
   build_lock_poll_sec: 20
 
+# 方案复核：首版方案和新会话重分析后，由与作者不同的前两家并行只读挑问题，作者核实改稿后再进闸门 A
+# 续聊不自动复核，可在闸门 A 点「再复核一次」。reviewers 留空表示不启用
+plan_review:
+  auto: true
+  reviewers:
+    - engine: "codex"
+      model: ""
+      effort: ""
+      timeout_sec: 600
+      max_tool_calls: 100
+    - engine: "agy"
+      model: "gemini-4-neon-high"
+      timeout_sec: 600
+      max_tool_calls: 100
+    # 方案改由 codex 或 agy 写时，由 claude 补位
+    - engine: "claude"
+      model: "opus"
+      effort: "medium"
+      timeout_sec: 600
+      max_budget_usd: 1.5
+      max_tool_calls: 60
+
 mr_watch:
   enabled: true
   poll_interval_sec: 300
