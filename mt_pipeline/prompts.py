@@ -29,6 +29,8 @@ IMPLEMENT_RESULT_RULE = """
 - IMPL_STATUS: BLOCKED | 需要人工决策、权限或外部条件的原因
 已批准的功能漏项也是修复范围。不得将其留给下一阶段；不得扩大用户明确限定的本轮范围。
 用户或产品尚未确认的取舍不自行拍板。最后回复也须如实反映完成度。
+编译和单测由流水台在本阶段结束后统一执行。不要自己跑 Maven、前端构建等重构建，也不要启停本机服务。
+代码已按范围改完就写 COMPLETE，并在报告中注明编译和单测待流水台执行。不得只因未编译、未跑单测或构建锁被占用而写 PARTIAL 或 BLOCKED。
 """
 REVIEW_CHECKLIST = (
     "①失败不能当成功：异常被吞、超时、空结果或未加载完时，是否仍记成功或阻止了重试？"
@@ -54,6 +56,14 @@ PLAN_BOUNDARIES = (
     "在场景列开头写 [关键]。它们被跳过时不算自测通过。"
     "准备、构建、单测、授权条件放在表外，后续修订不可将旧编号换成另一场景。"
     "涉及表结构变更时列明测试库前置条件，批准方案不授权执行 SQL。"
+    "PDA 真机场景只列 DT40，不为 DT50 单列检查点。改动只针对 DT50 时才列 DT50。"
+)
+
+
+PDA_DEVICE_RULE = (
+    "PDA 真机验收以 DT40（低配小屏）为准，DT40 通过即可，不必再测 DT50。"
+    "清单里已有的同场景 DT50 项，在 DT40 通过后设 `skip`，note 写「明确排除：DT40 已覆盖」。"
+    "DT40 未通过或未连接时不能这样跳过，也不能用 DT50 代替。改动只针对 DT50 时仍须测 DT50。"
 )
 
 
@@ -737,7 +747,7 @@ def build_mr_triage_prompt(
 ## 待核实的 MR 评审意见清单（编号与群内列表一致，方括号内为 note_id）
 {comments_text}
 {note_block}
-
+{case_text((task.get("extra_context") or {}).get("validation_cases") or [])}
 ## 输出格式要求
 请使用简洁中文 Markdown，严格包含以下三节：
 
@@ -761,11 +771,16 @@ def build_mr_triage_prompt(
       "summary": "一句话核心结论（不超过 100 字）",
       "duplicate_of": "",
       "reply_draft": "可直接发给 GitLab MR 审核人的礼貌回复草稿（wontfix 必填；fix/partial_ask 可给修复后回复模板；ask_product 可留空或写待确认说明）",
-      "product_question": "当 decision 为 ask_product 或 partial_ask 时，给产品同事的大白话确认问题（不带代码类名和行号）；其余填空字符串"
+      "product_question": "当 decision 为 ask_product 或 partial_ask 时，给产品同事的大白话确认问题（不带代码类名和行号）；其余填空字符串",
+      "retest": ["2.1", "3.4"]
     }}
   ]
 }}
 ```
+`retest` 填按这条意见改完后要复测的验收编号，只能取自上面的验收清单：
+- 从改动点往调用方查，列出结果可能变化的场景和直接相关的反例。不要因为代码涉及库存、事务就全选。
+- 只删测试、改注释等不影响业务行为的填 `[]`。
+- 没有验收清单，或影响公共逻辑、说不清范围时填 `"ALL"`，会完整回归。
 """
 
 
@@ -909,6 +924,8 @@ def build_retest_context(task: dict, *, resume: bool) -> str:
         f"本轮反馈：{policy.get('target', '')}\n本轮变更文件：{', '.join(policy.get('files', []))[:2400]}\n"
         + case_text(cases)
         + ("页面改动须另做一次主流程冒烟。" if policy.get("scope") == "ui" else "")
+        + ("范围由用户确认，不要只因涉及高风险逻辑就扩大到全部。本轮反馈的每个修复点都要实测，没有对应编号的追加新场景。"
+           if policy.get("scope") == "manual" else "")
         + ("按既有编号逐项 set，不得重新 init、换题、遗漏，准备项使用 0.x。"
            "新发现风险用未占用编号 set 并传 --title 和 --scenario，在报告注明新增。"
            if cases else "")
@@ -962,7 +979,7 @@ def build_selftest_prompt(
 {ext_guard.strip()}
 4. 自测完成后：**保留本地服务继续运行**、**保留自测数据痕迹不清理**（仅还原临时修改的存量基础商品字段并记录原值），方便用户亲自复核。
 5. **改动页面必截 + 绿框与左上角标高亮改动元素**（核心实证要求）：
-   - 凡涉及 Web 页面或 PDA 界面改动（新增/修改按钮、表格列、筛选框、弹窗提示、文案或页面展示字段变化），**必须打开本次实际改动的测试页面并完成业务操作后截图**，保存到 `{workspace.evidence_dir}/selftest-<序号>-<场景简称>.jpg`（PDA 保存到 `{workspace.evidence_dir}/dt40/`、`dt50/`）；禁止截无关登录页凑数，纯后端无对应界面的改动在报告说明原因即可。
+   - 凡涉及 Web 页面或 PDA 界面改动（新增/修改按钮、表格列、筛选框、弹窗提示、文案或页面展示字段变化），**必须打开本次实际改动的测试页面并完成业务操作后截图**，保存到 `{workspace.evidence_dir}/selftest-<序号>-<场景简称>.jpg`（PDA 保存到 `{workspace.evidence_dir}/dt40/`，测了 DT50 才存 `dt50/`）；禁止截无关登录页凑数，纯后端无对应界面的改动在报告说明原因即可。
    - **截图前必须把页面上本次涉及的改动元素用绿色粗边框圈出来，并在绿框左上角贴绿底白字小角标（如 `✓ 本次改动`）**：
      - **Web 页面标准做法（Playwright + `pshot`）**：
        1) 先用 `~/.codex/skills/playwright/scripts/playwright_cli.sh -s=st eval` 在 `document.body` 挂载高亮浮层（避免被表格 `overflow:hidden` 裁切）：
@@ -990,7 +1007,8 @@ def build_selftest_prompt(
        2) 立即执行压缩截图并落盘到证据目录（`pshot` 默认输出到统一运行目录 `ep-test-data/.runtime/playwright/` 并打印绝对路径，**必须 `cp` 到 `{workspace.evidence_dir}`**）：
           `SHOT="$(pshot -s=st)" && cp "$SHOT" "{workspace.evidence_dir}/selftest-01-main.jpg"`
        3) 截完清理浮层：`playwright_cli.sh -s=st eval "() => document.querySelectorAll('.__mt_hl').forEach(e => e.remove())"`。
-     - **Android PDA 真机标准做法（`test-app-with-adb` 剧本回放 + Pillow 绿框）**：多步扫码/页面回归优先使用 `/home/epean/code/epean/my-skills/test-app-with-adb/SKILL.md` 的 `GenericPdaFlowRunnerTest` + `dt50-pda flow-run`（同进程安全登录 + Toast 瞬时截图，无需每单重编 Java 测试类）；通过 `uiautomator dump` 获取本次改动控件的 `bounds="[x1,y1][x2,y2]"`，调用 `uv run --with pillow python3`（或预装 `Pillow` 的 Python 环境，可用 `fc-list :lang=zh` 取本机中文字体）使用 `PIL.ImageDraw` 在截图 `(x1-3, y1-3, x2+3, y2+3)` 画 `3px` `#16a34a` 绿框，并在左上角画 `#16a34a` 绿底白字角标 `✓ 本次改动` 后存入 `{workspace.evidence_dir}/dt40/` 与 `dt50/`。
+     - **Android PDA 真机标准做法（`test-app-with-adb` 剧本回放 + Pillow 绿框）**：多步扫码/页面回归优先使用 `/home/epean/code/epean/my-skills/test-app-with-adb/SKILL.md` 的 `GenericPdaFlowRunnerTest` + `dt50-pda flow-run`（同进程安全登录 + Toast 瞬时截图，无需每单重编 Java 测试类）；通过 `uiautomator dump` 获取本次改动控件的 `bounds="[x1,y1][x2,y2]"`，调用 `uv run --with pillow python3`（或预装 `Pillow` 的 Python 环境，可用 `fc-list :lang=zh` 取本机中文字体）使用 `PIL.ImageDraw` 在截图 `(x1-3, y1-3, x2+3, y2+3)` 画 `3px` `#16a34a` 绿框，并在左上角画 `#16a34a` 绿底白字角标 `✓ 本次改动` 后存入 `{workspace.evidence_dir}/dt40/`（测了 DT50 才存 `dt50/`）。
+     - {PDA_DEVICE_RULE}
    - 绝不在报告或截图中泄露 token/密码/cookie。
 6. 禁止 `git commit` / `git push` / 建 MR / 写禅道。
 7. **边测边打卡（用户靠它掌握进度，必须执行）**：
@@ -1096,6 +1114,7 @@ def build_selftest_resume_prompt(
    `{progress_cli} set <编号> doing "<当前动作>"`
    `{progress_cli} set <编号> pass "<验证结论>" --evidence selftest-xx.jpg`
 4. **汇总完整自测报告**：待补测项全部完成后，**必须完整重写 `{workspace.selftest_report_path}`**（并在回复中给摘要），覆盖本单全部 {len(items)} 个检查点（合并前序已通过项的结论/证据与本轮补测结果，包含测试环境、逐场景操作+证据、自测数据痕迹清单、未覆盖项及原因；保留数据库自测数据痕迹，自测结束后流水台会自动停止本槽位本地服务以释放构建锁，禁止 commit/push/写禅道，报告写完前进度文件不得残留 `doing` / `investigating`）。
+5. {PDA_DEVICE_RULE}
 
 ## 已完成检查点（共 {len(done_lines)} 项，直接沿用结论与 `{workspace.evidence_dir}` 中已有截图，勿重测）
 {done_block}
@@ -1215,11 +1234,17 @@ def build_review_prompt(
 1. `## 需求覆盖对照`（逐条标 `[已覆盖]` / `[缺失]` / `[偏离]`）
 2. `## 改动范围核对`（核实计划外文件，无关改动标 `[越界-阻断]` 或 `[越界-关注]`）
 3. `## 代码审查问题清单`（按 `[P0 阻断]` / `[P1 高风险]` / `[P2 建议]` 列出，无问题则写“无”）
-报告最后追加一个 `review-verdict` 代码块，只写 JSON，verdict 必须与首行完全一致。
-按实际结论替换下面的 PASS。无法完成审查时写 NEEDS_FIX 并说明阻塞原因。
+返工轮对上轮问题的逐条核对写在 `## 上轮问题核对` 小节，放在上面 3 节之前。
+
+报告最后追加一个 `review-verdict` 代码块，后面不再写任何内容。**流水台只读这个代码块，不读正文**，漏写的问题等于没提。只写合法 JSON，格式如下，内容按实际替换：
 ```review-verdict
-{{"verdict":"PASS"}}
+{{"verdict": "PASS_WITH_NOTES", "issues": [{{"level": "P2", "source": "本次新增", "title": "一句话说清问题和影响", "file": "OrderService.java:120"}}]}}
 ```
+- `verdict`：与首行完全一致。无法完成审查时写 NEEDS_FIX 并在正文说明阻塞原因。
+- `issues`：本轮仍需要人看到的每个问题各一条，与正文清单一一对应。没有问题写 `[]`。已解决的上轮问题不写，仍存在的要写。
+- `level` 只能是 `P0`、`P1`、`P2`、`需求缺失`（需求没做，或做法偏离且未经确认）、`越界`（必须移出本次提交的无关改动）。有 `P0`、`需求缺失` 或 `越界` 时 verdict 必须是 NEEDS_FIX。
+- `source` 只能是 `本次新增`、`历史关联`、`历史无关`、`优化建议`、`已确认`，含义同强约束第 4 条。
+- `title` 用大白话单独成句，不写「见上文」，引用文字用「」不用英文双引号。`file` 没有对应位置时写空字符串。
 """
 
 

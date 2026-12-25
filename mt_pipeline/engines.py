@@ -859,7 +859,7 @@ def _run_mock_stage(
             "- 审查引擎：`mock`\n"
             "- 结论：`PASS`（未发现阻断性缺陷 P0/P1）\n"
             "- 检查项：事务边界、并发锁、SQL 规范、空指针与最小改动均符合要求。\n"
-            '```review-verdict\n{"verdict":"PASS"}\n```\n'
+            '```review-verdict\n{"verdict":"PASS","issues":[]}\n```\n'
         )
         workspace.write_text(workspace.review_report_path, report)
         out = "[mock] 独立审查通过"

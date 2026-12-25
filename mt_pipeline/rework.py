@@ -74,6 +74,22 @@ def selected_cases(task: dict) -> list[dict]:
     return [c for c in cases if c["id"] in subset] if subset else cases
 
 
+def suggest_retest(comments: list[dict], task: dict) -> list[str]:
+    """按只读核实给出的编号汇总本批 MR 意见要复测的场景，另加主流程和上次失败项。
+
+    任何一条没核实、写 ALL 或编号不存在都算说不清，返回空表示不缩小范围。
+    """
+    extra = task.get("extra_context") or {}
+    known = [c["id"] for c in extra.get("validation_cases") or []]
+    picked = {"1.1", *((extra.get("selftest_gate") or {}).get("failed_ids") or [])}
+    for comment in comments:
+        ids = (comment.get("triage") or {}).get("retest")
+        if not isinstance(ids, list) or not set(ids) <= set(known):
+            return []
+        picked.update(ids)
+    return [i for i in known if i in picked] if comments else []
+
+
 def case_text(cases: list[dict]) -> str:
     if not cases:
         return ""

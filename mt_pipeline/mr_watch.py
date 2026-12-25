@@ -26,6 +26,7 @@ from mt_pipeline.db import Database
 from mt_pipeline.mr_deliver import _build_deliver_env
 from mt_pipeline.multi_repo import get_task_bound_repos
 from mt_pipeline.repo_pool import RepoPoolManager
+from mt_pipeline.rework import suggest_retest
 
 
 class MrWatchError(RuntimeError):
@@ -589,6 +590,8 @@ def parse_mr_triage_markdown(
                 "duplicate_of": dup_str,
                 "reply_draft": str(item.get("reply_draft") or "").strip()[:1000],
                 "product_question": str(item.get("product_question") or "").strip()[:600],
+                # 列表是要复测的验收编号，空列表表示不影响业务行为，None 表示说不清
+                "retest": [str(i).strip() for i in item["retest"]] if isinstance(item.get("retest"), list) else None,
             }
         if matched_any:
             return result
@@ -1509,8 +1512,12 @@ class MrReviewPoller:
         fresh_session: bool = True,
         override_escalation: bool = False,
         watch_override: Optional[Dict[str, Any]] = None,
+        retest_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """把选中的（或全部）待处理 MR 评论一次性打包触发修复（受 retries / escalateAfter 保护）。"""
+        """把选中的（或全部）待处理 MR 评论一次性打包触发修复（受 retries / escalateAfter 保护）。
+
+        retest_ids 不传时采用只读核实建议的复测场景，传空列表则由系统按实际改动判断。
+        """
         task = self.db.get_task(task_id)
         if not task:
             raise MrWatchError(f"任务 #{task_id} 不存在")
@@ -1547,6 +1554,8 @@ class MrReviewPoller:
                 remaining.append(c)
         if not chosen:
             raise MrWatchError("未匹配到指定的评审评论")
+        if retest_ids is None:
+            retest_ids = suggest_retest(chosen, task)
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         next_round = int(watch.get("fix_rounds") or 0) + 1
@@ -1573,9 +1582,11 @@ class MrReviewPoller:
             note_ids=[int(c["note_id"]) for c in chosen],
             extra_note=extra_note,
             fresh_session=fresh_session,
+            retest_ids=retest_ids,
         )
         return {
             "ok": True,
+            "retest_ids": retest_ids,
             "consumed_count": len(chosen),
             "remaining_count": len(remaining),
             "fix_rounds": watch["fix_rounds"],

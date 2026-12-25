@@ -357,6 +357,10 @@ class MrWatchFixRequest(BaseModel):
         default=None,
         description="可选：本轮 MR 评审修复使用的自测模式（不传沿用任务当前模式）",
     )
+    retest_ids: Optional[List[str]] = Field(
+        default=None,
+        description="可选：本轮复测的验收编号。不传采用只读核实的建议，传空列表由系统按实际改动判断",
+    )
 
 
 class MrWatchToggleRequest(BaseModel):

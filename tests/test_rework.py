@@ -89,6 +89,33 @@ def test_review_sources(issue, blocks):
     assert parse_review_verdict("PASS_WITH_NOTES\n" + issue).needs_decision is blocks
 
 
+def test_review_recap_before_sections_is_not_this_round():
+    recap = """> **上轮问题核对**
+> - `[P1 高风险]` 旧页面误删新箱：**已解决**
+> - 上轮第 7 条 `[偏离]`：**已解决**
+> **本轮结论**：未发现 `[P0 阻断]` 或 `[P1 高风险]` 缺陷
+"""
+    sections = """## 需求覆盖对照
+- `[已覆盖]` 改量拦截
+## 改动范围核对
+无
+## 代码审查问题清单
+### [P0 阻断]
+{p0}
+### [P2 建议]
+1. 清理临时单测
+"""
+    passed = parse_review_verdict(f"PASS_WITH_NOTES\n{recap}{sections.format(p0='无')}")
+    assert (passed.verdict, passed.needs_decision) == ("PASS_WITH_NOTES", False)
+    assert passed.issues == ["[P2] 清理临时单测"]
+    # 小节内的真实问题、报告自己的 NEEDS_FIX、缺少问题清单的报告都不能放行
+    assert parse_review_verdict(f"PASS_WITH_NOTES\n{recap}{sections.format(p0='1. 丢失更新')}").p0_count == 1
+    missing = sections.format(p0="无").replace("[已覆盖]", "[缺失]")
+    assert parse_review_verdict(f"PASS_WITH_NOTES\n{recap}{missing}").needs_decision
+    assert parse_review_verdict(f"NEEDS_FIX\n{recap}{sections.format(p0='无')}").needs_decision
+    assert parse_review_verdict("PASS_WITH_NOTES\n- [P0 阻断] 丢失更新").needs_decision
+
+
 @pytest.fixture
 def repo(tmp_path):
     subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)

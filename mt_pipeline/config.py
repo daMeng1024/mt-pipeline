@@ -159,6 +159,7 @@ class GitConfig(BaseModel):
             ".codex-run/",
             ".gradle/",
             ".idea/",
+            ".openidea/",
         ]
     )
 

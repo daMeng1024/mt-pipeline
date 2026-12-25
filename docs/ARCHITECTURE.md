@@ -140,7 +140,9 @@ flowchart LR
   提意见改代码时可以人工指定复测编号（`scope=manual`），优先于系统判断，但须包含上次失败的场景。
 - 编码自查与独立审查共用 `prompts.py` 的 `REVIEW_CHECKLIST`，要求首轮一次列全问题。P2 是否返工由人工勾选决定。
   审查差异上限为 6 万字符，多仓先满足改动小的仓库。未完整展示的文件会逐个列出，要求审查时用只读工具查看。
-- 独立审查报告首行声明结论，末尾 `review-verdict` 代码块写入相同结论的 JSON。旧报告仍识别明确结论。
+- 独立审查报告首行声明结论，末尾 `review-verdict` 代码块写 JSON，含相同的 `verdict` 和问题清单 `issues`。程序只读该代码块，正文供人阅读。
+  每条问题含 `level`、`source`、`title`、`file`。P0、需求缺失、越界或历史关联均停在审查决策，与 AI 给的结论无关。
+  新报告缺少清单或格式无效时暂停，不扫描正文补猜。没有 `issues` 的旧报告才按正文标签识别。
   结论缺失、冲突、结构损坏或存在硬性阻断时，复用 `WAIT_REVIEW_DECISION` 等待人工处理。
   先复核上轮问题，再审查本轮差异。直接影响本次流程的 `[历史关联]` 需人工决策。无关历史问题和优化建议仅记录。
   人工接受的意见保留在 `extra_context.review_acceptances`，重新提出时必须说明新增证据。
@@ -211,6 +213,7 @@ sequenceDiagram
 | `mt_pipeline/config.py` | YAML 配置模型（`projects` 契约、`engines`、`pipeline`、`dingtalk_control`、`product_qa`、`mr_watch`、`quotas`、`repo_pool`） |
 | `mt_pipeline/prompts.py` | 各阶段提示词模板（防失忆历史注入、项目契约注入、审查需求覆盖对照、跨阶段 Fresh Context 修复包） |
 | `mt_pipeline/repo_pool.py` | 独立克隆仓库池管理、空闲干净槽位分配、多项目原子锁仓与回滚、忽略工具文件列表、分支创建与脏仓保护 |
+| `mt_pipeline/local_tests.py` | 识别只供本地自测的新增测试文件，供交付勾选、接口校验、钉钉交付和 MR 草稿共用。依据是类注释写明临时、探针命名，以及 trade_cloud `AGENTS.md` 测试提交准入中可由程序确定的几条。既有测试的修改不受影响。正式交付在 `git add` 前把它们备份到任务目录 `local-tests/` 再从仓库清理，仍被引用时退回闸门 B |
 | `mt_pipeline/multi_repo.py` | 只读阶段免独占锁参考仓解析、禅道题面与 `plan.md`（`TARGET_PROJECTS`）自动项目识别、跨多仓库绑定（`target_projects` / `bound_repos`）、多仓文件勾选键编码与合并 1 条禅道备注组装 |
 | `mt_pipeline/workspace.py` | 任务产物目录（`docs/`、`sql/pending/`、`evidence/`、`handoff/`）初始化、11 份阶段报告顶部确定性注入 `> 更新时间` 与快照读取 |
 | `mt_pipeline/requirement_sync.py`、`web/static/requirement-sync.js` | 首版方案建立基准。后续比较去掉更新时间的方案正文和批准补充要求，Web 与钉钉批准共用同一检查。旧单没有历史版本时，单轮视为初版，多轮提示补同步。手动同步复用任务锁，保留阶段和审批状态。同步复用只读 clarify 引擎，检查解读正文及 Mermaid 流程图块，失败恢复原文并允许重试。方案和解读的差异、触发方式及结果写入 `task_events`，由 `GET /api/tasks/{id}/requirement-sync/history` 按需读取。 |
@@ -248,7 +251,7 @@ sequenceDiagram
 | `mt_pipeline/cron_ai.py` | 定时任务单条 AI 助手：分析给建议（只读引擎 `cron_admin.ai`）→ 用户编辑计划与可改文件清单 → 后台执行（`cron_admin.ai_exec`，claude 工具白名单：只编辑已有文件 + 语法检查类命令）→ 校验 crontab 工作副本并经 `CronAdmin.apply` 安装 → 脚本/crontab diff、计划外变动提示、一键回滚；同一时间只允许一个执行任务；`/api/cron/ai*` 路由 |
 | `mt_pipeline/memory_web.py` | 本地记忆库看板页签（`memory_web.enabled` 控制显隐与路由挂载）：按需拉起本机 `mem web` 子进程并同源反代（`/api/memory/*`，自动改写 API 前缀与亮色嵌入样式，0 AI 额度），只读检测 Claude / AGY / Codex 记忆开关与 Hook 状态 |
 | `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「任务工作台 / Master 上线 / 流程图 / 定时任务 / 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；11 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
-| `web/static/pick-list.js` | 审查意见和复测场景的逐条勾选清单，供审查决策区和「提意见改代码」弹窗使用 |
+| `web/static/pick-list.js` | 审查意见和复测场景的逐条勾选清单，供审查决策区、「提意见改代码」弹窗和 MR 合并修复使用。MR 复测场景的预选规则与 `rework.suggest_retest` 一致 |
 | `web/static/workbench.js` | 前台提交通过原生模态对话框防止重复操作，响应、异常或等待超时后解锁。后台读请求与启动时的额度同步不锁屏。提供刷新按钮反馈、详情加载占位、失败重试和窄屏队列切换 |
 | `web/static/release.js` | 任务工作台「11.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听状态、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转。工单只显示一行状态，处理入口在 `odc.js` |
 | `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |

@@ -33,6 +33,15 @@ function resetPickList(id) {
   delete pickLists[id];
 }
 
+/** 与后端 suggest_retest 同一规则：有一条意见说不清要复测什么，就不预选。 */
+function suggestedRetestIds(comments, cases, failedIds = []) {
+  const known = cases.map(c => c.id);
+  const lists = comments.map(c => c.triage?.retest);
+  if (!lists.length || !lists.every(ids => Array.isArray(ids) && ids.every(i => known.includes(i)))) return [];
+  const picked = new Set(['1.1', ...failedIds, ...lists.flat()]);
+  return known.filter(i => picked.has(i));
+}
+
 /** 全选时不加限定语，避免把报告里未被识别成条目的问题排除掉。 */
 function pickedIssueText(id) {
   const items = pickLists[id]?.items || [];

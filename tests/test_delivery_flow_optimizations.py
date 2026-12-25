@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List
@@ -32,6 +33,7 @@ from mt_pipeline.gates import (
     evaluate_proof_of_work,
     extract_mentioned_files,
     parse_review_verdict,
+    query_build_queue_status,
     stop_task_local_services,
 )
 from mt_pipeline.models import TaskStatus
@@ -322,6 +324,90 @@ def test_stop_task_local_services_strictly_isolates_by_repo_path_and_selftest_cl
 
     assert "task-18972" in stop_log.read_text(encoding="utf-8")
     assert any(e["event_type"] == "SELFTEST_SERVICES_STOPPED" for e in db.list_events(task["id"]))
+
+
+def _fake_service_env(tmp_path: Path, repo: Path, other: Path) -> tuple[Path, Path, Path]:
+    """仿真停止脚本和协调器：状态文件归属不符就拒绝停止，停掉后协调器输出空闲文本。"""
+    held = tmp_path / "held.json"
+    held.write_text(json.dumps({"mode": "run", "reservations": [
+        {"workdir": str(repo), "units": ["trade-task-bug-1-lms.service"]}]}), encoding="utf-8")
+    queue = tmp_path / "build-queue.sh"
+    queue.write_text(f'if [ -f {held} ]; then cat {held}; else echo "build-queue: idle"; fi\n', encoding="utf-8")
+    stop = tmp_path / "trade-cloud-local.sh"
+    stop.write_text(
+        'state="$TRADE_LOG_ROOT/task-$5/wsl-runtime-state.env"\n'
+        'grep -qx "TRADE_ROOT=$3" "$state" || { echo "runtime state belongs to another worktree" >&2; exit 1; }\n'
+        f'rm -f {held} "$state"; echo TRADE_CLOUD_STOPPED\n', encoding="utf-8")
+    log_root = tmp_path / "trade-logs"
+    stale = log_root / "task-bug-1" / "wsl-runtime-state.env"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(f"TRADE_ROOT={other}\nTASK_ID=bug-1\n", encoding="utf-8")
+    return stop, queue, log_root
+
+
+@pytest.mark.parametrize("custom_dir", ["below", "elsewhere", ""])
+def test_selftest_cleanup_finds_custom_log_dir_or_reports_unstopped_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, custom_dir: str
+) -> None:
+    repo, other = tmp_path / "trade_cloud2", tmp_path / "trade_cloud3"
+    _init_git_repo(repo)
+    _init_git_repo(other)
+    stop, queue, log_root = _fake_service_env(tmp_path, repo, other)
+    stale = log_root / "task-bug-1" / "wsl-runtime-state.env"
+    if custom_dir:  # 自测换了日志目录，默认目录里只剩别的仓库的同名旧状态
+        root = log_root / "selftest-1224" if custom_dir == "below" else tmp_path / "st-logs"
+        state = root / "task-bug-1" / "wsl-runtime-state.env"
+        state.parent.mkdir(parents=True)
+        state.write_text(f"TRADE_ROOT={repo}\nTASK_ID=bug-1\n", encoding="utf-8")
+    if custom_dir == "elsewhere":  # 不在默认目录下，只能从运行中的进程反查
+        with (state.parent / "lms.log").open("w") as log:
+            service = subprocess.Popen(["sleep", "60"], stdout=log)
+        request.addfinalizer(lambda: (service.kill(), service.wait()))
+        held = tmp_path / "held.json"
+        held.write_text(json.dumps({**json.loads(held.read_text()), "active_units": [
+            {"unit": "trade-task-bug-1-lms.service", "task_id": "bug-1", "pid": service.pid}]}))
+    cfg, db, runner, _ws, task = _make_runner_env(tmp_path, repo)
+    cfg.paths.trade_cloud_local_script = str(stop)
+    cfg.paths.build_queue_script = str(queue)
+    monkeypatch.setenv("TRADE_LOG_ROOT", str(log_root))
+    sent: list[str] = []
+    monkeypatch.setattr(runner, "_notify", lambda _tid, text: sent.append(text))
+    monkeypatch.setattr(runner_mod, "run_engine", lambda *a, **kw: EngineResult(
+        exit_code=124, output_text="", command_display="x", log_path=str(tmp_path / "st.log"), error_summary="超时"))
+    with pytest.raises(RuntimeError):
+        runner._stage_selftest(task["id"])
+
+    events = {e["event_type"]: e["message"] for e in db.list_events(task["id"])}
+    warned = [t for t in sent if "本地服务未停止" in t]
+    assert stale.exists()  # 别的仓库的状态文件始终不动
+    if custom_dir:
+        assert "SELFTEST_SERVICES_STOPPED" in events and "SELFTEST_SERVICES_STOP_WARN" not in events
+        assert warned == [] and query_build_queue_status(cfg) == {"mode": "idle"}
+    else:
+        assert "SELFTEST_SERVICES_STOPPED" not in events and len(warned) == 1
+        assert "bug-1" in events["SELFTEST_SERVICES_STOP_WARN"]
+        assert "another worktree" in events["SELFTEST_SERVICES_STOP_WARN"]
+
+
+def test_every_coding_round_is_told_not_to_compile_or_block_on_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _cfg, _db, runner, ws, task = _make_runner_env(tmp_path, repo)
+    ws.write_text(ws.plan_path, "# 方案\n")
+    prompts: list[str] = []
+
+    def fake_engine(*args: Any, **kwargs: Any) -> EngineResult:
+        prompts.append(kwargs["prompt"])
+        return EngineResult(exit_code=0, output_text="已改完\nIMPL_STATUS: COMPLETE\nTEST_DATA_DELTA: NONE",
+                            command_display="x", log_path=str(tmp_path / "i.log"))
+
+    monkeypatch.setattr(runner_mod, "run_engine", fake_engine)
+    runner._stage_implement(task["id"], resume_prompt="按 MR 评审意见修复", skip_branch_prepare=True)
+    assert "按 MR 评审意见修复" in prompts[0]
+    assert "编译和单测由流水台在本阶段结束后统一执行" in prompts[0]
+    assert "构建锁被占用而写 PARTIAL 或 BLOCKED" in prompts[0]
 
 
 def test_build_test_waits_for_run_lock_release_without_consuming_autofix(

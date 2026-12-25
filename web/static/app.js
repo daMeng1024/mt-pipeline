@@ -1981,16 +1981,18 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const showGateB = t.status === 'WAIT_MR_APPROVAL' || (t.status === 'FAILED' && t.current_stage === 'deliver');
     const suggested = new Set(draft.suggested_files || []);
     const isMultiRepoFiles = boundRepos.length > 1 || files.some(f => String(f.path || '').includes('::'));
+    // 本地临时测试只展示不能勾选，后端同样拒绝提交，正式交付时备份并清理
+    const fileRow = f => `
+      <label class="file-row" ${f.lock_reason ? 'style="opacity:.6;cursor:not-allowed;"' : ''}>
+        <input type="checkbox" class="mr-file-cb" value="${esc(f.path)}" ${f.lock_reason ? 'disabled' : suggested.size === 0 || suggested.has(f.path) ? 'checked' : ''} />
+        <span style="color:var(--primary);min-width:24px;">${esc(f.status)}</span>
+        <span>${esc(f.rel_path || f.path)}${f.lock_reason ? ` <strong>不提交，交付时自动清理 · ${esc(f.lock_reason)}</strong>` : ''}</span>
+      </label>
+    `;
     let fileChecks = '<div class="hint">当前仓库没有未提交变更文件</div>';
     if (files.length) {
       if (!isMultiRepoFiles) {
-        fileChecks = files.map(f => `
-          <label class="file-row">
-            <input type="checkbox" class="mr-file-cb" value="${esc(f.path)}" ${suggested.size === 0 || suggested.has(f.path) ? 'checked' : ''} />
-            <span style="color:var(--primary);min-width:24px;">${esc(f.status)}</span>
-            <span>${esc(f.rel_path || f.path)}</span>
-          </label>
-        `).join('');
+        fileChecks = files.map(fileRow).join('');
       } else {
         const bySlot = new Map();
         for (const f of files) {
@@ -2003,13 +2005,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
             <div style="font-size:12px;font-weight:600;color:var(--primary);padding:3px 4px;border-bottom:1px dashed var(--border);margin-bottom:4px;">
               📦 ${esc(grpTitle)}（${grpFiles.length} 个文件）
             </div>
-            ${grpFiles.map(f => `
-              <label class="file-row">
-                <input type="checkbox" class="mr-file-cb" value="${esc(f.path)}" ${suggested.size === 0 || suggested.has(f.path) ? 'checked' : ''} />
-                <span style="color:var(--primary);min-width:24px;">${esc(f.status)}</span>
-                <span>${esc(f.rel_path || f.path)}</span>
-              </label>
-            `).join('')}
+            ${grpFiles.map(fileRow).join('')}
           </div>
         `).join('');
       }
@@ -4897,10 +4893,13 @@ async function triggerMrWatchFix(taskId) {
   const fresh_session = document.getElementById('chkMrWatchFresh') ? !!document.getElementById('chkMrWatchFresh').checked : true;
   const override_escalation = !!document.getElementById('chkMrWatchOverride')?.checked;
   const selftest_mode = document.getElementById('selMrWatchSelftestMode')?.value || undefined;
+  const cases = state.selectedDetail?.task?.extra_context?.validation_cases || [];
+  const retest_ids = selftest_mode === 'auto_local'
+    ? pickedIndexes(mrRetestListId(taskId, note_ids)).map(i => cases[i].id) : [];
   try {
     const res = await api(`/api/tasks/${taskId}/mr-watch/fix`, {
       method: 'POST',
-      body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation, selftest_mode }),
+      body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation, selftest_mode, retest_ids }),
     });
     clearSlot('mrWatchFix');
     note_ids.forEach(nid => { delete state.mrCheckedNotes[nid]; });
@@ -4963,6 +4962,29 @@ function isMrReplyResolve(c) {
 
 function toggleMrCommentCheck(noteId, checked) {
   state.mrCheckedNotes[noteId] = Boolean(checked);
+  const box = document.getElementById('mrWatchRetest');
+  if (box) box.innerHTML = mrRetestHtml(state.selectedDetail?.task, state.selectedDetail?.mr_watch);
+}
+
+/** 勾选的评论变了就换一份清单，按新的核实结论重新预选。 */
+function mrRetestListId(taskId, noteIds) {
+  return `mr-retest-${taskId}-${[...noteIds].sort((a, b) => a - b).join('_')}`;
+}
+
+function mrRetestHtml(t, mw) {
+  const cases = t?.extra_context?.validation_cases || [];
+  const chosen = (mw?.pending_comments || []).filter(isMrCommentChecked);
+  const ids = suggestedRetestIds(chosen, cases, t?.extra_context?.selftest_gate?.failed_ids);
+  return pickListHtml(
+    mrRetestListId(t?.id, chosen.map(c => c.note_id)),
+    cases.map(c => `${c.id} ${c.scenario} ${c.title}`),
+    {
+      title: ids.length
+        ? `本轮复测场景，已按核实结论选好 ${ids.length} 个，可增减`
+        : '本轮复测场景，核实结论没有给出范围，不勾选会完整回归',
+      checked: text => ids.includes(text.split(' ')[0]),
+    },
+  );
 }
 
 function selectMrCommentsPreset(mode) {
@@ -5622,6 +5644,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
           </label>
           ${mw?.escalated ? `<label class="check-row" style="color:var(--danger);"><input type="checkbox" id="chkMrWatchOverride" /> 人工确认解除熔断再修一轮</label>` : ''}
         </div>
+        <div id="mrWatchRetest">${mrRetestHtml(t, mw)}</div>
         <div class="row" style="flex-wrap:wrap;gap:8px;">
           <button class="secondary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchTriage(${t.id})">🔍 AI 只读核实选中评论（不改代码）</button>
           <button class="primary" ${t.is_running ? 'disabled' : ''} onclick="triggerMrWatchFix(${t.id})">🔧 合并修复选中评论（修完停在闸门 B，绝不自动 push）</button>

@@ -517,6 +517,9 @@ def test_retry_implement_after_build_test_failure_auto_attaches_build_error_tail
     assert err_line in seen_calls[1][1]
 
 
+REVIEW_PASS = 'PASS\n# 代码没有新增问题\n```review-verdict\n{"verdict":"PASS","issues":[]}\n```'
+
+
 @pytest.fixture
 def rework_runner(tmp_path, monkeypatch):
     db, runner, ws, task = _make_runner(tmp_path, tmp_path / "repo")
@@ -662,7 +665,7 @@ def test_business_failure_gets_one_readonly_review_then_requires_retest(rework_r
         assert stage == "review" and cfg.readonly
         if status == "fail":
             assert "3.4 不能删除重装结果" in kw["prompt"]
-        return _mock_result("PASS\n# 代码没有新增问题")
+        return _mock_result(REVIEW_PASS)
 
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     runner.retry_from_stage(tid, stage="selftest", sync=True)
@@ -776,7 +779,7 @@ def test_skipped_key_case_waits_for_human_then_is_not_asked_again(rework_runner,
             set_item(ws.selftest_progress_path, "2.1", "skip", "未授权外部 API")
             set_item(ws.selftest_progress_path, "3.1", "pass")
             return _mock_result("主流程 traceUUID=mock-test")
-        return _mock_result("PASS\n# 代码没有新增问题")
+        return _mock_result(REVIEW_PASS)
 
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     runner.retry_from_stage(tid, stage="selftest", sync=True)
@@ -820,7 +823,7 @@ def test_manual_retest_scope_overrides_system_decision(rework_runner, monkeypatc
             for key in ids:
                 set_item(ws.selftest_progress_path, key, "pass")
             return _mock_result("复测通过 traceUUID=mock-test")
-        return _mock_result("PASS\n# 代码没有新增问题")
+        return _mock_result(REVIEW_PASS)
 
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     runner.submit_code_feedback(tid, feedback="修正推送字段", retest_ids=["2.1"], sync=True)
@@ -845,7 +848,7 @@ def test_review_prompt_stays_within_argument_limit(rework_runner, monkeypatch):
 
     def engine(cfg, **kw):
         seen.append(kw["prompt"])
-        return _mock_result("PASS\n# 代码没有新增问题")
+        return _mock_result(REVIEW_PASS)
 
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     monkeypatch.setattr(runner, "_stage_draft_mr", lambda tid: None)

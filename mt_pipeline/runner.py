@@ -49,6 +49,7 @@ from mt_pipeline.mr_deliver import (
     execute_multi_repo_mr_deliver,
     run_mr_dry_run,
 )
+from mt_pipeline.local_tests import clean_local_tests
 from mt_pipeline.multi_repo import (
     collect_task_changed_files,
     format_task_repos_display,
@@ -894,6 +895,7 @@ class PipelineRunner:
         note_ids: List[int],
         extra_note: str = "",
         fresh_session: bool = True,
+        retest_ids: Optional[List[str]] = None,
         sync: bool = False,
     ) -> None:
         """按 GitLab MR 评审意见启动定点修复（默认 Fresh Context，修完停在闸门 B，绝不自动 push）。"""
@@ -904,6 +906,7 @@ class PipelineRunner:
                 note_ids=note_ids,
                 extra_note=extra_note,
                 fresh_session=fresh_session,
+                retest_ids=retest_ids,
             )
         else:
             self._spawn(
@@ -913,6 +916,7 @@ class PipelineRunner:
                 note_ids=note_ids,
                 extra_note=extra_note,
                 fresh_session=fresh_session,
+                retest_ids=retest_ids,
             )
 
     def retry_from_stage(
@@ -1512,6 +1516,12 @@ class PipelineRunner:
             )
             self._publish_state(task_id)
 
+            latest = self.db.get_task(task_id) or task
+            pending = ((latest.get("extra_context") or {}).get("mr_watch") or {}).get("pending_comments") or []
+            retest = rework.suggest_retest(
+                [c for c in pending if (c.get("triage") or {}).get("decision") != "wontfix"], latest)
+            retest_hint = (f"🧪 合并修复后只复测 {'、'.join(retest)}，要增减请到控制台勾选\n" if retest
+                           else "🧪 影响范围没有说清，合并修复后会完整回归，可到控制台勾选要复测的场景\n")
             clean_triage = strip_triage_json_block(triage_md) or triage_md
             preview = clean_triage[:2200]
             if len(clean_triage) > 2200:
@@ -1522,6 +1532,7 @@ class PipelineRunner:
                 f"已核实 {len(note_ids)} 条评审意见（未修改代码）{triage_stats_hint}：\n\n"
                 f"{preview}\n\n"
                 f"👉 可前往控制台一键给「不改项」回复并 Resolve、把「需问产品项」发钉钉确认，口径齐后一次性合并修复；或直接引用回复要改的序号\n"
+                f"{retest_hint}"
                 f"📄 完整核实报告阅读页：{self._doc_url(task_id, 'mr_triage')}\n"
                 f"控制台：{self._task_url(task_id)}",
             )
@@ -1546,6 +1557,7 @@ class PipelineRunner:
         note_ids: List[int],
         extra_note: str = "",
         fresh_session: bool = True,
+        retest_ids: Optional[List[str]] = None,
     ) -> None:
         try:
             task = self.db.get_task(task_id)
@@ -1604,6 +1616,7 @@ class PipelineRunner:
                 skip_branch_prepare=True,
                 retry_reason_label=f"GitLab MR 评审意见修复（{len(note_ids)} 条）",
                 retest_target=f"{extra_note}\n{product_answers}\n{comments_text}",
+                retest_ids=retest_ids,
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -3831,6 +3844,7 @@ class PipelineRunner:
                     selftest_gate=pending,
                     validation_cases=rework.append_cases(extra.get("validation_cases") or [], progress),
                 ))
+            stop_failures: List[str] = []
             try:
                 stopped_svcs: List[str] = []
                 bound_for_stop = get_task_bound_repos(task)
@@ -3842,7 +3856,7 @@ class PipelineRunner:
                 for proj_k, rp_stop in stop_targets:
                     sub_t = {**task, "project": proj_k, "repo_path": str(rp_stop)}
                     for svc in stop_task_local_services(
-                        self.config, task=sub_t, repo_path=rp_stop
+                        self.config, task=sub_t, repo_path=rp_stop, failures=stop_failures
                     ):
                         if svc not in stopped_svcs:
                             stopped_svcs.append(svc)
@@ -3853,10 +3867,13 @@ class PipelineRunner:
                         f"离开自测阶段，已自动停止本槽位受管本地服务并释放 RUN 租约：{', '.join(stopped_svcs)}",
                     )
             except Exception as stop_exc:
-                self.db.add_event(
+                stop_failures.append(str(stop_exc)[:200])
+            if stop_failures:
+                stop_warn = f"自测结束后本地服务没有停掉，后续编译会被挡住，请手动停止：{'；'.join(stop_failures)[:500]}"
+                self.db.add_event(task_id, "SELFTEST_SERVICES_STOP_WARN", stop_warn)
+                self._notify(
                     task_id,
-                    "SELFTEST_SERVICES_STOP_WARN",
-                    f"自动停止本槽位本地服务出现异常（请留意构建锁状态）: {str(stop_exc)[:200]}",
+                    f"【本地服务未停止】#{task['zentao_id']} {task['title']}\n{stop_warn}\n控制台：{self._task_url(task_id)}",
                 )
         after_mtime = (
             ws.selftest_report_path.stat().st_mtime_ns
@@ -4006,7 +4023,7 @@ class PipelineRunner:
                 "检测到只读审查阶段工作区文件列表发生变化，请核实",
             )
 
-        verdict = parse_review_verdict(review_md)
+        verdict = parse_review_verdict(review_md, require_issues=True)
         if gate.get("status") == "fail":
             verdict.verdict = "NEEDS_FIX"
             verdict.needs_decision = True
@@ -4143,9 +4160,11 @@ class PipelineRunner:
                 f"进闸门 B 前自动清理了 {len(ws_fixed_all)} 个改动文件的新增行尾空白/末尾多余空行：{', '.join(ws_fixed_all[:5])}",
                 {"files": ws_fixed_all},
             )
-        changed_files = collect_task_changed_files(
-            task, self.config.git.ignored_untracked
-        )
+        # 本地临时测试只在页面展示，不进草稿和建议提交清单
+        changed_files = [
+            f for f in collect_task_changed_files(task, self.config.git.ignored_untracked)
+            if not f.get("lock_reason")
+        ]
         ws_err = "\n".join(ws_err_parts).strip()
         dry_run_out = "\n\n".join(dry_run_parts).strip()
         if ws_rc != 0 and ws_err:
@@ -4303,6 +4322,27 @@ class PipelineRunner:
             ws.mr_draft_md_path, f"{task['zentao_id']}-mr-draft.md"
         )
 
+    def _clean_local_tests(self, task: Dict[str, Any], ws: TaskWorkspace, files: List[str]) -> None:
+        """提交前清理本次交付仓库里的本地临时测试，备份留在任务目录。"""
+        changed = collect_task_changed_files(task, self.config.git.ignored_untracked)
+        slots = {f["repo_slot"] for f in changed if f["path"] in files}
+        by_repo: Dict[str, List[str]] = {}
+        for f in changed:
+            if f.get("lock_reason") and f["repo_slot"] in slots:
+                by_repo.setdefault(f["repo_slot"], []).append(f["rel_path"])
+        paths = {b["repo_slot"]: b["repo_path"] for b in get_task_bound_repos(task)}
+        root = ws.dir / "local-tests" / time.strftime("%Y%m%d-%H%M%S")
+        for slot, rels in by_repo.items():
+            try:
+                clean_local_tests(paths[slot], rels, root / slot)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise DeliverError(f"清理本地临时测试失败，尚未提交：{exc}") from exc
+            self.db.add_event(
+                task["id"], "LOCAL_TESTS_CLEANED",
+                f"交付前已从 {slot} 清理 {len(rels)} 个本地临时测试，备份在 {root / slot}",
+                {"files": rels},
+            )
+
     def _run_deliver(
         self,
         task_id: int,
@@ -4333,6 +4373,8 @@ class PipelineRunner:
             engine="mr-create.sh",
         )
         try:
+            if not dry_run_only:
+                self._clean_local_tests(task, ws, files)
             commits_by_slot = {} if len(get_task_bound_repos(task)) > 1 else None
             rc, cmd_display, output = execute_multi_repo_mr_deliver(
                 self.config,

@@ -2050,6 +2050,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         return {"ok": True, "images": valid_imgs}
 
+    def _check_retest_ids(task: Dict[str, Any], ids: List[str]) -> None:
+        extra = task.get("extra_context") or {}
+        if unknown := set(ids) - {c["id"] for c in extra.get("validation_cases") or []}:
+            raise HTTPException(status_code=400, detail=f"验收编号不存在：{'、'.join(sorted(unknown))}")
+        failed = set((extra.get("selftest_gate") or {}).get("failed_ids") or [])
+        if ids and (left := failed - set(ids)):
+            raise HTTPException(status_code=400, detail=f"上次失败的场景必须一并复测：{'、'.join(sorted(left))}")
+
     # ---------- 编码后人工提意见改代码（含 7.审查通过 / 8.闸门B / 9.已交付槽位续接） ----------
     @app.post("/api/tasks/{task_id}/code-feedback")
     def submit_code_feedback(task_id: int, req: CodeFeedbackRequest) -> Dict[str, Any]:
@@ -2087,12 +2095,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         if not merged_fb.strip():
             raise HTTPException(status_code=400, detail="请填写代码修改意见或附带截图")
-        cases = (task.get("extra_context") or {}).get("validation_cases") or []
-        if unknown := set(req.retest_ids) - {c["id"] for c in cases}:
-            raise HTTPException(status_code=400, detail=f"验收编号不存在：{'、'.join(sorted(unknown))}")
-        failed = set(((task.get("extra_context") or {}).get("selftest_gate") or {}).get("failed_ids") or [])
-        if req.retest_ids and (left := failed - set(req.retest_ids)):
-            raise HTTPException(status_code=400, detail=f"上次失败的场景必须一并复测：{'、'.join(sorted(left))}")
+        _check_retest_ids(task, req.retest_ids)
         if req.selftest_mode is not None:
             new_mode = req.selftest_mode.value
             if new_mode != task.get("selftest_mode"):
@@ -2145,6 +2148,13 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 status_code=400,
                 detail="安全拦截：请至少勾选 1 个要提交的文件，绝不自动 git add -A",
             )
+        locked = [
+            f"{f['rel_path']}（{f['lock_reason']}）"
+            for f in collect_task_changed_files(task, ctx.config.git.ignored_untracked)
+            if f.get("lock_reason") and f["path"] in req.files
+        ]
+        if locked:
+            raise HTTPException(status_code=400, detail="本地临时测试不能提交：" + "；".join(locked))
 
         if task.get("workspace_dir"):
             ws = TaskWorkspace(
@@ -2461,6 +2471,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
         if req.selftest_mode and req.selftest_mode.value == "unit_only" and (blocker := selftest_blocker(task)):
             raise HTTPException(status_code=409, detail=blocker)
+        _check_retest_ids(task, req.retest_ids or [])
         merged_extra, valid_imgs = _merge_text_and_images(
             task,
             req.extra_note,
@@ -2483,6 +2494,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 extra_note=merged_extra,
                 fresh_session=req.fresh_session,
                 override_escalation=req.override_escalation,
+                retest_ids=req.retest_ids,
             )
             if isinstance(res, dict):
                 res["images"] = valid_imgs

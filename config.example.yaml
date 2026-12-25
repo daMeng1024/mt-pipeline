@@ -180,6 +180,7 @@ git:
     - ".codex-run/"
     - ".gradle/"
     - ".idea/"
+    - ".openidea/"
 
 # 定时任务工作台：只管当前用户 crontab；写入前备份到 backup_dir，日常查看 0 AI 额度
 cron_admin:

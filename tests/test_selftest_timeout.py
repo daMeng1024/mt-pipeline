@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 
 from mt_pipeline.config import AppConfig
-from mt_pipeline.prompts import build_selftest_resume_prompt
-from mt_pipeline.selftest_progress import init_progress, prepare_resume_progress, set_item
+from mt_pipeline.prompts import PDA_DEVICE_RULE, build_selftest_prompt, build_selftest_resume_prompt
+from mt_pipeline.selftest_progress import init_progress, load_progress, prepare_resume_progress, set_item
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
+from mt_pipeline.stage_results import assess_selftest
 from mt_pipeline.workspace import TaskWorkspace
 
 
@@ -106,3 +107,33 @@ def test_build_selftest_resume_prompt_lists_only_remaining_todo(tmp_path):
     assert "[TODO] [2.1]" in p
     assert "严禁执行 `selftest_progress.py init`" in p
     assert "只跑 2.1" in p
+
+
+def test_dt40_pass_lets_dt50_item_skip_and_leave_selftest(tmp_path):
+    ws = TaskWorkspace.ensure(tmp_path, zentao_id="20394", title="报错展示", project="trade_cloud")
+    cases = [
+        {"id": "1.1", "scenario": "主流程", "title": "保存成功"},
+        {"id": "8.1", "scenario": "DT40 报错展示", "title": "长提示完整可读"},
+        {"id": "8.2", "scenario": "DT50 报错展示", "title": "长提示完整可读"},
+    ]
+    path = ws.selftest_progress_path
+    init_progress(path, cases)
+    set_item(path, "1.1", "pass", "ok")
+    set_item(path, "8.1", "blocked", "DT40 未连接")
+    set_item(path, "8.2", "blocked", "未授权装包")
+    resumed = prepare_resume_progress(path, required=cases)
+    assert [i["id"] for i in resumed["items"] if i["status"] == "todo"] == ["8.1", "8.2"]
+    task = {"zentao_id": "20394", "item_type": "bug", "title": "报错展示", "project": "trade_cloud"}
+    common = {"config": AppConfig(), "task": task, "workspace": ws, "repo_path": tmp_path}
+    assert PDA_DEVICE_RULE in build_selftest_resume_prompt(progress_data=resumed, **common)
+    assert PDA_DEVICE_RULE in build_selftest_prompt(**common)
+
+    # 规则要求的说明必须让自测放行，再次续测时也不会把 DT50 重新打开
+    note = "明确排除：DT40 已覆盖"
+    assert note in PDA_DEVICE_RULE
+    set_item(path, "8.1", "pass", "提示完整")
+    set_item(path, "8.2", "skip", note)
+    gate = assess_selftest(load_progress(path), "报告", cases)
+    assert gate["status"] == "warn" and "key_skipped" not in gate
+    again = prepare_resume_progress(path, required=cases)
+    assert all(i["status"] != "todo" for i in again["items"])

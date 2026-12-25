@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from mt_pipeline.config import AppConfig
+from mt_pipeline.local_tests import local_only_reason
 
 _TARGET_PROJECTS_LINE_RE = re.compile(
     r"(?im)^\s*(?:[-*>]\s*)?(?:\*\*)?TARGET_PROJECTS(?:\*\*)?\s*[:：]\s*(.+)$"
@@ -265,6 +266,7 @@ def collect_task_changed_files(
     """汇总任务所有已绑定仓库（或当前单仓）的未提交变更文件。
 
     单仓时 `path` 保持纯相对路径；多仓时 `path` 为 `repo_slot::rel_path`，并附带 `repo_slot` / `project` / `rel_path`。
+    本地临时测试另带 `lock_reason`，只展示，不能提交。
     """
     from mt_pipeline.repo_pool import list_changed_relative_paths
 
@@ -292,15 +294,16 @@ def collect_task_changed_files(
             continue
         for f in list_changed_relative_paths(rp, ignored_untracked):
             rel = f["path"]
-            merged.append(
-                {
-                    "status": f["status"],
-                    "path": encode_repo_file_key(b["repo_slot"], rel, is_multi=is_multi),
-                    "rel_path": rel,
-                    "repo_slot": b["repo_slot"],
-                    "project": b["project"],
-                }
-            )
+            row = {
+                "status": f["status"],
+                "path": encode_repo_file_key(b["repo_slot"], rel, is_multi=is_multi),
+                "rel_path": rel,
+                "repo_slot": b["repo_slot"],
+                "project": b["project"],
+            }
+            if reason := local_only_reason(rp, f["status"], rel):
+                row["lock_reason"] = reason
+            merged.append(row)
     return merged
 
 

@@ -1992,6 +1992,7 @@ class DingTalkControlPoller:
             for f in collect_task_changed_files(
                 task, self.config.git.ignored_untracked
             )
+            if not f.get("lock_reason")
         ]
 
         if dry_run_only:
@@ -2184,9 +2185,11 @@ class DingTalkControlPoller:
         except Exception as exc:
             return f"触发 #{task['zentao_id']} MR 合并修复失败：{exc}"
         img_tip = f"（附 {img_cnt} 张图）" if img_cnt else ""
+        retest = res.get("retest_ids")
         return (
             f"🔧 已打包 {res['consumed_count']} 条 MR 评审评论启动合并修复{img_tip}"
-            f"（第 {res['fix_rounds']} 轮，全新上下文），修完自动跑构建/自测/审查并停在闸门 B。"
+            f"（第 {res['fix_rounds']} 轮，全新上下文），修完自动跑构建/自测/审查并停在闸门 B。\n"
+            + (f"🧪 本轮只复测 {'、'.join(retest)}" if retest else "🧪 复测范围按实际改动判断，说不清时完整回归")
         )
 
     # ==================== 后台轮询循环 ====================

@@ -1049,6 +1049,19 @@ _EMPTY_ISSUE_RE = re.compile(
 )
 
 
+_REVIEW_SECTION_RE = re.compile(r"(?m)^##[ \t]+(?:需求覆盖对照|改动范围核对|代码审查问题清单)")
+
+
+def _review_body(text: str) -> str:
+    """去掉首个规定小节之前的总述。那里常复述上轮问题和标签，不是本轮问题清单。
+
+    没有问题清单小节的旧报告或残缺报告仍全文解析，避免漏掉真实问题。
+    """
+    if not re.search(r"(?m)^##[ \t]+代码审查问题清单", text):
+        return text
+    return text[_REVIEW_SECTION_RE.search(text).start():]
+
+
 def _clean_md_line(text: str) -> str:
     s = re.sub(r"\*\*(.+?)\*\*", r"\1", text or "")
     s = re.sub(r"\s+", " ", s).strip()
@@ -1068,22 +1081,108 @@ def _review_conclusion(text: str) -> str:
         if match:
             declarations.add(match[1])
     if "```review-verdict" in text:
-        blocks = re.findall(r"(?ms)^```review-verdict[ \t]*\n(.*?)^```\s*\Z", text)
-        if len(blocks) != 1 or text.count("```review-verdict") != 1:
-            return ""
-        try:
-            value = json.loads(blocks[0])
-        except ValueError:
-            return ""
-        verdict = value.get("verdict") if isinstance(value, dict) else None
+        verdict = _review_data(text).get("verdict")
         if verdict not in ("PASS", "PASS_WITH_NOTES", "NEEDS_FIX"):
             return ""
         declarations.add(verdict)
     return declarations.pop() if len(declarations) == 1 else ""
 
 
-def parse_review_verdict(markdown: str) -> ReviewVerdict:
-    """结构化解析独立审查报告的结论、P0/P1/P2 计数、需求覆盖/范围漂移阻断及具体问题清单。
+def _review_data(text: str) -> Dict[str, Any]:
+    """读取报告末尾唯一的 review-verdict 代码块。缺失、重复或不是合法 JSON 对象时返回空字典。"""
+    blocks = re.findall(r"(?ms)^```review-verdict[ \t]*\n(.*?)^```\s*\Z", text)
+    if len(blocks) != 1 or text.count("```review-verdict") != 1:
+        return {}
+    try:
+        value = json.loads(blocks[0])
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+REVIEW_LEVELS = ("P0", "P1", "P2", "需求缺失", "越界")
+REVIEW_SOURCES = ("本次新增", "历史关联", "历史无关", "优化建议", "已确认")
+_BLOCKING_LEVELS = ("P0", "需求缺失", "越界")
+
+
+def _structured_verdict(declared: str, rows: Any) -> ReviewVerdict:
+    """只按 issues 清单判断，不看正文。任何一项不合格式都停下，不猜测也不丢弃。"""
+    counts = dict.fromkeys(REVIEW_LEVELS, 0)
+    issues: List[str] = []
+    related = 0
+    bad = "" if declared else "首行结论与 review-verdict 不一致或无效"
+    if not isinstance(rows, list):
+        rows, bad = [], "issues 不是列表"
+    # 按严重程度排，通知只展示前几条
+    for level in REVIEW_LEVELS:
+        for row in rows:
+            if not isinstance(row, dict) or row.get("level") != level:
+                continue
+            title = _clean_md_line(str(row.get("title") or ""))
+            source = row.get("source")
+            if not title or source not in REVIEW_SOURCES:
+                continue
+            counts[level] += 1
+            tag = f"[{level}] [{source}]"
+            if source == "历史关联":
+                related += 1
+                tag = f"[{source}] [{level}]"  # 需人工决定，不能按 P2 默认不勾
+            file = str(row.get("file") or "").strip()
+            issues.append(f"{tag} {title[:180]}" + (f"（{file[:160]}）" if file else ""))
+    if len(issues) != len(rows):
+        bad = bad or f"issues 有 {len(rows) - len(issues)} 条缺少标题，或分级、来源不在约定范围"
+
+    detail = f"P0={counts['P0']}, P1={counts['P1']}, P2={counts['P2']}"
+    for label, number in (("需求缺失", counts["需求缺失"]), ("越界阻断", counts["越界"]), ("历史问题待确认", related)):
+        if number:
+            detail += f", {label}={number}"
+    blocking = related or any(counts[level] for level in _BLOCKING_LEVELS)
+    if bad:
+        verdict = "NEEDS_FIX"
+        summary = f"审查报告格式无效（{bad}），已暂停。请重跑审查或人工核对原报告。"
+        issues.insert(0, summary)
+    elif blocking or declared == "NEEDS_FIX":
+        verdict = "NEEDS_FIX"
+        summary = f"独立审查发现阻断问题（NEEDS_FIX: {detail}），已暂停等待你决策"
+    elif issues or declared == "PASS_WITH_NOTES":
+        verdict = "PASS_WITH_NOTES"
+        summary = f"独立审查通过但有关注项（PASS_WITH_NOTES: {detail}）"
+    else:
+        verdict = "PASS"
+        summary = f"独立审查通过（PASS: {detail}）"
+    return ReviewVerdict(
+        verdict=verdict,
+        p0_count=counts["P0"],
+        p1_count=counts["P1"],
+        p2_count=counts["P2"],
+        missing_req_count=counts["需求缺失"],
+        scope_drift_count=counts["越界"],
+        needs_decision=verdict == "NEEDS_FIX",
+        summary=summary,
+        issues=issues,
+    )
+
+
+def parse_review_verdict(markdown: str, *, require_issues: bool = False) -> ReviewVerdict:
+    """读取审查结论。新报告只认 review-verdict 里的 issues，没有该字段的旧报告才扫描正文。
+
+    require_issues 用于刚生成的报告，缺少清单时停下，不退回扫描正文。
+    """
+    txt = markdown or ""
+    data = _review_data(txt)
+    if "issues" in data:
+        return _structured_verdict(_review_conclusion(txt), data["issues"])
+    result = _scan_legacy_review(txt)
+    if require_issues:
+        result.verdict = "NEEDS_FIX"
+        result.needs_decision = True
+        result.summary = "审查报告末尾缺少可读取的问题清单，已暂停。请重跑审查或人工核对原报告。"
+        result.issues.insert(0, result.summary)
+    return result
+
+
+def _scan_legacy_review(markdown: str) -> ReviewVerdict:
+    """旧报告没有 issues 清单，只能从正文标签推断 P0/P1/P2、需求缺失和越界。
 
     同时兼容两种常见报告写法：
     1. 单行标签式：`- [P0 阻断] 空指针风险`
@@ -1110,7 +1209,7 @@ def parse_review_verdict(markdown: str) -> ReviewVerdict:
             return p1_items
         return p2_items
 
-    for raw_ln in txt.splitlines():
+    for raw_ln in _review_body(txt).splitlines():
         expanded_ln = raw_ln.expandtabs(2)
         indent = len(expanded_ln) - len(expanded_ln.lstrip(" "))
         s = raw_ln.strip()
@@ -1301,7 +1400,10 @@ def query_build_queue_status(config: AppConfig) -> Optional[Dict[str, Any]]:
         )
         if proc.returncode != 0:
             return None
-        data = json.loads((proc.stdout or "").strip() or "{}")
+        out = (proc.stdout or "").strip()
+        if out == "build-queue: idle":  # 空闲时脚本输出这句文本而不是 JSON
+            return {"mode": "idle"}
+        data = json.loads(out or "{}")
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -1338,15 +1440,58 @@ def _parse_env_kv_file(path: Path) -> Dict[str, str]:
     return kv
 
 
+def _same_root(raw: str, target_root: str) -> bool:
+    try:
+        return bool(raw) and str(Path(raw).resolve()) == target_root
+    except OSError:
+        return raw.rstrip("/") == target_root.rstrip("/")
+
+
+def _queue_task_ids_of_repo(status: Dict[str, Any], target_root: str) -> List[str]:
+    """协调器里归属该仓库的本地服务任务号。"""
+    unit_by_name = {
+        str(u["unit"]): str(u["task_id"])
+        for u in status.get("active_units") or []
+        if isinstance(u, dict) and u.get("unit") and u.get("task_id")
+    }
+    ids: List[str] = []
+    for res in status.get("reservations") or []:
+        if not isinstance(res, dict) or not _same_root(str(res.get("workdir") or "").strip(), target_root):
+            continue
+        for unit_name in res.get("units") or []:
+            u_str = str(unit_name)
+            m_u = re.match(r"^trade-task-(.+)-(?:gateway|lms|logistics)\.service$", u_str)
+            tid = unit_by_name.get(u_str, "") or (m_u.group(1) if m_u else "")
+            if tid and tid not in ids:
+                ids.append(tid)
+    return ids
+
+
+def _running_service_state_files(status: Dict[str, Any]) -> List[Path]:
+    """状态文件和服务日志放在同一目录，从运行中进程的标准输出反查，日志目录换到哪里都能找到。"""
+    files: List[Path] = []
+    for unit in status.get("active_units") or []:
+        try:
+            log_file = Path(os.readlink(f"/proc/{int(unit['pid'])}/fd/1"))
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        state_file = log_file.parent / "wsl-runtime-state.env"
+        if state_file not in files and state_file.is_file():
+            files.append(state_file)
+    return files
+
+
 def stop_task_local_services(
     config: AppConfig,
     *,
     task: Dict[str, Any],
     repo_path: Path,
     runtime_log_root: Optional[Path] = None,
+    failures: Optional[List[str]] = None,
 ) -> List[str]:
     """离开自测阶段时确定性停止【归属当前任务仓库槽位 repo_path】的受管本地服务，释放全局 RUN 租约。
     严格校验 workdir / TRADE_ROOT == repo_path.resolve()，绝不误停其他仓库槽位的服务。
+    没停掉时把原因追加到 failures，由调用方提示。
     """
     if not repo_path or not repo_path.exists():
         return []
@@ -1365,57 +1510,32 @@ def stop_task_local_services(
     if script_path is None:
         return []
 
-    matched_task_ids: List[str] = []
-
-    # 来源 1：build-queue.sh status 中登记的 reservations / active_units
+    # 来源 1：运行状态文件中的精确 TRADE_ROOT 映射。自测可能用 TRADE_LOG_ROOT 换到任意目录，
+    # 停止时必须带上同一个目录，否则脚本会读到别的仓库留下的旧状态而拒绝执行。
     st = query_build_queue_status(config)
-    if st:
-        unit_by_name: Dict[str, str] = {}
-        for u in st.get("active_units") or []:
-            if isinstance(u, dict) and u.get("unit") and u.get("task_id"):
-                unit_by_name[str(u["unit"])] = str(u["task_id"])
-        for res in st.get("reservations") or []:
-            if not isinstance(res, dict):
-                continue
-            wd = str(res.get("workdir") or "").strip()
-            if not wd:
-                continue
-            try:
-                same_root = str(Path(wd).resolve()) == target_root
-            except OSError:
-                same_root = wd.rstrip("/") == target_root.rstrip("/")
-            if not same_root:
-                continue
-            for unit_name in res.get("units") or []:
-                u_str = str(unit_name)
-                tid = unit_by_name.get(u_str, "")
-                if not tid:
-                    m_u = re.match(r"^trade-task-(.+)-(?:gateway|lms|logistics)\.service$", u_str)
-                    if m_u:
-                        tid = m_u.group(1)
-                if tid and tid not in matched_task_ids:
-                    matched_task_ids.append(tid)
-
-    # 来源 2：trade-cloud 运行态目录 task-*/wsl-runtime-state.env 中的精确 TRADE_ROOT 映射
     log_root = runtime_log_root or Path(
         os.environ.get("TRADE_LOG_ROOT", "/mnt/d/agent/logs/trade-cloud")
     )
-    if log_root.is_dir():
-        for state_file in sorted(log_root.glob("task-*/wsl-runtime-state.env")):
-            kv = _parse_env_kv_file(state_file)
-            tr = kv.get("TRADE_ROOT", "")
-            tid = kv.get("TASK_ID", "")
-            if not tr or not tid:
-                continue
-            try:
-                same_tr = str(Path(tr).resolve()) == target_root
-            except OSError:
-                same_tr = tr.rstrip("/") == target_root.rstrip("/")
-            if same_tr and tid not in matched_task_ids:
-                matched_task_ids.append(tid)
+    state_files = [
+        *sorted(log_root.glob("task-*/wsl-runtime-state.env")),
+        *sorted(log_root.glob("*/task-*/wsl-runtime-state.env")),
+        *_running_service_state_files(st or {}),
+    ]
+    targets: List[Tuple[str, Path]] = []
+    for state_file in state_files:
+        kv = _parse_env_kv_file(state_file)
+        target = (kv.get("TASK_ID", ""), state_file.parent.parent)
+        if target[0] and target not in targets and _same_root(kv.get("TRADE_ROOT", ""), target_root):
+            targets.append(target)
+
+    # 来源 2：build-queue.sh status 中登记、但没有找到状态文件的服务
+    for tid in _queue_task_ids_of_repo(st or {}, target_root):
+        if tid not in [t for t, _ in targets]:
+            targets.append((tid, log_root))
 
     stopped: List[str] = []
-    for tid in matched_task_ids:
+    errors: List[str] = []
+    for tid, root in targets:
         try:
             proc = subprocess.run(
                 [
@@ -1430,10 +1550,24 @@ def stop_task_local_services(
                 capture_output=True,
                 text=True,
                 timeout=60,
+                env={**os.environ, "TRADE_LOG_ROOT": str(root)},
             )
-            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            if proc.returncode == 0 and "NOT_RUNNING" not in out:
-                stopped.append(f"{script_path.name}(task={tid})")
-        except Exception:
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{tid}：{str(exc)[-200:]}")
             continue
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        label = f"{script_path.name}(task={tid})"
+        if proc.returncode != 0:
+            errors.append(f"{tid}：{out[-200:] or f'退出码 {proc.returncode}'}")
+        elif "NOT_RUNNING" not in out and label not in stopped:
+            stopped.append(label)
+
+    # 以协调器回读为准：锁已释放就不算失败，查不到状态时才按脚本结果判断
+    if failures is not None and targets:
+        after = query_build_queue_status(config)
+        held = _queue_task_ids_of_repo(after or {}, target_root)
+        if held:
+            failures.append(f"{'、'.join(held)} 的本地服务仍占用 RUN 锁。{'；'.join(errors)}")
+        elif after is None:
+            failures.extend(errors)
     return stopped
