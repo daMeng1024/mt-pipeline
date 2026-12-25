@@ -233,7 +233,7 @@ sequenceDiagram
 | `mt_pipeline/acceptance_confirmation.py` | `POST /api/tasks/{id}/acceptance/confirm` 校验最新真实通过的执行 ID、报告摘要和人工确认。只给本人必测任务提供确认入口。使用任务互斥和上线锁，`acceptance_confirm` 记录执行状态。发送前后用 `ACCEPTANCE_NOTE` 事件持久化 `unverified` / `sent`，保存报告与附件摘要，调用 `acceptance_zentao.py` 发送。结果不明时只核实已有备注和附件，兼容旧版纯文本回读。核验生产 SQL 后转正并指派 `wupy`，不合并 MR。全部合并后按需提 ODC |
 | `mt_pipeline/acceptance_zentao.py` | 独立进程复用配置的禅道 API 脚本登录并上传本轮脱敏 Markdown 快照。仅模板生成富文本，报告文本转义。验收确认回读备注并按禅道文件编号下载，SHA-256 与预览一致才允许上线 |
 | `mt_pipeline/acceptance_policy.py` | `GET /api/tasks/{id}/acceptance/policy` 只读匹配项目表任务号和测试人员 ID。本人必测，其他人从「更多」选测，缺失或查询失败标记待确认。正式上线在 `MasterReleaseCoordinator` 统一重新核对，取最近编码、交付或验收记录，最新为真实引擎验收成功、人工确认且禅道已回读才满足必测条件。只读预检、已上线任务和无本地任务的外部单号不受影响 |
-| `mt_pipeline/acceptance.py`、`acceptance_login.cjs`、`acceptance_preview.cjs`、`web/static/acceptance.js` | 独立「10.验收」。确认部署后，`POST /api/tasks/{id}/acceptance` 使用自测引擎、预算、任务锁和中止机制启动无头 Chrome。Playwright 仅在临时目录保留最近一帧，`GET /api/tasks/{id}/acceptance/{run_id}/preview` 按任务和执行轮次展示画面。结束后关闭会话并清理预览，截图和报告在原处查看。验收保留交付状态，不触发上线 |
+| `mt_pipeline/acceptance.py`、`acceptance_login.cjs`、`acceptance_preview.cjs`、`web/static/acceptance.js` | 独立「10.验收」。确认部署后，`POST /api/tasks/{id}/acceptance` 固定使用 Claude（命令白名单只对它生效），沿用自测预算、任务锁和中止机制启动无头 Chrome。Playwright 仅在临时目录保留最近一帧，`GET /api/tasks/{id}/acceptance/{run_id}/preview` 按任务和执行轮次展示画面。结束后关闭会话并清理预览，截图和报告在原处查看。验收保留交付状态，不触发上线 |
 | `mt_pipeline/codex_cli.py` | 解析 `codex exec --json` 的会话、工具、回复、失败与 token 事件。只在收到 `turn.completed` 后交付最终回复，按工具条目 ID 计次 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI / Codex 套餐额度只读缓存查询。Codex 通过本机 app-server 标准输入输出调用 `account/rateLimits/read`，不创建对话 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |

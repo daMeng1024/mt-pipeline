@@ -323,6 +323,14 @@ engines:
     readonly: true
     max_budget_usd: 0.8
     max_tool_calls: 30
+  # 造数单独用 claude。不写这段则跟随 selftest，codex 工具调用多，容易撞上次数上限
+  prep_test_data:
+    engine: "claude"
+    model: ""
+    timeout_sec: 600
+    readonly: false
+    max_budget_usd: 2.0
+    max_tool_calls: 45
 
 # 独立仓库池（每个槽位为独立克隆副本，避免多任务冲突）
 repo_pool:

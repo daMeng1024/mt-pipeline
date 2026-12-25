@@ -506,3 +506,14 @@ def test_plan_with_external_api_mark_needs_explicit_answer(tmp_path: Path, monke
     assert again.status_code == 200 and policy().whitelist == "Winit 查询" and retried == ["selftest"] * 2
     assert "EXTERNAL_API_AUTHORIZED" in [e["event_type"] for e in ctx.db.list_events(tid)]
     poller.stop()
+
+
+def test_prep_engine_follows_selftest_unless_configured(tmp_path: Path) -> None:
+    _, ctx = _build_mock_app(tmp_path)
+    task = {"engine_overrides": {"selftest": {"engine": "codex"}}}
+    ctx.config.engines["selftest"] = StageEngineConfig(engine="codex", timeout_sec=1800, max_tool_calls=180)
+    cfg = ctx.runner.resolve_stage_engine(task, "prep_test_data")
+    assert (cfg.engine, cfg.timeout_sec, cfg.max_tool_calls) == ("codex", 600, 45)
+    ctx.config.engines["prep_test_data"] = StageEngineConfig(engine="claude", readonly=False)
+    cfg = ctx.runner.resolve_stage_engine(task, "prep_test_data")
+    assert cfg.engine == "claude" and not cfg.readonly

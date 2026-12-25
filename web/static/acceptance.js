@@ -39,11 +39,9 @@ function openAcceptance(taskId) {
     toast('验收画面接口尚未加载，请在控制台重启后刷新页面');
     return;
   }
-  const engine = detail.budget?.stage_budgets?.selftest?.engine || '自测引擎';
   const dialog = document.getElementById('acceptanceModal');
   dialog.dataset.taskId = String(taskId);
   document.getElementById('acceptanceTitle').textContent = `#${detail.task.zentao_id} · 测试环境验收`;
-  document.getElementById('acceptanceEngine').textContent = engine;
   document.getElementById('acceptanceNote').value = '';
   document.getElementById('acceptanceScan').checked = false;
   openModal('acceptanceModal');

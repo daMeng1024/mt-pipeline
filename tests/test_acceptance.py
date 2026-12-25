@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from mt_pipeline import acceptance
 from mt_pipeline.app import create_app
 from mt_pipeline.config import AppConfig, StageEngineConfig
-from mt_pipeline.engines import EngineResult
+from mt_pipeline.engines import EngineResult, build_engine_command
 from mt_pipeline.workspace import TaskWorkspace
 
 
@@ -173,3 +173,36 @@ def test_permission_denied_keeps_evidence_but_blocks_pass(setup, monkeypatch):
     assert f"acceptance-{run['id']}.png" in detail["artifacts"]["evidence_files"]
     assert detail["task"]["status"] == "DELIVERED"
     assert not ctx.runner.acceptance_previews
+
+
+@pytest.mark.parametrize("selftest,expected", [
+    ({"engine": "codex", "model": "gpt-6.3-astra", "effort": "high"}, ("claude", "", "")),
+    ({"engine": "agy", "model": "gemini-helium-high"}, ("claude", "", "")),
+    ({"engine": "claude", "model": "sonnet", "effort": "low"}, ("claude", "sonnet", "low")),
+])
+def test_acceptance_keeps_claude_whitelist_when_selftest_engine_changes(setup, monkeypatch, selftest, expected):
+    client, ctx, ws, tid, url = setup
+    ctx.config.engines["selftest"] = StageEngineConfig(**selftest, max_budget_usd=5, max_tool_calls=180)
+
+    def browser(session, action, *args, **kwargs):
+        if action == "screenshot":
+            Path(args[0].split("=", 1)[1]).write_bytes(b"final")
+        return "Page URL: https://test.epean.cn/lms/index.html#/warehouse"
+
+    used = []
+    def engine(cfg, **kw):
+        used.append(cfg)
+        return EngineResult(0, "验收结论：通过\n已核对列表。", "fake", "", tool_calls=1)
+
+    monkeypatch.setattr(acceptance, "browser", browser)
+    monkeypatch.setattr("mt_pipeline.runner.run_engine", engine)
+    assert client.post(url, json={"deployed": True}).status_code == 202
+    ctx.runner.wait_for_idle(tid, 5)
+    run = ctx.db.list_step_runs(tid)[0]
+    assert run["status"] == "SUCCESS" and run["engine"] == "claude"
+    cfg = used[0]
+    assert (cfg.engine, cfg.model, cfg.effort) == expected
+    assert (cfg.max_budget_usd, cfg.max_tool_calls) == (5, 180)
+    cmd = build_engine_command(cfg, prompt="p", cwd=ws.dir).cmd
+    allowed = cmd[cmd.index("--allowedTools") + 1]
+    assert allowed.startswith(f"Read,Glob,Grep,Bash({acceptance.CLI} -s=mt-accept-{tid}-")

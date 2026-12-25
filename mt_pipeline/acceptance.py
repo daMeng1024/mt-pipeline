@@ -96,7 +96,11 @@ def run_acceptance(task_id: int, *, runner: PipelineRunner, req: AcceptanceReque
         return
     ws = TaskWorkspace(runner.config.paths.agent_workspace_root, task["workspace_dir"])
     session = f"mt-accept-{task_id}-{uuid.uuid4().hex[:8]}"
-    engine = runner.resolve_stage_engine(task, "selftest").model_copy(update={
+    engine = runner.resolve_stage_engine(task, "selftest")
+    if engine.engine not in ("claude", "mock"):
+        # 下面的命令白名单只对 claude 生效，自测用其他引擎时验收仍走 claude 默认模型。
+        engine = engine.model_copy(update={"engine": "claude", "model": "", "effort": ""})
+    engine = engine.model_copy(update={
         "readonly": False, "allowed_tools": f"Read,Glob,Grep,Bash({CLI} -s={session} *)",
     })
     run_id = db.create_step_run(task_id=task_id, stage="acceptance", engine=engine.engine, model=engine.model)
