@@ -153,6 +153,8 @@ def _gate_of(task: dict, workspace: TaskWorkspace | None) -> dict:
 
 def selftest_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
     """起草和交付前的硬门禁。"""
+    if (task.get("extra_context") or {}).get("pending_case_changes"):
+        return "验收变更尚未确认，不能起草或交付"
     gate = _gate_of(task, workspace)
     if gate.get("status") == "pending":
         return "本轮改动还没自测，不能进入草稿或交付。请先完成审查和自测。"
@@ -163,6 +165,8 @@ def selftest_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
 
 def unit_only_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
     """切到仅单测不能绕过还没复测通过的业务失败。"""
+    if (task.get("extra_context") or {}).get("revision_required"):
+        return "修订的验收场景必须复测，不能切换到仅单测"
     gate = _gate_of(task, workspace)
     if unresolved_selftest(gate):
         detail = "未通过场景 " + "、".join(gate.get("failed_ids") or ["见自测报告"]) if gate["status"] == "pending" else gate["detail"]
@@ -172,6 +176,8 @@ def unit_only_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str
 
 def ignore_review_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
     """忽略审查只放行审查意见。本轮还没自测时放行到自测，已测出的失败不能忽略。"""
+    if (task.get("extra_context") or {}).get("pending_case_changes"):
+        return "验收变更待确认，不能忽略"
     if _gate_of(task, workspace).get("status") != "pending":
         return selftest_blocker(task, workspace)
     if task.get("status") == "WAIT_REVIEW_DECISION" or task.get("current_stage") in ("review", "selftest"):

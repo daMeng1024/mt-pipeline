@@ -116,7 +116,7 @@ from mt_pipeline.selftest_progress import (
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
-from mt_pipeline import plan_review, requirement_sync, rework, seafile_docs
+from mt_pipeline import case_revision, plan_review, requirement_sync, rework, seafile_docs
 from mt_pipeline.stage_results import (
     assess_selftest, business_items, current_selftest, ignore_review_blocker, implementation_result,
     pending_schema_files, pending_selftest, selftest_blocker, selftest_proof, unresolved_selftest,
@@ -238,12 +238,14 @@ class PipelineRunner:
                 },
             )
 
-    def _spawn(self, task_id: int, fn, *args, **kwargs) -> None:
+    def _spawn(self, task_id: int, fn, *args, before_start=None, **kwargs) -> None:
         with self._active_lock:
             existing = self._active_tasks.get(task_id)
             if existing and existing.is_alive():
                 raise RuntimeError(f"任务 #{task_id} 正在执行中，请稍候")
 
+            if before_start:
+                before_start()
             cancel_ev = threading.Event()
             self._cancel_events[task_id] = cancel_ev
 
@@ -920,6 +922,48 @@ class PipelineRunner:
                 retest_ids=retest_ids,
             )
 
+    def confirm_rework_cases(self, task_id: int, changes: list[case_revision.CaseChange], source: str) -> None:
+        """同一条修订可能从两个页面重复提交，写文件前在任务启动锁内重新读取审批版本。"""
+        with self._active_lock:
+            active = self._active_tasks.get(task_id)
+            current = self.db.get_task(task_id)
+            if not current or (active and active.is_alive()) or current["extra_context"].get("pending_case_changes"):
+                raise ValueError("任务状态已变化，请刷新后重试")
+            case_revision.apply_changes(self, current, changes, source)
+
+    def decide_cases(self, task_id: int, decision: case_revision.CaseDecision) -> None:
+        """编码发现冲突时接回构建，已有自测证据时从断点补测，不重新改代码。"""
+        task = self.db.get_task(task_id)
+        pending = (task["extra_context"] or {}).get("pending_case_changes")
+
+        def confirm():
+            current = self.db.get_task(task_id)
+            extra = current["extra_context"] or {}
+            if current["status"] not in ("WAIT_REVIEW_DECISION", "FAILED") or pending != extra.get("pending_case_changes"):
+                raise ValueError("任务状态已变化，请刷新后重试")
+            if pending:
+                if decision.keep_original:
+                    if decision.changes:
+                        raise ValueError("保留原口径时不能同时修订")
+                    self.db.mutate_extra_context(task_id, lambda ctx: ctx.pop("pending_case_changes"))
+                    self.db.add_event(task_id, "CASE_KEPT", "人工决定保留原验收口径，继续构建验证")
+                    return
+                if {c.id for c in decision.changes} != {c["id"] for c in pending}:
+                    raise ValueError("请确认所有待决策的验收项，或保留原口径")
+            elif (current["current_stage"] not in ("review", "selftest")
+                  or current_selftest(current, self._load_workspace(current)).get("status") not in ("fail", "blocked")
+                  or current["selftest_mode"] != "auto_local" or decision.keep_original):
+                raise ValueError("仅允许对已阻断的本地自动自测修订并补测")
+            if current["selftest_mode"] == "unit_only" and not decision.selftest_mode:
+                raise ValueError("修订验收后必须执行业务自测，请先切换自测模式")
+            case_revision.apply_changes(self, current, decision.changes,
+                                        "编码冲突" if pending else "自测补测", resume=not pending)
+            if current["selftest_mode"] == "unit_only":
+                self.db.update_task(task_id, selftest_mode=decision.selftest_mode)
+
+        self._spawn(task_id, self._run_from_stage, stage="build_test" if pending else "selftest",
+                    resume_session=True, before_start=confirm)
+
     def retry_from_stage(
         self,
         task_id: int,
@@ -1123,6 +1167,8 @@ class PipelineRunner:
             return task, self._load_workspace(task), (task.get("extra_context") or {}).get("retest") or {}
 
         task, ws, policy = load()
+        if task["extra_context"].get("pending_case_changes"):
+            return
         gate = current_selftest(task, ws)
         # 只改测试时编译没跑成（如等锁超时），重跑编译仍算同一轮。其他显式重跑一律完整回归。
         same_round = not from_standalone_build or (
@@ -1181,6 +1227,8 @@ class PipelineRunner:
         for _ in range(5):
             task = self.db.get_task(task_id)
             ws = self._load_workspace(task)
+            if task["extra_context"].get("pending_case_changes"):
+                return
             gate = current_selftest(task, ws)
             review = ((task.get("extra_context") or {}).get("retest") or {}).get("review") or {}
             if not review or review["fingerprint"] != self._code_fingerprint(task, ws):
@@ -1212,6 +1260,7 @@ class PipelineRunner:
             cases = rework.plan_cases(ws.read_text(ws.plan_path))
             self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
                 validation_cases=cases, approval_notes=extra_instructions, retest={}, accepted_skips=[],
+                pending_case_changes=[], revision_required=[],
             ))
             self._stage_implement(
                 task_id, extra_instructions=extra_instructions, resume_prompt=None
@@ -1283,7 +1332,7 @@ class PipelineRunner:
                 return
 
             self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
-                selftest_gate={"status": "pass", "detail": "人工确认自测通过"}
+                selftest_gate={"status": "pass", "detail": "人工确认自测通过"}, revision_required=[]
             ))
             self.db.add_event(
                 task_id, "MANUAL_SELFTEST_PASSED", "人工确认自测通过"
@@ -1683,6 +1732,9 @@ class PipelineRunner:
     ) -> None:
         task = self.db.get_task(task_id)
         if not task:
+            return
+        if task["extra_context"].get("pending_case_changes"):
+            self.db.add_event(task_id, "CASE_DECISION_REQUIRED", "请先确认编码提出的验收修订")
             return
         start_stage = (stage or task.get("current_stage") or "intake").lower()
         try:
@@ -3382,6 +3434,13 @@ class PipelineRunner:
                 retry_reason_label=retry_reason_label or "编码缺项补齐", continuation=continuation + 1,
                 comparison=comparison,
             )
+        proposed = case_revision.proposals(report)
+        if proposed:
+            original = {c["id"]: c["title"] for c in cases}
+            if len({c["id"] for c in proposed}) != len(proposed):
+                raise ValueError("同一验收编号有多条修订建议，请合并后重新提交")
+            if any(original.get(c["id"]) != c["before"] or c["before"] == c["title"] for c in proposed):
+                raise ValueError("编码建议的验收编号或原预期与本轮审批不一致，请核对实施报告")
         self._clear_pending_implement_retry(task_id)
 
         policy = {}
@@ -3410,6 +3469,13 @@ class PipelineRunner:
                 policy["review"] = {"fingerprint": policy["fingerprint"], "ok": True}
             policy["keep_draft"] = (policy["scope"] == "unchanged" and review_ok
                                     and prior_status == TaskStatus.WAIT_MR_APPROVAL.value)
+        required = extra.get("revision_required") or []
+        if required:
+            if policy.get("ids"):
+                policy["ids"] = sorted(set(policy["ids"]).union(required))
+            elif policy.get("scope") in rework.REUSE:
+                policy.update(scope="full", ids=[], reason="人工修订了验收预期，重新验证")
+        if policy:
             self.db.add_event(task_id, "RETEST_SCOPE", policy["reason"], policy)
         self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(retest=policy))
 
@@ -3430,13 +3496,22 @@ class PipelineRunner:
             run_id,
             status="SUCCESS",
             exit_code=0,
-            summary="编码实现完成。" + policy.get("reason", "将执行构建单测"),
+            summary="编码发现验收冲突，等待确认" if proposed else "编码实现完成。" + policy.get("reason", "将执行构建单测"),
             command=result.command_display,
             session_id=result.session_id,
             cost_usd=result.cost_usd,
             duration_ms=result.duration_ms,
         )
-        self.db.add_event(task_id, "IMPLEMENT_DONE", "编码实现完成。" + policy.get("reason", "将执行构建单测"))
+        self.db.add_event(task_id, "IMPLEMENT_DONE", "编码实现完成。" + (
+            "待确认验收变更" if proposed else policy.get("reason", "将执行构建单测")))
+
+        if proposed:
+            self._data_prep.cancel(task_id)
+            self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                pending_case_changes=proposed, selftest_gate=pending_selftest(prior_gate)))
+            self.db.update_task(task_id, status=TaskStatus.WAIT_REVIEW_DECISION.value, current_stage="review")
+            self.db.add_event(task_id, "CASE_DECISION_REQUIRED", "编码发现验收冲突，等待人工确认", {"changes": proposed})
+            self._publish_state(task_id)
 
     def _stage_build_test_with_autofix(self, task_id: int) -> None:
         """确定性 BUILD_TEST 硬门禁：撞全局 RUN 锁时支持自动排队等锁释放；编译/单测失败时自动续聊修复（最多 N 轮）。"""
@@ -3607,6 +3682,8 @@ class PipelineRunner:
                     skip_branch_prepare=True,
                     retry_reason_label=f"构建/单测失败修复（第 {round_idx + 1} 轮）",
                 )
+                if self.db.get_task(task_id)["extra_context"].get("pending_case_changes"):
+                    return
                 self._data_prep.trigger_after_implement_or_on_build(
                     task_id, from_standalone_build=False
                 )
@@ -3740,7 +3817,7 @@ class PipelineRunner:
 
         prior = current_selftest(task, ws)
         if mode == SelftestMode.UNIT_ONLY.value:
-            if unresolved_selftest(prior):
+            if unresolved_selftest(prior) or task["extra_context"].get("revision_required"):
                 raise RuntimeError("[selftest] 上次有业务场景失败，不能用仅单测代替复测")
             self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
                 selftest_gate={"status": "pass", "detail": "仅单测模式，未执行本地业务自测"}
@@ -3823,6 +3900,9 @@ class PipelineRunner:
                                   or not set(prior.get("failed_ids", [])) <= set(policy["ids"])):
             policy = dict(policy, scope="full", ids=[], reason="构建后代码变化或无法核实，完整回归")
             extra["retest"] = policy
+        revisions = extra.get("revision_required") or []
+        if revisions and policy.get("ids"):
+            policy["ids"] = sorted(set(policy["ids"]).union(revisions))
         if prior.get("fingerprint") and fingerprint != prior["fingerprint"]:
             resume = False
         pending = {"status": "blocked", "detail": "本轮自动自测尚未完成", "fingerprint": fingerprint,
@@ -3838,7 +3918,7 @@ class PipelineRunner:
         )
         resumed_prog = (
             prepare_resume_progress(ws.selftest_progress_path, implementation=ws.implement_report_path,
-                                    required=required, reopen=prior.get("key_skipped"))
+                                    required=required, reopen=[*(prior.get("key_skipped") or []), *revisions])
             if resume else None
         )
         if resumed_prog:
@@ -3966,11 +4046,13 @@ class PipelineRunner:
             ws.touch_report_updated_at(ws.selftest_report_path)
             report_text = ws.read_text(ws.selftest_report_path)
 
-        gate = assess_selftest(progress, report_text, required, pending["failed_ids"],
+        gate = assess_selftest(progress, report_text, required, sorted(set(pending["failed_ids"]).union(revisions)),
                                require_schema=bool(schema_files), accepted_skips=extra.get("accepted_skips"))
         gate.update(fingerprint=fingerprint, targeted=bool(policy.get("ids")))
         cases = rework.append_cases(extra.get("validation_cases") or [], progress)
-        self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(selftest_gate=gate, validation_cases=cases))
+        self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+            selftest_gate=gate, validation_cases=cases,
+            revision_required=[k for k in revisions if k in gate["failed_ids"] or gate["status"] == "blocked"]))
         self.db.finish_step_run(
             run_id,
             status={"pass": "SUCCESS", "warn": "WARN"}.get(gate["status"], "FAILED"),

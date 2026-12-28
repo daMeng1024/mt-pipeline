@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+from mt_pipeline.case_revision import CaseChange
+
 
 class ItemType(str, Enum):
     TASK = "task"
@@ -190,6 +192,7 @@ class ConfirmSelftestRequest(BaseModel):
 
 
 class ReviewDecisionRequest(BaseModel):
+    case_changes: List[CaseChange] = Field(default_factory=list)
     decision: str = Field(..., pattern="^(fix|ignore)$", description="fix=打回编码修复；ignore=忽略继续起草MR")
     note: str = Field(default="", description="补充说明或要求修复的重点")
     images: List[str] = Field(
@@ -207,6 +210,7 @@ class ReviewDecisionRequest(BaseModel):
 
 
 class CodeFeedbackRequest(BaseModel):
+    case_changes: List[CaseChange] = Field(default_factory=list)
     feedback: str = Field(default="", description="对当前分支代码提出的修改意见清单（可仅附截图）")
     images: List[str] = Field(
         default_factory=list,
@@ -340,6 +344,7 @@ class AbsorbProductReplyRequest(BaseModel):
 
 
 class MrWatchFixRequest(BaseModel):
+    case_changes: List[CaseChange] = Field(default_factory=list)
     note_ids: Optional[List[int]] = Field(
         default=None, description="可选：指定按哪些评审评论 note_id 修复，不传则按全部待处理评论修复"
     )

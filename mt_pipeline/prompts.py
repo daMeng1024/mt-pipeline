@@ -24,6 +24,10 @@ CHAT_REPLY_START = "<!-- CHAT_REPLY_START -->"
 CHAT_REPLY_END = "<!-- CHAT_REPLY_END -->"
 IMPLEMENT_RESULT_RULE = """
 ## 本轮完成度（所有编码和修复轮次均适用）
+以本轮批准的验收清单为准。禁止自行改写需求解读、方案和验收项。若本次实现与原预期存在必须由人确认的冲突，
+在本轮报告 IMPL_STATUS 前独占一行写 CASE_CHANGES: [{"id":"2.4","before":"原预期全文","title":"建议新预期","reason":"变更依据"}]。
+仅报告确需修订的既有编号，不能为了让错误实现过测而降低标准。代码已完成则写 COMPLETE，流水台会在构建前等待确认。
+没有冲突写 CASE_CHANGES: []。
 写入本轮实施报告，倒数第二行必须独占一行给出以下三种状态之一，末行保留 TEST_DATA_DELTA。
 - IMPL_STATUS: COMPLETE（仅在本轮已批准范围全部完成时使用，仅写状态，不写括号）
 - IMPL_STATUS: PARTIAL | 仍可继续实现的具体缺项
@@ -773,11 +777,14 @@ def build_mr_triage_prompt(
       "duplicate_of": "",
       "reply_draft": "可直接发给 GitLab MR 审核人的礼貌回复草稿（wontfix 必填；fix/partial_ask 可给修复后回复模板；ask_product 可留空或写待确认说明）",
       "product_question": "当 decision 为 ask_product 或 partial_ask 时，给产品同事的大白话确认问题（不带代码类名和行号）；其余填空字符串",
-      "retest": ["2.1", "3.4"]
+      "retest": ["2.1", "3.4"],
+      "case_changes": [{{"id":"2.1","before":"原预期全文","title":"建议新预期","reason":"变更依据"}}]
     }}
   ]
 }}
 ```
+逐条核实修复是否改变已批准预期。有冲突时在正文展示新旧差异，case_changes 填受影响的既有编号、原预期全文、建议新预期和原因。
+没有变化填 []，同一编号多条评论共用同一个新预期。切勿为迁就错误实现降低标准。
 `retest` 填按这条意见改完后要复测的验收编号，只能取自上面的验收清单：
 - 从改动点往调用方查，列出结果可能变化的场景和直接相关的反例。不要因为代码涉及库存、事务就全选。
 - 只删测试、改注释等不影响业务行为的填 `[]`。
@@ -1348,6 +1355,7 @@ def build_draft_mr_prompt(
 {dry_run_output[:2000]}
 ```
 
+{case_text([c for c in (task.get("extra_context") or {}).get("validation_cases", []) if c.get("revised")])}
 ## 方案 / 实现 / 构建单测 / 自测 / 审查摘要
 ### 方案
 {plan_md[:2000]}

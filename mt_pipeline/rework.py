@@ -15,12 +15,12 @@ from mt_pipeline.repo_pool import _is_ignored_untracked
 from mt_pipeline.stage_results import business_items
 
 
-def plan_cases(plan: str) -> list[dict]:
+def plan_cases(plan: str, *, rows: dict[str, int] | None = None) -> list[dict]:
     """提取方案自测表中的稳定编号。兼容旧方案的无编号三列表。"""
     cases = []
     active = False
     level = 0
-    for line in plan.splitlines():
+    for index, line in enumerate(plan.splitlines()):
         heading = re.match(r"^(#+)\s+", line)
         if heading and (not active or len(heading[1]) <= level):
             active = bool(re.search(r"自测(?:验证)?清单|验收场景|自测方案", line))
@@ -41,6 +41,8 @@ def plan_cases(plan: str) -> list[dict]:
             raise ValueError(f"自测清单 {key} 缺少场景或预期")
         if any(c["id"] == key for c in cases):
             raise ValueError(f"方案自测清单编号重复 {key}，请在方案中更正")
+        if rows is not None:
+            rows[key] = index
         cases.append({"id": key, "scenario": scenario, "title": " | ".join(title)})
     return cases
 

@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from mt_pipeline import case_revision
 from mt_pipeline.config import AppConfig
 from mt_pipeline.db import Database
 from mt_pipeline.mr_deliver import _build_deliver_env
@@ -584,7 +585,15 @@ def parse_mr_triage_markdown(
             decision = _normalize_triage_decision(str(item.get("decision") or ""))
             dup_raw = item.get("duplicate_of")
             dup_str = str(dup_raw).strip() if dup_raw not in (None, "", False) else ""
+            suggestions = []
+            proposed = item.get("case_changes")
+            for change in proposed if isinstance(proposed, list) else []:
+                try:
+                    suggestions.append(case_revision.CaseChange.model_validate(change).model_dump())
+                except ValueError:
+                    continue  # 不可信建议不能变成审批输入，其他意见仍可正常核实
             result[nid] = {
+                "case_changes": suggestions,
                 "decision": decision,
                 "summary": str(item.get("summary") or "").strip()[:300],
                 "duplicate_of": dup_str,
@@ -1513,6 +1522,8 @@ class MrReviewPoller:
         override_escalation: bool = False,
         watch_override: Optional[Dict[str, Any]] = None,
         retest_ids: Optional[List[str]] = None,
+        case_changes: Optional[List[case_revision.CaseChange]] = None,
+        selftest_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """把选中的（或全部）待处理 MR 评论一次性打包触发修复（受 retries / escalateAfter 保护）。
 
@@ -1556,6 +1567,25 @@ class MrReviewPoller:
             raise MrWatchError("未匹配到指定的评审评论")
         if retest_ids is None:
             retest_ids = suggest_retest(chosen, task)
+
+        if (task.get("extra_context") or {}).get("pending_case_changes"):
+            raise MrWatchError("请先处理编码提出的验收变更")
+        if case_changes:
+            if (selftest_mode or task["selftest_mode"]) == "unit_only":
+                raise MrWatchError("修订验收后必须执行业务自测")
+            if wanted != {int(c["note_id"]) for c in chosen}:
+                raise MrWatchError("选中的评论已变化，请刷新核对")
+            try:
+                source = "MR 评论 " + "、".join(map(str, sorted(wanted)))
+                self.runner.confirm_rework_cases(task_id, case_changes, source)
+            except ValueError as exc:
+                raise MrWatchError(str(exc)) from exc
+            if retest_ids:
+                retest_ids = sorted(set(retest_ids).union(c.id for c in case_changes))
+        if selftest_mode and selftest_mode != task.get("selftest_mode"):
+            self.db.update_task(task_id, selftest_mode=selftest_mode)
+            self.db.add_event(task_id, "SELFTEST_MODE_CHANGED",
+                              f"MR 评审合并修复前切换自测模式：{task.get('selftest_mode')} → {selftest_mode}")
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         next_round = int(watch.get("fix_rounds") or 0) + 1

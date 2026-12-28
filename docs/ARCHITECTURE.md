@@ -132,6 +132,9 @@ flowchart LR
   环境、权限、预算受阻时标 `blocked`。全部跳过、打卡未完成或缺报告时停在自测阶段，续测保留通过项和明确排除项。
   部分可选场景跳过时标黄并列出编号。业务失败时标红，附上已有审查意见停在 `WAIT_REVIEW_DECISION`，不再重跑审查。
   失败项须复测通过。忽略审查、重跑草稿、切至仅单测或强行交付均不能清除失败记录。
+- MR 核实的 `case_changes` 只用于展示建议。用户在 MR 修复、审查打回或人工返工时勾选修订，系统核对原预期后同步方案、需求解读和 `validation_cases`，在 `CASE_REVISED` 记录来源与新旧值。
+  编码报告的 `CASE_CHANGES` 非空时，任务停在 `WAIT_REVIEW_DECISION`，由 `POST /api/tasks/{task_id}/case-decision` 确认或保留原预期，再继续构建。
+  已有本地自测失败的任务也可从同一入口修订并补测。先核对原工作树和方案指纹，沿用未变的通过项，修订项记入 `revision_required`，不能跳过。审查按新方案重新核对。
 - 编译通过后先审查、再自测。`selftest_gate.status=pending` 表示本轮还没自测，此时不能起草或交付，忽略审查会继续到自测。
   `retest.review` 记录审查时的代码标识和是否放行。`runner._advance_checks` 按这两项决定下一步，同一份代码不重复审查，代码变了才重审。
 - 返工按本轮实际改动分级，结果记在 `extra_context.retest.scope`：
@@ -258,6 +261,7 @@ sequenceDiagram
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`，续测保护 `resuming` 防止 `init` 清空已通过项）与后台监控（失败/排查、超时未打卡控制群告警） |
 | `mt_pipeline/stage_results.py` | 解析编码完成度，识别待核对的表结构变更，核验自测打卡和本轮交付证据 |
 | `mt_pipeline/rework.py` | 提取固定验收清单，比较多仓返工前后实际改动，决定是否复用证据和复测哪些场景 |
+| `mt_pipeline/case_revision.py`、`web/static/case-revision.js` | 人工修订验收预期、同步文档和复测范围、显示清单可用状态 |
 | `mt_pipeline/selftest_timeout.py` | 自测「按打卡续期」超时策略：连续 `selftest_idle_timeout_min` 分钟无打卡/报告落盘才终止（取代固定 1800s 硬顶），每满 `selftest_long_run_alert_min` 分钟控制群提醒一次 |
 | `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播、每轮提示词文件路径 |
 | `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |

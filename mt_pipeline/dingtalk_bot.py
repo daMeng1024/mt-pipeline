@@ -1937,6 +1937,8 @@ class DingTalkControlPoller:
         tid = int(task["id"])
         if self.runner.is_running(tid):
             return f"#{task['zentao_id']} 正在运行中。"
+        if (task.get("extra_context") or {}).get("pending_case_changes"):
+            return "编码发现验收口径冲突，请先在工作台核对原预期和新预期。"
         if decision == "ignore" and (blocker := ignore_review_blocker(task)):
             return blocker
         merged_note, img_cnt = self._append_dingtalk_media(

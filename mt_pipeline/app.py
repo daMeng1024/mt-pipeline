@@ -40,7 +40,7 @@ from mt_pipeline.cron_ai import CronAiAssistant, build_cron_ai_router
 from mt_pipeline.memory_web import MemoryWebProxy, build_memory_router
 from mt_pipeline.odc_tickets import OdcTicketDesk, build_odc_router
 from mt_pipeline.db import Database
-from mt_pipeline import plan_review, requirement_sync, rework
+from mt_pipeline import case_revision, plan_review, requirement_sync, rework
 from mt_pipeline.engines import format_takeover_command
 from mt_pipeline.engine_defaults import GlobalEngineDefaultsManager
 from mt_pipeline.engine_models import EngineModelCatalog
@@ -2005,6 +2005,29 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         )
         return {"ok": True, "images": valid_imgs}
 
+    @app.post("/api/tasks/{task_id}/case-decision")
+    def decide_cases(task_id: int, req: case_revision.CaseDecision) -> Dict[str, Any]:
+        if not ctx.db.get_task(task_id):
+            raise HTTPException(404, "任务不存在")
+        try:
+            ctx.runner.decide_cases(task_id, req)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True}
+
+    def _confirm_changes(task, req, source):
+        if (task.get("extra_context") or {}).get("pending_case_changes"):
+            raise HTTPException(409, "请先确认编码提出的验收修订")
+        if not req.case_changes:
+            return
+        mode = req.selftest_mode.value if req.selftest_mode else task["selftest_mode"]
+        if mode == "unit_only" or getattr(req, "decision", "fix") != "fix":
+            raise HTTPException(409, "修订验收后必须执行业务自测，不能忽略或仅跑单测")
+        try:
+            ctx.runner.confirm_rework_cases(task["id"], req.case_changes, source)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     # ---------- 独立审查 P0 阻断决策 ----------
     @app.post("/api/tasks/{task_id}/review-decision")
     def review_decision(task_id: int, req: ReviewDecisionRequest) -> Dict[str, Any]:
@@ -2035,6 +2058,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 else "人工复核附带截图后忽略本次阻断："
             ),
         )
+        _confirm_changes(task, req, "审查打回")
         if req.decision == "fix" and req.selftest_mode is not None:
             new_mode = req.selftest_mode.value
             if new_mode != task.get("selftest_mode"):
@@ -2098,6 +2122,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if not merged_fb.strip():
             raise HTTPException(status_code=400, detail="请填写代码修改意见或附带截图")
         _check_retest_ids(task, req.retest_ids)
+        _confirm_changes(task, req, "人工返工")
         if req.selftest_mode is not None:
             new_mode = req.selftest_mode.value
             if new_mode != task.get("selftest_mode"):
@@ -2481,15 +2506,6 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             default_text="请结合下方附带截图修复选中的 MR 评审意见：",
         )
         try:
-            if req.selftest_mode is not None:
-                new_mode = req.selftest_mode.value
-                if new_mode != task.get("selftest_mode"):
-                    ctx.db.update_task(task_id, selftest_mode=new_mode)
-                    ctx.db.add_event(
-                        task_id,
-                        "SELFTEST_MODE_CHANGED",
-                        f"MR 评审合并修复前切换自测模式：{task.get('selftest_mode')} → {new_mode}",
-                    )
             res = ctx.mr_poller.trigger_batch_fix(
                 task_id,
                 note_ids=req.note_ids,
@@ -2497,6 +2513,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 fresh_session=req.fresh_session,
                 override_escalation=req.override_escalation,
                 retest_ids=req.retest_ids,
+                case_changes=req.case_changes,
+                selftest_mode=req.selftest_mode.value if req.selftest_mode else None,
             )
             if isinstance(res, dict):
                 res["images"] = valid_imgs
@@ -2952,6 +2970,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
+        if (task.get("extra_context") or {}).get("pending_case_changes"):
+            raise HTTPException(409, "请先确认编码提出的验收修订")
         target = req.stage or task.get("current_stage") or "intake"
         if target in ("draft_mr", "deliver") and (blocker := selftest_blocker(task)):
             raise HTTPException(status_code=409, detail=blocker)

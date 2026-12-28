@@ -1392,9 +1392,14 @@ function renderDetail() {
   ` : '';
 
   // 独立审查 P0 / 需求缺失 / 越界阻断决策横幅
-  const reviewDecisionHtml = t.status === 'WAIT_REVIEW_DECISION' ? `
+  const casePending = t.extra_context?.pending_case_changes?.length;
+  const reviseFailed = !casePending && selfBlocked && !t.is_running && t.selftest_mode === 'auto_local'
+    && ['WAIT_REVIEW_DECISION', 'FAILED'].includes(t.status) && ['review', 'selftest'].includes(t.current_stage)
+    ? revisionEditor(t, 'resume') : '';
+  const reviewDecisionHtml = casePending ? revisionEditor(t, 'pending') : t.status === 'WAIT_REVIEW_DECISION' ? `
     <div class="gate-banner" style="border-color:#dc2626;background:#fef2f2;">
       <h3 style="color:#991b1b;">${selfBlocked ? '请一并核对自测与审查问题' : keySkipped ? `关键场景 ${esc(selfGate.key_skipped.join('、'))} 未验证，请决定补测或接受` : selfPending ? '独立审查发现阻断问题，自测还没开始，请决策' : '独立审查发现阻断问题，请决策'}</h3>
+      ${revisionEditor(t, 'review')}
       ${pickListHtml(`decision-${t.id}`, t.review_issues, {
         title: '勾选本轮要修复的审查意见，P2 默认不勾',
         checked: text => !text.startsWith('[P2]'),
@@ -1435,7 +1440,7 @@ function renderDetail() {
   const waitStageMap = {
     WAIT_PLAN_APPROVAL: { stage: 'analyze', label: '3.方案（闸门 A 方案审批）' },
     WAIT_MANUAL_SELFTEST: { stage: 'selftest', label: '7.自测（人工本地自测确认）' },
-    WAIT_REVIEW_DECISION: { stage: 'review', label: '6.审查（独立审查阻断决策）' },
+    WAIT_REVIEW_DECISION: { stage: 'review', label: casePending ? '验收标准待确认' : '6.审查（独立审查阻断决策）' },
     WAIT_MR_APPROVAL: { stage: 'draft_mr', label: '8.MR草稿（闸门 B 勾选文件交付）' },
   };
   const waitTarget = waitStageMap[t.status];
@@ -1951,6 +1956,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     tabBody = `
       ${manualSelfHtml}
       ${selfNotice}
+      ${reviseFailed}
       ${retest?.reason ? `<p><strong>${retest.ids?.length ? '定向复测' : ['unchanged', 'docs', 'tests'].includes(retest.scope) ? '复用验证' : '完整回归'}</strong> · ${esc(retest.reason)} ${esc((retest.ids || []).join('、'))}</p>` : ''}
       ${prepSelfCard}
       <div class="section-card">
@@ -1973,7 +1979,8 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const rRev = latestRunOf('review');
     const revDone = rRev?.status === 'SUCCESS' && t.status !== 'WAIT_REVIEW_DECISION' && !(t.is_running && t.current_stage === 'review');
     tabBody = `
-      ${selfNotice}
+      ${casePending ? '' : selfNotice}
+      ${reviseFailed}
       ${reviewDecisionHtml}
       <div class="section-card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
@@ -4808,7 +4815,8 @@ async function submitReviewDecision(taskId, decision) {
   try {
     await api(`/api/tasks/${taskId}/review-decision`, {
       method: 'POST',
-      body: JSON.stringify({ decision, note, images, fresh_session, selftest_mode }),
+      body: JSON.stringify({ decision, note, images, fresh_session, selftest_mode,
+        case_changes: decision === 'fix' ? selectedRevisions('review') : [] }),
     });
     clearSlot('reviewDecision');
     state.userPinnedTab = false;
@@ -4914,7 +4922,8 @@ async function triggerMrWatchFix(taskId) {
   try {
     const res = await api(`/api/tasks/${taskId}/mr-watch/fix`, {
       method: 'POST',
-      body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation, selftest_mode, retest_ids }),
+      body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation, selftest_mode, retest_ids,
+        case_changes: selectedRevisions('mr') }),
     });
     clearSlot('mrWatchFix');
     note_ids.forEach(nid => { delete state.mrCheckedNotes[nid]; });
@@ -4990,7 +4999,7 @@ function mrRetestHtml(t, mw) {
   const cases = t?.extra_context?.validation_cases || [];
   const chosen = (mw?.pending_comments || []).filter(isMrCommentChecked);
   const ids = suggestedRetestIds(chosen, cases, t?.extra_context?.selftest_gate?.failed_ids);
-  return pickListHtml(
+  return revisionEditor(t, 'mr', chosen) + pickListHtml(
     mrRetestListId(t?.id, chosen.map(c => c.note_id)),
     cases.map(c => `${c.id} ${c.scenario} ${c.title}`),
     {
@@ -6434,7 +6443,7 @@ function openCodeFeedbackModal(taskId) {
   document.getElementById('codeFeedbackIssues').innerHTML = pickListHtml(`feedback-${taskId}`, t?.review_issues, {
     title: '最近一次审查意见，勾选本轮要改的，未勾选的只保留记录',
   });
-  document.getElementById('codeFeedbackRetest').innerHTML = pickListHtml(
+  document.getElementById('codeFeedbackRetest').innerHTML = revisionEditor(t, 'feedback') + pickListHtml(
     `retest-${taskId}`,
     (t?.extra_context?.validation_cases || []).map(c => `${c.id} ${c.scenario} ${c.title}`),
     { title: '指定复测场景，不勾选则由系统按实际改动判断', open: false },
@@ -6473,7 +6482,7 @@ async function submitCodeFeedbackModal() {
   try {
     await api(`/api/tasks/${taskId}/code-feedback`, {
       method: 'POST',
-      body: JSON.stringify({ feedback, images, fresh_session, selftest_mode, retest_ids }),
+      body: JSON.stringify({ feedback, images, fresh_session, selftest_mode, retest_ids, case_changes: selectedRevisions('feedback') }),
     });
     clearSlot('codeFeedbackModal');
     closeModal('codeFeedbackModal');
