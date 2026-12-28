@@ -1914,15 +1914,15 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const rBuild = latestRunOf('build_test');
     const buildDone = rBuild?.status === 'SUCCESS' && !(t.is_running && t.current_stage === 'build_test');
     const rPrepBuild = latestRunOf('prep_test_data');
-    const prepBuildCard = (rPrepBuild || art.selftest_data_md) ? renderCard({
+    const prepBuildCard = (rPrepBuild || art.selftest_data_md || art.selftest_data_invalid) ? renderCard({
       key: 'build_prep_data',
       title: '🧪 并行测试数据准备（docs/selftest-data.md · 与编码/构建并行）',
       rightHtml: `
-        ${rPrepBuild ? nodeBadge(rPrepBuild, rPrepBuild.status === 'RUNNING' ? '准备中' : (rPrepBuild.status === 'SUCCESS' ? '已备妥' : '已降级')) : ''}
+        ${rPrepBuild ? nodeBadge({ ...rPrepBuild, summary: prepStatus(art, rPrepBuild) }) : esc(prepStatus(art))}
         ${art.selftest_data_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/selftest_data" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
       `,
       defaultOpen: Boolean(rPrepBuild && rPrepBuild.status === 'RUNNING'),
-      bodyHtml: `<div class="md-body">${renderMarkdown(art.selftest_data_md || '（后台协线程正在通过正常业务流程预造测试数据...）')}</div>`,
+      bodyHtml: `<div class="md-body">${renderMarkdown(art.selftest_data_md || prepStatus(art, rPrepBuild))}</div>`,
     }) : '';
     tabBody = `
       <div class="section-card">
@@ -1943,15 +1943,15 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const selfDone = !selfBlocked && !selfPending && selfGate.status !== 'warn' && (rSelf?.status === 'SUCCESS' || (Boolean(art.selftest_report_md) && ['DRAFTING_MR', 'WAIT_MR_APPROVAL', 'DELIVERING', 'DELIVERED'].includes(t.status)))
       && t.status !== 'WAIT_MANUAL_SELFTEST' && !(t.is_running && t.current_stage === 'selftest');
     const rPrepSelf = latestRunOf('prep_test_data');
-    const prepSelfCard = (art.selftest_data_md || rPrepSelf) ? renderCard({
+    const prepSelfCard = (art.selftest_data_md || rPrepSelf || art.selftest_data_invalid) ? renderCard({
       key: 'selftest_prep_data',
-      title: '🧪 已提前准备的测试数据清单（docs/selftest-data.md）',
+      title: '🧪 测试数据准备清单（docs/selftest-data.md）',
       rightHtml: `
-        ${rPrepSelf ? nodeBadge(rPrepSelf, rPrepSelf.status === 'SUCCESS' ? '已备妥' : (rPrepSelf.status === 'RUNNING' ? '准备中' : '已降级')) : ''}
+        ${rPrepSelf ? nodeBadge({ ...rPrepSelf, summary: prepStatus(art, rPrepSelf) }) : esc(prepStatus(art))}
         ${art.selftest_data_md ? `<a class="mini-btn" href="/api/tasks/${t.id}/docs/selftest_data" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>` : ''}
       `,
       defaultOpen: t.status === 'WAIT_MANUAL_SELFTEST',
-      bodyHtml: `<div class="md-body">${renderMarkdown(art.selftest_data_md || '（暂无预造测试数据清单）')}</div>`,
+      bodyHtml: `<div class="md-body">${renderMarkdown(art.selftest_data_md || prepStatus(art, rPrepSelf))}</div>`,
     }) : '';
     tabBody = `
       ${manualSelfHtml}

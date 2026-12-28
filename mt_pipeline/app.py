@@ -1527,7 +1527,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if not entry:
             raise HTTPException(status_code=404, detail=f"不支持的文档类型: {kind}")
         doc_path, doc_label = entry
-        content = ws.read_text(doc_path).strip()
+        content = (ws.valid_selftest_data() if kind == "selftest_data" else ws.read_text(doc_path)).strip()
         if kind == "zentao" and "[图片:" in content:
             hydrated_doc = hydrate_zentao_markdown_images(
                 content,

@@ -792,6 +792,14 @@ def build_mr_triage_prompt(
 """
 
 
+_DATA_FORMAT = """只写本轮指定的临时文件，不要改正式清单或沿用上轮输出路径。完整清单必须依次使用以下四个二级标题，
+每段必须有正文，无内容写“无”。场景数据使用 Markdown 表格或列表，每项标明状态和业务单号或待办原因。
+## 场景数据
+## 只读核验
+## 待还原数据
+## 本地待办"""
+
+
 def build_prep_selftest_data_prompt(
     *,
     config: AppConfig,
@@ -857,6 +865,7 @@ def build_prep_selftest_data_prompt(
 2. **只读 SQL 核验快照**：贴出关键单据在测试库中的当前状态字段回读结果，确保状态干净可用。
 3. **待还原存量基础数据清单**：列出临时通过页面修改过的共享商品/配置原值（若无写“无”）。
 4. **本地新服务启动后待办提示**：给后续自测阶段（或人工自测）的一步到位操作指引。
+{_DATA_FORMAT}
 """
 
 
@@ -895,11 +904,12 @@ def build_prep_selftest_data_delta_prompt(
 ## 最新编码实现报告摘要
 {implement_report[:3500]}{sql_block}
 
-## 阶段 A 已准备的测试数据清单（{workspace.selftest_data_path}）
+## 阶段 A 已准备的测试数据清单（以下为摘要，合并前只读查看完整的 {workspace.docs_dir / "selftest-data.md"}）
 {existing_data_md[:5000]}
 
 ## 输出要求
 完成增量正常流程造数与只读核验后，将合并更新后的完整最新清单覆盖写入 `{workspace.selftest_data_path}`，并在修改处注明 `[阶段 B 按编码差异更新]`。
+{_DATA_FORMAT}
 """
 
 
@@ -966,10 +976,10 @@ def build_selftest_prompt(
     )
     stall_min = config.pipeline.selftest_stall_alert_min
     ext_guard = render_external_api_guard_block(task)
-    prepped_data_md = workspace.read_text(workspace.selftest_data_path).strip()
+    prepped_data_md = workspace.valid_selftest_data().strip()
     prepped_data_block = (
-        f"\n## 已提前并行准备好的测试数据清单（{workspace.selftest_data_path}，请优先直接使用）\n"
-        "> 说明：下方单据/前置原料已在编码与编译期间通过正常业务流程提前备妥，请直接拿对应单号验证，避免重复大海捞针摸库造数；仅对标注「留待本地新服务启动后执行」或已被消耗的场景按正常页面/接口流程补造（严禁直接写库 `INSERT/UPDATE`）。\n\n"
+        f"\n## 已提前并行准备好的测试数据清单（{workspace.selftest_data_path}，先核验并补齐差异）\n"
+        "> 清单可能沿用上轮数据。先核验当前状态和本轮场景，复用可用单据。缺失、已消耗或条件变化的场景按正常页面或接口补齐，严禁直接写库。\n\n"
         f"{prepped_data_md[:5500]}\n"
         if prepped_data_md
         else ""
@@ -1096,9 +1106,9 @@ def build_selftest_resume_prompt(
         else ""
     )
     ext_guard = render_external_api_guard_block(task)
-    prepped_data_md = workspace.read_text(workspace.selftest_data_path).strip()
+    prepped_data_md = workspace.valid_selftest_data().strip()
     prepped_resume_block = (
-        f"\n## 已提前准备好的测试数据清单（{workspace.selftest_data_path}）\n{prepped_data_md[:4000]}\n"
+        f"\n## 已提前准备好的测试数据清单（{workspace.selftest_data_path}，先核验并补齐差异）\n{prepped_data_md[:4000]}\n"
         if prepped_data_md and not is_same_session
         else ""
     )

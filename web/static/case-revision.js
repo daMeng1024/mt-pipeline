@@ -75,3 +75,11 @@ async function decideCases(taskId, scope, keepOriginal = false) {
     await loadTasks();
   } catch (e) { alert('验收修订失败：' + e.message); }
 }
+
+function prepStatus(art, run) {
+  if (art.selftest_data_invalid) return '清单无效，已排除，交由自测补齐';
+  if (run?.status === 'FAILED') return art.selftest_data_md
+    ? '更新失败，沿用上次有效清单，需核验并补齐差异' : '准备失败，暂无可用清单';
+  if (run?.status === 'RUNNING') return '准备中';
+  return art.selftest_data_md ? '已有清单' : '暂无可用清单';
+}

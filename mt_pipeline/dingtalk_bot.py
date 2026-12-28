@@ -1227,7 +1227,7 @@ class DingTalkControlPoller:
             "mr_triage": (ws.mr_triage_path, "mr-triage.md"),
         }
         doc_path, suffix = path_map[kind]
-        content = ws.read_text(doc_path).strip()
+        content = (ws.valid_selftest_data() if kind == "selftest_data" else ws.read_text(doc_path)).strip()
         if not content:
             return f"#{task['zentao_id']} 暂无 {title}。"
 

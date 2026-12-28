@@ -14,13 +14,14 @@ import hashlib
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import Database
-from mt_pipeline.engines import EngineResult, is_missing_session_error
+from mt_pipeline.engines import EngineResult, detect_quota_or_rate_limit_error, is_missing_session_error
 from mt_pipeline.models import SelftestMode
 from mt_pipeline.workspace import TaskWorkspace
 
@@ -126,6 +127,18 @@ class _TaskPrepHandle:
     threads: List[threading.Thread] = field(default_factory=list)
 
 
+class _PrepWorkspace(TaskWorkspace):
+    """每次引擎调用独占一个候选文件，正式清单仅由协调器发布。"""
+
+    def __init__(self, ws: TaskWorkspace) -> None:
+        super().__init__(ws.root, ws.dir)
+        self.candidate = self.docs_dir / f".prep-{uuid.uuid4().hex}.md"
+
+    @property
+    def selftest_data_path(self) -> Path:
+        return self.candidate
+
+
 class SelftestDataPrepManager:
     """管理单任务后台测试数据准备（阶段 A 预造 + 阶段 B 编码差异增量补造 + SELFTEST 前限时汇合）。"""
 
@@ -158,11 +171,9 @@ class SelftestDataPrepManager:
         with self._lock:
             h = self._handles.get(task_id)
             if h is None or h.cancel_event.is_set():
-                # 若旧句柄所有线程已结束且曾被取消，创建新句柄供新一轮重跑使用
-                alive = [t for t in (h.threads if h else []) if t.is_alive()]
-                if h is None or not alive:
-                    h = _TaskPrepHandle()
-                    self._handles[task_id] = h
+                # 超时线程即使仍在收尾，也不允许复用它的取消标记或发布权限。
+                h = _TaskPrepHandle()
+                self._handles[task_id] = h
             return h
 
     def _register_thread(self, handle: _TaskPrepHandle, th: threading.Thread) -> None:
@@ -180,8 +191,40 @@ class SelftestDataPrepManager:
         """通知该任务的后台造数子进程立即终止（用于任务停止、编译彻底失败或汇合超时）。"""
         with self._lock:
             h = self._handles.get(task_id)
-        if h is not None:
-            h.cancel_event.set()
+            if h is not None:
+                h.cancel_event.set()
+
+    def _publish_data(self, task_id: int, handle: _TaskPrepHandle, ws: TaskWorkspace, result: EngineResult,
+                      draft: _PrepWorkspace, plan_fp: str, delta: str, *, incremental: bool = False) -> str:
+        """只发布完整清单。取消、旧轮次和过期方案均不得替换最后一次有效结果。"""
+        error = result.fuse_reason or result.error_summary or detect_quota_or_rate_limit_error(result.output_text)
+        if error or result.exit_code or result.budget_exceeded:
+            return error or ("预算超限" if result.budget_exceeded else f"引擎退出码 {result.exit_code}")
+        path = draft.candidate
+        if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
+            return "未生成独立的测试数据清单"
+        text = draft.read_text(path).strip()
+        if not ws.usable_data_text(text):
+            return "清单为空、包含引擎错误或缺少结构化内容"
+        sections = re.split(r"(?m)^## (场景数据|只读核验|待还原数据|本地待办)\s*$", text)
+        if sections[1::2] != ["场景数据", "只读核验", "待还原数据", "本地待办"] or not all(
+            section.strip() for section in sections[2::2]
+        ):
+            return "清单缺少完整的场景数据、只读核验、待还原数据或本地待办"
+        if not re.search(r"(?m)^\s*(?:[-*+] |\||\d+[.、] )", sections[2]):
+            return "缺少场景数据明细"
+        if incremental and "[阶段 B 按编码差异更新]" not in text:
+            return "未标明本轮增量变更"
+        draft.write_text(path, text, stamp_updated_at=True)
+        with self._lock:
+            if self._handles.get(task_id) is not handle or handle.cancel_event.is_set():
+                return "本轮已取消或已失效"
+            if compute_plan_fingerprint(ws.read_text(ws.plan_path)) != plan_fp:
+                return "准备期间方案已更新"
+            path.replace(ws.selftest_data_path)
+            self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                prep_data_plan_fp=plan_fp, prep_data_last_delta=delta))
+        return ""
 
     def wait_idle(self, task_id: int, timeout: float = 5.0) -> None:
         with self._lock:
@@ -206,7 +249,7 @@ class SelftestDataPrepManager:
             return False
         plan_fp = compute_plan_fingerprint(plan_text)
         extra = task.get("extra_context") or {}
-        existing_data = ws.read_text(ws.selftest_data_path).strip()
+        existing_data = ws.valid_selftest_data().strip()
 
         if existing_data and extra.get("prep_data_plan_fp") == plan_fp:
             # 同版本方案已造过基础数据（例如回炉小修），不重复全量预造，等编码结束按 TEST_DATA_DELTA 增量检查
@@ -306,6 +349,7 @@ class SelftestDataPrepManager:
     ) -> bool:
         from mt_pipeline.prompts import build_prep_selftest_data_prompt
 
+        draft = None
         run_id: Optional[int] = None
         try:
             task = self.db.get_task(task_id)
@@ -316,22 +360,18 @@ class SelftestDataPrepManager:
             eng_cfg = self._resolve_stage_engine(task, STAGE_PREP_TEST_DATA)
             eng_cfg.readonly = False
 
+            draft = _PrepWorkspace(ws)
             impl_report = (
                 ws.read_text(ws.implement_report_path) if include_impl_report else ""
             )
             prompt = build_prep_selftest_data_prompt(
                 config=self.config,
                 task=task,
-                workspace=ws,
+                workspace=draft,
                 repo_path=repo_path,
                 extra_instructions=extra_instructions,
                 implement_report=impl_report,
                 pending_sql_files=list_pending_sql_files(ws),
-            )
-            before_mtime = (
-                ws.selftest_data_path.stat().st_mtime
-                if ws.selftest_data_path.exists()
-                else 0.0
             )
             self.db.add_event(
                 task_id,
@@ -345,21 +385,12 @@ class SelftestDataPrepManager:
                 prompt=prompt,
                 repo_path=repo_path,
                 task=task,
-                workspace=ws,
+                workspace=draft,
                 resume_session_id=None,
                 cwd_override=ws.dir,
                 extra_dirs_override=[repo_path],
                 cancel_event_override=handle.cancel_event,
             )
-            after_mtime = (
-                ws.selftest_data_path.stat().st_mtime
-                if ws.selftest_data_path.exists()
-                else 0.0
-            )
-            if after_mtime <= before_mtime and result.output_text.strip():
-                ws.write_text(ws.selftest_data_path, result.output_text.strip() + "\n")
-
-            data_md = ws.read_text(ws.selftest_data_path).strip()
             if result.cancelled or handle.cancel_event.is_set():
                 self.db.finish_step_run(
                     run_id,
@@ -373,17 +404,9 @@ class SelftestDataPrepManager:
                 )
                 return False
 
-            if (
-                result.exit_code != 0
-                or result.budget_exceeded
-                or bool(result.fuse_reason)
-                or not data_md
-            ):
-                err_reason = (
-                    result.fuse_reason
-                    or result.error_summary
-                    or ("输出为空" if not data_md else f"退出码 {result.exit_code}")
-                )
+            absorbed_delta = extract_test_data_delta(impl_report) if include_impl_report else ""
+            err_reason = self._publish_data(task_id, handle, ws, result, draft, plan_fp, absorbed_delta)
+            if err_reason:
                 self.db.finish_step_run(
                     run_id,
                     status="FAILED",
@@ -401,17 +424,6 @@ class SelftestDataPrepManager:
                 )
                 return False
 
-            absorbed_delta = (
-                extract_test_data_delta(impl_report) if include_impl_report else ""
-            )
-            if after_mtime > before_mtime:
-                ws.touch_report_updated_at(ws.selftest_data_path)
-
-            def _record_fp(extra: Dict[str, Any]) -> None:
-                extra["prep_data_plan_fp"] = plan_fp
-                extra["prep_data_last_delta"] = absorbed_delta
-
-            self.db.mutate_extra_context(task_id, _record_fp)
             self.db.finish_step_run(
                 run_id,
                 status="SUCCESS",
@@ -442,6 +454,9 @@ class SelftestDataPrepManager:
                 f"后台测试数据准备异常（已软降级不阻断主流程）：{str(exc)[:240]}",
             )
             return False
+        finally:
+            if draft:
+                draft.candidate.unlink(missing_ok=True)
 
     def _worker_phase_b_or_catchup(
         self,
@@ -463,6 +478,7 @@ class SelftestDataPrepManager:
             if handle.cancel_event.is_set():
                 return
             run_id: Optional[int] = None
+            draft = None
             try:
                 task = self.db.get_task(task_id)
                 if not task or not should_enable_data_prep(self.config, task):
@@ -470,7 +486,7 @@ class SelftestDataPrepManager:
                 ws = self._load_workspace(task)
                 plan_text = ws.read_text(ws.plan_path)
                 plan_fp = compute_plan_fingerprint(plan_text)
-                existing_data = ws.read_text(ws.selftest_data_path).strip()
+                existing_data = ws.valid_selftest_data().strip()
 
                 # 情况 1：此前尚未生成 selftest-data.md（如单跑 build_test 或阶段 A 未跑）-> 直接带编码报告跑一次完整预造
                 if not existing_data:
@@ -504,10 +520,11 @@ class SelftestDataPrepManager:
                     eng_cfg.engine,
                     raw_prev_sid,
                 )
+                draft = _PrepWorkspace(ws)
                 prompt = build_prep_selftest_data_delta_prompt(
                     config=self.config,
                     task=task,
-                    workspace=ws,
+                    workspace=draft,
                     repo_path=repo_path,
                     delta_note=delta,
                     implement_report=impl_report,
@@ -519,11 +536,6 @@ class SelftestDataPrepManager:
                     "PREP_DATA_DELTA_STARTED",
                     f"检测到编码期测试数据需求变化，趁构建单测并行增量更新：{delta[:120]}",
                 )
-                before_mtime = (
-                    ws.selftest_data_path.stat().st_mtime
-                    if ws.selftest_data_path.exists()
-                    else 0.0
-                )
                 run_id, result = self._execute_ai_step(
                     task_id=task_id,
                     stage=STAGE_PREP_TEST_DATA,
@@ -531,7 +543,7 @@ class SelftestDataPrepManager:
                     prompt=prompt,
                     repo_path=repo_path,
                     task=task,
-                    workspace=ws,
+                    workspace=draft,
                     resume_session_id=prev_sid,
                     cwd_override=ws.dir,
                     extra_dirs_override=[repo_path],
@@ -551,6 +563,10 @@ class SelftestDataPrepManager:
                         duration_ms=result.duration_ms,
                     )
                     self._clear_stage_session(task_id, STAGE_PREP_TEST_DATA)
+                    previous = draft.candidate
+                    previous.unlink(missing_ok=True)
+                    draft = _PrepWorkspace(ws)
+                    prompt = prompt.replace(str(previous), str(draft.candidate))
                     run_id, result = self._execute_ai_step(
                         task_id=task_id,
                         stage=STAGE_PREP_TEST_DATA,
@@ -558,21 +574,11 @@ class SelftestDataPrepManager:
                         prompt=prompt,
                         repo_path=repo_path,
                         task=task,
-                        workspace=ws,
+                        workspace=draft,
                         resume_session_id=None,
                         cwd_override=ws.dir,
                         extra_dirs_override=[repo_path],
                         cancel_event_override=handle.cancel_event,
-                    )
-
-                after_mtime = (
-                    ws.selftest_data_path.stat().st_mtime
-                    if ws.selftest_data_path.exists()
-                    else 0.0
-                )
-                if after_mtime <= before_mtime and result.output_text.strip():
-                    ws.write_text(
-                        ws.selftest_data_path, result.output_text.strip() + "\n"
                     )
 
                 if result.cancelled or handle.cancel_event.is_set():
@@ -588,16 +594,8 @@ class SelftestDataPrepManager:
                     )
                     return
 
-                if (
-                    result.exit_code != 0
-                    or result.budget_exceeded
-                    or bool(result.fuse_reason)
-                ):
-                    err_reason = (
-                        result.fuse_reason
-                        or result.error_summary
-                        or f"退出码 {result.exit_code}"
-                    )
+                err_reason = self._publish_data(task_id, handle, ws, result, draft, plan_fp, delta, incremental=True)
+                if err_reason:
                     self.db.finish_step_run(
                         run_id,
                         status="FAILED",
@@ -615,14 +613,6 @@ class SelftestDataPrepManager:
                     )
                     return
 
-                if after_mtime > before_mtime:
-                    ws.touch_report_updated_at(ws.selftest_data_path)
-
-                def _save_delta(ex: Dict[str, Any]) -> None:
-                    ex["prep_data_last_delta"] = delta
-                    ex["prep_data_plan_fp"] = plan_fp
-
-                self.db.mutate_extra_context(task_id, _save_delta)
                 self.db.finish_step_run(
                     run_id,
                     status="SUCCESS",
@@ -651,3 +641,6 @@ class SelftestDataPrepManager:
                     "PREP_DATA_WARN",
                     f"增量更新测试数据异常（已软降级）：{str(exc)[:240]}",
                 )
+            finally:
+                if draft:
+                    draft.candidate.unlink(missing_ok=True)

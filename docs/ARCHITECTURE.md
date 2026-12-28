@@ -135,6 +135,7 @@ flowchart LR
 - MR 核实的 `case_changes` 只用于展示建议。用户在 MR 修复、审查打回或人工返工时勾选修订，系统核对原预期后同步方案、需求解读和 `validation_cases`，在 `CASE_REVISED` 记录来源与新旧值。
   编码报告的 `CASE_CHANGES` 非空时，任务停在 `WAIT_REVIEW_DECISION`，由 `POST /api/tasks/{task_id}/case-decision` 确认或保留原预期，再继续构建。
   已有本地自测失败的任务也可从同一入口修订并补测。先核对原工作树和方案指纹，沿用未变的通过项，修订项记入 `revision_required`，不能跳过。审查按新方案重新核对。
+- 基础和增量造数分别写入每次调用独占的临时 Markdown。协调器检查退出状态、清单四个章节、当前任务句柄与方案版本后，才原子替换正式清单并登记版本。失败只记告警，旧清单须先核验，历史报错文件不提供给下游。
 - 编译通过后先审查、再自测。`selftest_gate.status=pending` 表示本轮还没自测，此时不能起草或交付，忽略审查会继续到自测。
   `retest.review` 记录审查时的代码标识和是否放行。`runner._advance_checks` 按这两项决定下一步，同一份代码不重复审查，代码变了才重审。
 - 返工按本轮实际改动分级，结果记在 `extra_context.retest.scope`：

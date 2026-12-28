@@ -3866,7 +3866,7 @@ class PipelineRunner:
             self._publish_state(task_id)
             data_link_line = (
                 f"测试数据清单：{self._doc_url(task_id, 'selftest_data')}\n"
-                if ws.read_text(ws.selftest_data_path).strip()
+                if ws.valid_selftest_data().strip()
                 else ""
             )
             self._notify(

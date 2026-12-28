@@ -222,6 +222,24 @@ class TaskWorkspace:
     def selftest_data_path(self) -> Path:
         return self.docs_dir / "selftest-data.md"
 
+    @staticmethod
+    def usable_data_text(raw: str) -> bool:
+        """历史版本会把额度报错或引擎摘要当成清单，保留原件但不再提供给下游。"""
+        from mt_pipeline.engines import detect_quota_or_rate_limit_error
+
+        body = _UPDATED_AT_LINE_RE.sub("", raw).strip()
+        if not body or detect_quota_or_rate_limit_error(body) or re.search(
+            r"(?im)^\s*(?:[-*+>#]+\s*)?(?:error[:：]|you.ve hit your|rate limit|usage limit|api error|"
+            r"limit reached|额度(?:已耗尽|不足)|请求失败|\[mock\])", body
+        ):
+            return False
+        return bool(re.search(r"(?m)^\s*(?:[-*+] |\||\d+[.、] |#{1,6} .+\n.+)", body))
+
+    def valid_selftest_data(self) -> str:
+        """预造工作区的输出指向临时文件，读上轮已发布内容仍走正式路径。"""
+        raw = self.read_text(self.docs_dir / "selftest-data.md")
+        return raw if self.usable_data_text(raw) else ""
+
     @property
     def selftest_progress_path(self) -> Path:
         return self.docs_dir / "selftest-progress.json"
@@ -457,6 +475,7 @@ class TaskWorkspace:
         return {**data, "summary": summarize(data)}
 
     def snapshot_artifacts(self) -> Dict[str, Any]:
+        data = self.valid_selftest_data()
         return {
             "workspace_dir": str(self.dir),
             "zentao_md": self.read_text(self.zentao_md_path),
@@ -464,7 +483,8 @@ class TaskWorkspace:
             "plan_md": self.read_text(self.plan_path),
             "implement_report_md": self.read_text(self.implement_report_path),
             "build_test_report_md": self.read_text(self.build_test_report_path),
-            "selftest_data_md": self.read_text(self.selftest_data_path),
+            "selftest_data_md": data,
+            "selftest_data_invalid": not data and self.selftest_data_path.is_file(),
             "selftest_report_md": self.read_text(self.selftest_report_path),
             "acceptance_md": self.read_text(self.acceptance_path),
             "selftest_progress": self.read_selftest_progress(),
