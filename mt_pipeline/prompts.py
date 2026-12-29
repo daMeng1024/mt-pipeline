@@ -22,7 +22,15 @@ from mt_pipeline.workspace import TaskWorkspace
 
 CHAT_REPLY_START = "<!-- CHAT_REPLY_START -->"
 CHAT_REPLY_END = "<!-- CHAT_REPLY_END -->"
-IMPLEMENT_RESULT_RULE = """
+CODE_COMMENT_RULE = """
+## 代码注释（所有编码和修复轮次均适用）
+注释随代码一起补齐，不留给评审提，也不列为待确认项。写完后逐个检查本轮差异里的新增声明，缺的直接补上。
+- 本次新增的类、字段、常量、枚举项、方法（含 private）和依赖注入字段都要有注释。前端新增的函数和关键状态变量同样要写。
+- 注释写业务约束，不复述代码。例如空值口径、库存与状态口径、字段继承和重置规则、加锁或调用顺序的原因。
+- 文案或常量被其他地方依赖时要写明警示，例如日志前缀同时用于查询历史日志，改动后旧数据会匹配不上。
+- 改动已有方法的业务规则时，同步更新它的注释。只处理本次改动，不给无关旧代码补注释。
+"""
+IMPLEMENT_RESULT_RULE = CODE_COMMENT_RULE + """
 ## 本轮完成度（所有编码和修复轮次均适用）
 以本轮批准的验收清单为准。禁止自行改写需求解读、方案和验收项。若本次实现与原预期存在必须由人确认的冲突，
 在本轮报告 IMPL_STATUS 前独占一行写 CASE_CHANGES: [{"id":"2.4","before":"原预期全文","title":"建议新预期","reason":"变更依据"}]。
@@ -48,6 +56,25 @@ REVIEW_CHECKLIST = (
 )
 
 
+MANUAL_CONFIG_RULE = (
+    "菜单、按钮和角色授权一律由人工在 OA 资源管理页面配置，"
+    "不写 sys_resource、sys_resource_new、sys_permission 等权限表的变更 SQL，已批准方案里写了也不生成。"
+    "改为在「需手工配置」中逐条列出：上级菜单、类型、编码（与代码完全一致）、名称、需授权的角色、适用环境（测试、亿品、梦旋）。"
+    "其他 SQL 在亿品、梦旋内容相同时只出一份，首行注释写「亿品、梦旋都执行」，文件名不带 ep 或 mx。"
+    "只有语句确实不同才分开写，并说明差异。"
+)
+
+
+MISSING_TEST_DATA_RULE = (
+    "**缺数据先主动造，不能直接记受阻**：现成数据不够时，用其他出入库、调拨、采购、新建计划、配货等正常业务操作补齐。"
+    "一个商品或仓库走不通就换一个再试，优先用本任务自建的数据和没有他人未完成单据的商品。"
+    "造数同样受外部接口门禁限制，不改别人的单据，也不能连带改变别人单据的状态。"
+    "业务操作确实造不出来时才设 `blocked`，note 写明试过哪些办法、卡在哪、还差什么。"
+    "如果只差改测试库的状态，把修改 SQL 和回滚 SQL 写到任务工作区 `sql/testdata/`"
+    "（WHERE 带主键和原值，写明预期行数和影响），交给用户决定，不要自行执行，也不要放进 `sql/pending/`。"
+)
+
+
 PLAN_BOUNDARIES = (
     "逐项检查四个问题，相关的写入方案与验收场景，不适用的简述原因。"
     "①作废或撤销时关联单据如何处理？②并发修改和页面缓存如何校验？"
@@ -61,6 +88,9 @@ PLAN_BOUNDARIES = (
     "在场景列开头写 [关键]。它们被跳过时不算自测通过。"
     "准备、构建、单测、授权条件放在表外，后续修订不可将旧编号换成另一场景。"
     "涉及表结构变更时列明测试库前置条件，批准方案不授权执行 SQL。"
+    + MANUAL_CONFIG_RULE +
+    "有需手工配置的权限时，把测试环境配置和测试账号授权列为自测前置条件，"
+    "并在给用户的简明回复里提醒：自测前要先配好，否则相关场景会受阻。"
     "PDA 真机场景只列 DT40，不为 DT50 单列检查点。改动只针对 DT50 时才列 DT50。"
 )
 
@@ -598,7 +628,7 @@ def build_implement_prompt(
 
 ## 强约束（必须遵守）
 1. 只在{scope_desc}的当前分支 `{task.get('branch_name', '')}` 上做**最小改动**；禁止建 git worktree、禁止 `git commit`、禁止 `git push`、禁止修改无关文件或整文件格式化/改行尾。
-2. 严格按已批准的方案实现代码和对应聚焦单元测试；若涉及 DDL/配置 SQL，**不要放进业务仓库 git diff**，写入 `{workspace.sql_pending_dir}`（DDL 不写 `AFTER`、表级选项只写 `COMMENT` 和 `TABLEGROUP='total'`）。
+2. 严格按已批准的方案实现代码和对应聚焦单元测试；若涉及 DDL/配置 SQL，**不要放进业务仓库 git diff**，写入 `{workspace.sql_pending_dir}`（DDL 不写 `AFTER`、表级选项只写 `COMMENT` 和 `TABLEGROUP='total'`）。{MANUAL_CONFIG_RULE}
 3. 本阶段结束后，流水台程序会**独立按各绑定项目契约逐仓执行编译和聚焦单测（BUILD_TEST 硬门禁）**；你只需专注把代码和单测写正确，不要绕过构建锁直接跑重构建。
 4. 严禁虚报未执行过的验证。
 5. 写完后对照已批准方案逐条自查，再按以下清单检查全部改动（含前端），发现问题直接修好：{REVIEW_CHECKLIST}
@@ -616,6 +646,7 @@ def build_implement_prompt(
 - 实际修改与新增的文件清单（含单测类全路径）
 - 核心改动要点与方案差异（如有）
 - 待执行 SQL 文件路径（如有）
+- 需手工配置（菜单、按钮、角色授权，如有）
 - **测试数据差异标记（必须放在报告最末尾单独一行）**：若本次实际编码与已批准方案（`plan.md`）相比未改变所需测试数据类型与前置条件，写 `TEST_DATA_DELTA: NONE`；若编码期间调整了方案（如新增/改动了校验字段、状态流转条件、枚举或表结构）需要补充或更新造数类型，写 `TEST_DATA_DELTA: <一句话写清需新增或更新的测试数据类型与条件>`
 """
 
@@ -717,7 +748,7 @@ def build_fix_fresh_prompt(
 
 ## 强约束（必须遵守）
 1. 只在{scope_desc}当前分支 `{task.get('branch_name', '')}` 做**最小定点修复**；禁止 `git commit`、禁止 `git push`、禁止修改无关文件或格式化。
-2. 逐条核实问题清单，修复确凿缺陷并补齐已批准方案内的漏项和单测。遵守用户指定范围。意见与代码不符时在 `{workspace.implement_report_path}` 中用文件行号说明。
+2. 逐条核实问题清单，修复确凿缺陷并补齐已批准方案内的漏项和单测。遵守用户指定范围。意见与代码不符时在 `{workspace.implement_report_path}` 中用文件行号说明。{MANUAL_CONFIG_RULE}
 3. 修复完成后，流水台会根据本轮实际改动决定复测范围并汇总审查，并停在闸门 B 等待人工确认（绝不自动 push）。
 
 {harness_block}{multi_repo_block}## 任务信息
@@ -890,6 +921,7 @@ def build_prep_selftest_data_prompt(
    - **严禁写库造数**：只允许使用只读查库工具（如 `ep-mysql-search --env 测试`）查询表结构、前置基础原料（仓库/SKU/账号/库存）并回读核实造出的新单号；**严禁使用任何读写数据库账号、严禁执行 `INSERT` / `UPDATE` / `DELETE` / `DDL` 直接改数据库造数**！
    - **优先复用 `ep-test-data` 造数配方技能，其次走正常业务流程造新单据**：先查看 `/home/epean/code/epean/my-skills/ep-test-data/SKILL.md` 是否有现成确定性造数配方脚本（如海外仓调拨单→分配单 `winit_tran_to_deliver.py`、PDA 移库批次 `pda_transfer_batch.py`）；命中现成配方直接调用脚本造单回读，无现成配方时再通过公共测试环境（如 `https://test.epean.cn` 前端真实页面 Playwright 登录操作或网关正常业务 HTTP 接口）走正常上下游业务流程创建全新测试单据（公共测试环境与后续本地自测共享同一个测试库 `ep_trade_test`），并在报告末尾标注「可沉淀至 `ep-test-data` 的新配方线索」。
    - **存量基础数据保护**：若为造新单据确需在测试环境页面上临时修改某个共享商品/配置开关，必须先只读查清原值并在报告中单列「待还原基础数据原值」，新造出的业务单据默认保留不清理。
+   - {MISSING_TEST_DATA_RULE}
 2. **外部三方 API 门禁**：
 {ext_guard.strip()}
 
@@ -945,7 +977,7 @@ def build_prep_selftest_data_delta_prompt(
 {delta_note}
 
 ## 必须继续遵守的最高铁律与并行边界
-1. **只能通过公共测试环境正常业务流程（页面/网关接口）造新数据**，数据库保持**严格只读**（仅用 `ep-mysql-search --env 测试` 查询核验，严禁任何写库 `INSERT/UPDATE/DELETE/DDL`）。
+1. **只能通过公共测试环境正常业务流程（页面/网关接口）造新数据**，数据库保持**严格只读**（仅用 `ep-mysql-search --env 测试` 查询核验，严禁任何写库 `INSERT/UPDATE/DELETE/DDL`）。{MISSING_TEST_DATA_RULE}
 2. **保留阶段 A 已造妥的有效单据**：不要重复重造未受影响的单据，仅补充或替换受上述差异影响的场景数据。
 3. **业务代码仓 `{repo_path}` 严格只读**，**严禁启动本机任何 Java 微服务**（防与 `BUILD_TEST` 构建锁冲突）。
 {ext_guard.strip()}
@@ -1048,7 +1080,7 @@ def build_selftest_prompt(
 
 ## 强约束（必须遵守）
 1. 禁止只做“服务启动/登录冒烟”，必须按方案中的业务场景进入真实入口验证，并查库/查日志回读确认结果。
-2. 后端微服务必须走项目契约中声明的受管启动脚本，禁止直接起裸 `java -jar`；调本地接口加 `curl --noproxy '*'`；若需现场补造数据，先查 `/home/epean/code/epean/my-skills/ep-test-data/SKILL.md` 优先复用现成配方脚本（可传 `--base-url http://127.0.0.1:18051`），无现成配方时**只能走真实页面或正常业务接口流程造数，数据库保持只读核验（禁止直接写库裸 `INSERT/UPDATE`）**。
+2. 后端微服务必须走项目契约中声明的受管启动脚本，禁止直接起裸 `java -jar`；调本地接口加 `curl --noproxy '*'`；若需现场补造数据，先查 `/home/epean/code/epean/my-skills/ep-test-data/SKILL.md` 优先复用现成配方脚本（可传 `--base-url http://127.0.0.1:18051`），无现成配方时**只能走真实页面或正常业务接口流程造数，数据库保持只读核验（禁止直接写库裸 `INSERT/UPDATE`）**。{MISSING_TEST_DATA_RULE}
 3. **严格遵守外部三方 API 门禁**：
 {ext_guard.strip()}
 4. 自测完成后：**保留本地服务继续运行**、**保留自测数据痕迹不清理**（仅还原临时修改的存量基础商品字段并记录原值），方便用户亲自复核。
@@ -1189,6 +1221,7 @@ def build_selftest_resume_prompt(
    `{progress_cli} set <编号> pass "<验证结论>" --evidence selftest-xx.jpg`
 4. **汇总完整自测报告**：待补测项全部完成后，**必须完整重写 `{workspace.selftest_report_path}`**（并在回复中给摘要），覆盖本单全部 {len(items)} 个检查点（合并前序已通过项的结论/证据与本轮补测结果，包含测试环境、逐场景操作+证据、自测数据痕迹清单、未覆盖项及原因；保留数据库自测数据痕迹，自测结束后流水台会自动停止本槽位本地服务以释放构建锁，禁止 commit/push/写禅道，报告写完前进度文件不得残留 `doing` / `investigating`）。
 5. {PDA_DEVICE_RULE}
+6. {MISSING_TEST_DATA_RULE}
 
 ## 已完成检查点（共 {len(done_lines)} 项，直接沿用结论与 `{workspace.evidence_dir}` 中已有截图，勿重测）
 {done_block}
@@ -1399,6 +1432,7 @@ def build_draft_mr_prompt(
    - 使用纯文本（不写 Markdown 表格，不写多余 HTML）；
    - **绝不写入测试库/自测数据的 SQL 语句**（会被漏提巡检机器人误报为待上线 DML）；
    - 必须包含 `【需人工处理】`（要执行的 SQL / 授权 / 配置 / 定时任务，没有写“无”）；
+   - {MANUAL_CONFIG_RULE}交付备注里，「需手工配置」的内容写进 `【需人工处理】`，每项一行；
    - 若本次确实新增 EP 和 MX 两边的每日 XXL-JOB 且使用默认空参数，单列“定时任务配置：任务名称=[模块]业务名称；执行器=trade-服务名；JobHandler=代码中 @XxlJob 的值；执行时间=每天 HH:MM；路由=一致性HASH”。只有代码按分片索引及总数拆分工作时才写“分片广播”。时间不明确写“每天 待确认”，禁止推测。改已有任务、单环境、非每日或非空参数单列为人工操作，不套用此格式。
    - `【测试】` 段代码版本写 `{{{{COMMIT}}}}（{{{{BRANCH}}}}）`；截图若有存放在 `{workspace.evidence_dir}` 的小图，单独一行写 `{{{{image:<绝对路径>|<说明>}}}}`；
    - `【MR】` 段保留 `dev：{{{{DEV_MR}}}}` 和 `master Draft：{{{{MASTER_MR}}}}` 占位符；{multi_note_hint}

@@ -39,7 +39,7 @@ from mt_pipeline.gates import (
 from mt_pipeline.models import TaskStatus
 from mt_pipeline.mr_deliver import check_worktree_whitespace
 from mt_pipeline.notifier import ShaniuNotifier
-from mt_pipeline.prompts import build_review_prompt
+from mt_pipeline.prompts import CODE_COMMENT_RULE, build_review_prompt
 from mt_pipeline.repo_pool import RepoPoolManager
 from mt_pipeline.workspace import TaskWorkspace
 
@@ -408,6 +408,33 @@ def test_every_coding_round_is_told_not_to_compile_or_block_on_the_lock(
     assert "按 MR 评审意见修复" in prompts[0]
     assert "编译和单测由流水台在本阶段结束后统一执行" in prompts[0]
     assert "构建锁被占用而写 PARTIAL 或 BLOCKED" in prompts[0]
+
+
+@pytest.mark.parametrize("round_args", [
+    {},
+    {"resume_prompt": "按 MR 评审意见修复", "fresh_session": True, "skip_branch_prepare": True},
+    {"resume_prompt": "补一个判空", "skip_branch_prepare": True},
+], ids=["first", "fresh_fix", "resume_fix"])
+def test_every_coding_round_is_told_to_complete_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, round_args: Dict[str, Any]
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _cfg, _db, runner, ws, task = _make_runner_env(tmp_path, repo)
+    ws.write_text(ws.plan_path, "# 方案\n")
+    monkeypatch.setattr(runner._data_prep, "start_on_implement", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "_ensure_bound_repos_for_implement", lambda tid, **kw: (
+        runner.db.get_task(tid), [{"repo_slot": "trade_cloud5", "repo_path": str(repo), "project": "trade_cloud"}]))
+    prompts: list[str] = []
+
+    def fake_engine(*args: Any, **kwargs: Any) -> EngineResult:
+        prompts.append(kwargs["prompt"])
+        return EngineResult(exit_code=0, output_text="已改完\nIMPL_STATUS: COMPLETE\nTEST_DATA_DELTA: NONE",
+                            command_display="x", log_path=str(tmp_path / "i.log"))
+
+    monkeypatch.setattr(runner_mod, "run_engine", fake_engine)
+    runner._stage_implement(task["id"], **round_args)
+    assert len(prompts) == 1 and prompts[0].count(CODE_COMMENT_RULE) == 1
 
 
 def test_build_test_waits_for_run_lock_release_without_consuming_autofix(

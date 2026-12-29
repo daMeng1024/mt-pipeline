@@ -127,6 +127,9 @@ flowchart LR
 - 切换引擎或原编码会话失效时，补入完整批准方案、审批要求、当前分支差异、已确认的审查取舍和待修问题。
 - 编码和修复报告在 `TEST_DATA_DELTA` 前写单行 `IMPL_STATUS: COMPLETE`、`IMPL_STATUS: PARTIAL | 缺项` 或 `IMPL_STATUS: BLOCKED | 原因`。
   只有列明可继续实现的缺项才沿用分支和会话补齐，每轮仍检查预算。缺少标记、阻塞或两轮后仍未完成会停在编码阶段。
+- 首次编码和所有修复轮次都带 `prompts.CODE_COMMENT_RULE`，由 `IMPLEMENT_RESULT_RULE` 统一附加，要求补齐本次新增声明的业务约束注释。
+- 权限资源和角色授权不进 `sql/pending`，由方案、编码报告和交付备注列为手工配置（`prompts.MANUAL_CONFIG_RULE`）。两库相同的 SQL 只出一份。
+- 造数、自测和续测提示词都带 `prompts.MISSING_TEST_DATA_RULE`：缺数据先走正常业务操作补造，造不出来才标 `blocked`。改测试库状态的 SQL 写到 `sql/testdata/` 交用户决定，上线提取只扫 `sql/pending`。
 - 方案审批可以确认测试库已就绪。自动自测发现 `sql/pending` 下的表结构变更时，要求先只读核对并打卡 `0.ddl`。人工自测会收到待核对清单。
 - 自动自测按报告和打卡记录写入 `extra_context.selftest_gate`。准备项 `0.x` 不计业务通过。
   环境、权限、预算受阻时标 `blocked`。全部跳过、打卡未完成或缺报告时停在自测阶段，续测保留通过项和明确排除项。
