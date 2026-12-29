@@ -228,6 +228,44 @@ def publish(db, task, ws, meta, docs, *, update=None) -> None:
         raise
 
 
+def apply_review(runner, task, ws, revision: dict, reply: str) -> str:
+    """自动裁决仅能修订当前未批准稿。沿用原始引用，禁止替用户决定替换历史规格。"""
+    from mt_pipeline.gates import snapshot_dirty_fingerprint
+
+    meta = current(task)
+    old = read(task, ws)
+    if not isinstance(revision, dict) or revision.keys() - {"requirement", "design", "scenarios", "tasks"}:
+        raise ValueError("复核修订只能包含需求、设计、验收和开发步骤")
+    draft = parse(json.dumps({**old.model_dump(), **revision}, ensure_ascii=False))
+    if "design" in revision and "#" not in draft.design:
+        raise ValueError("复核须返回完整的 Markdown 设计")
+    if draft == old:
+        raise ValueError("声称已采纳，但规格内容没有变化")
+    previous = {case.id: case for case in old.scenarios}
+    for case in draft.scenarios:
+        prior = previous.get(case.id)
+        if case.replaces != (prior.replaces if prior else "") or (prior and prior.key and not case.key):
+            raise ValueError("自动复核不能调整历史替换关系或降低关键场景等级")
+    draft.reply = reply or "已按复核结论修订方案。"
+    repo = Path(task["repo_path"])
+    spec_library.check_base(ws, task)
+    updated, docs = prepare(task, ws, draft, meta["baseline"], feedback="方案复核自动修订")
+    # 校验期间可能有新回复、任务中止或参考仓变动，发布前重新核对。
+    latest = runner.db.get_task(task["id"])
+    extra = latest["extra_context"]
+    cancel = runner._get_cancel_event(task["id"])
+    if (current(latest) != meta or latest["status"] != "ANALYZING" or extra.get("approved_spec")
+            or extra.get("spec_pending_feedback") or (cancel and cancel.is_set())
+            or (runner.db.get_latest_inquiry(task["id"]) or {}).get("pending_replies")):
+        raise ValueError("任务状态、版本或待处理回复已变化，未应用复核修订")
+    read(latest, ws)
+    spec_library.check_base(ws, latest)
+    if head(repo) != meta["baseline"] or snapshot_dirty_fingerprint(repo, runner.config.git.ignored_untracked):
+        raise ValueError("参考仓基线或工作区已变化，未应用复核修订")
+    publish(runner.db, latest, ws, updated, docs)
+    return updated["version"]
+
+
 def analyze(runner, task, feedback: str, resume: bool, *, question: bool = False) -> None:
     """问答与方案作者使用不同会话。只有完整、通过验证的改稿才替换当前版本。"""
     from mt_pipeline import plan_review
@@ -325,12 +363,9 @@ def analyze(runner, task, feedback: str, resume: bool, *, question: bool = False
     if runner.config.plan_review.auto and not previous:
         review = plan_review.run_plan_review(runner, task, ws, repo, author_cfg=cfg,
                                              session_id=result.session_id, trigger="auto")
-    read(task, ws)
     runner._finish_plan_stage(tid, ws, eng_cfg=cfg, prev_plan=old_plan, source="OpenSpec",
                               chat_reply=draft.reply, session_id=result.session_id,
                               is_revision=bool(previous), review=review)
-    db.add_event(tid, "REQUIREMENT_SYNC_DONE", summary, {
-        "synced": requirement_sync.version(docs[ws.plan_path]), "instructions": "", "diff": ""})
 
 
 def approve(db, task, ws, request) -> None:

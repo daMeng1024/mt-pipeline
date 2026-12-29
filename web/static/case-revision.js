@@ -1,18 +1,85 @@
-/* 只有人工勾选的修改随返工请求提交。勾选的评论或旧预期变动后，不能沿用之前的确认。 */
+/* 选中的评论或原场景发生变化后，不能沿用之前的确认。 */
 const revisionDrafts = new Map();
+
+// 先按编号去重，再把涉及多个场景的同一业务选择合成一个问题。旧报告只合并同组重复评论。
+function mrRevisionGroups(cases, comments, taskId) {
+  const groups = new Map();
+  const suggestions = comments.flatMap(c => (c.triage?.case_changes || []).map(s => ({
+    ...s, note: c.note_id, duplicate: !!c.triage.duplicate_of, fix: c.triage.decision === 'fix' && !c.triage.product_question,
+  })));
+  for (const c of cases) {
+    const refs = suggestions.filter(s => s.id === c.id);
+    const first = refs[0];
+    if (!first || refs.every(s => s.title === c.title)) continue;
+    const notes = [...new Set(refs.map(s => s.note))].sort();
+    const conflict = refs.some(s => s.before !== c.title || s.title !== first.title ||
+      (s.scenario && s.scenario !== c.scenario) || (s.question || "") !== (first.question || ""));
+    const prefix = c.title + '；补测：';
+    const auto = !conflict && refs.every(s => s.fix && s.kind === 'coverage' && !s.question &&
+      s.scenario === c.scenario && s.title.startsWith(prefix) && s.title.slice(prefix.length).trim());
+    const key = conflict ? 'conflict:' + c.id : auto ? 'auto' : first.question ? 'q:' + first.question :
+      notes.length > 1 && refs.some(s => s.duplicate) ? 'notes:' + notes.join(',') : 'case:' + c.id;
+    if (!groups.has(key)) groups.set(key, {auto, conflict, question: first.question, rows: []});
+    groups.get(key).rows.push({c, refs, notes, change: {
+      id: c.id, before: c.title, title: first.title, reason: first.reason,
+    }});
+  }
+  return [...groups.values()].map(g => {
+    const key = JSON.stringify([taskId, comments.map(c => c.note_id), g.rows]);
+    return {...g, key, checked: !g.conflict && (revisionDrafts.get(key)?.checked ?? g.auto)};
+  });
+}
+
+function mrRevisionEditor(groups) {
+  const blocks = groups.map(g => {
+    const ids = g.rows.map(r => r.c.id).join('、');
+    const {key, checked} = g;
+    const details = g.rows.map(({c, change, refs, notes}) => `
+      <div class="revision-row"><b>${esc(c.id)} · ${esc(c.scenario)}</b>
+        <div>原预期　${esc(c.title)}</div>
+        ${g.conflict ? [...new Set(refs.map(s => s.title))].map(title => `<div>建议　${esc(title)}</div>`).join('') :
+          `<div>新预期　${esc(change.title)}</div><div>依据　${esc(change.reason)}</div>`}
+        <div class="muted-sm">来自评论 ${esc(notes.map(n => '#' + n).join('、'))}</div>
+      </div>`).join('');
+    const label = g.auto ? `${checked ? 'AI 已选补测' : '已取消补测建议'} · ${ids}（保留原预期）` : g.conflict ?
+      `${ids} 的建议冲突或已过期，保留原预期，可重新核实` : '查看新旧预期和依据';
+    const input = g.conflict ? '' : `<label class="check-row">
+      <input type="checkbox" class="mr-revision-choice" data-auto="${g.auto}" data-key="${esc(key)}"
+        data-changes="${esc(JSON.stringify(g.rows.map(r => r.change)))}" ${checked ? 'checked' : ''}
+        onchange="revisionDrafts.set(this.dataset.key,{checked:this.checked});refreshMrRetestPicker()">
+      ${g.auto ? '修复时自动追加并复测' : '同意修订并复测 ' + esc(ids)}</label>`;
+    const question = g.question || '以下场景是否按建议补充验收？';
+    const overview = g.rows.map(({c, change}) => `<div class="muted-sm">${esc(c.id)} · ${esc(c.scenario)}${g.question ? '' : '<br>建议依据　' + esc(change.reason)}</div>`).join('');
+    return `<div class="revision-list">
+      ${g.auto || g.conflict ? '' : `<b>${esc(question)}</b>${overview}${input}`}
+      <details><summary>${esc(label)}</summary>${g.auto ? input : ''}${details}</details>
+    </div>`;
+  });
+  return blocks.join('');
+}
+
+function mrRevisionPayload() {
+  const case_changes = selectedRevisions('mr');
+  const auto_case_changes = [];
+  const manual = new Set(case_changes.map(c => c.id));
+  for (const choice of document.querySelectorAll('.mr-revision-choice:checked')) {
+    const list = choice.dataset.auto === 'true' ? auto_case_changes : case_changes;
+    list.push(...JSON.parse(choice.dataset.changes).filter(c => !manual.has(c.id)));
+  }
+  return {case_changes, auto_case_changes};
+}
 
 function revisionEditor(t, scope, comments = []) {
   const cases = t.extra_context?.validation_cases || [];
   if (!cases.length) return '';
   const pending = scope === 'pending';
-  const suggestions = pending ? t.extra_context.pending_case_changes :
-    comments.flatMap(c => (c.triage?.case_changes || []).map(s => ({ ...s, note: c.note_id })));
+  const suggestions = pending ? t.extra_context.pending_case_changes : [];
   const rows = [];
   for (const c of cases) {
     const refs = suggestions.filter(s => s.id === c.id);
     if (pending && !refs.length) continue;
     const conflict = refs.some(s => s.before !== c.title || s.title !== refs[0].title);
-    const key = JSON.stringify([t.id, scope, c.id, c.title, refs, comments.map(n => n.note_id)]);
+    const key = JSON.stringify([t.id, scope, c.id, c.scenario, c.title, refs, comments.map(n => n.note_id)]);
     const draft = revisionDrafts.get(key) || (!conflict && refs[0]) || {};
     const open = refs.length || draft.checked || (scope === 'resume' && t.selftest_gate.failed_ids?.includes(c.id));
     const html = `<details class="revision-row" ${open ? 'open' : ''} data-id="${esc(c.id)}"
@@ -28,7 +95,7 @@ function revisionEditor(t, scope, comments = []) {
     rows.push({ open: Boolean(open), html });
   }
   return `<details id="revisions-${scope}" class="revision-list" ${suggestions.length || scope === 'resume' ? 'open' : ''}>
-    <summary>${pending ? '编码发现验收冲突，请核对新旧预期' : '修订验收标准'}${suggestions.length ? ' · ' + suggestions.length + ' 条建议' : ''}</summary>
+    <summary>${pending ? '编码发现验收冲突，请核对新旧预期' : scope === 'mr' ? '手动调整验收标准（可选）' : '修订验收标准'}${suggestions.length ? ' · ' + suggestions.length + ' 条建议' : ''}</summary>
     <p>${pending ? '确认后继续构建与验证。' : '只修改勾选项，未勾选沿用原预期。'}修订会同步需求解读和方案，不能直接算通过。</p>
     <div style="max-height:340px;overflow:auto">${rows.sort((a,b) => b.open - a.open).map(r => r.html).join('')}</div>
     ${['pending', 'resume'].includes(scope) ? `<div class="row" style="margin-top:8px">

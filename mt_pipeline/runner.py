@@ -877,11 +877,27 @@ class PipelineRunner:
         note_ids: List[int],
         extra_note: str = "",
         sync: bool = False,
+        automatic: bool = False,
     ) -> None:
         """只读核实 GitLab MR 评审意见（不改业务代码、不消耗待处理队列、不改任务状态）。"""
+        def reserve():
+            # 先取得任务启动权再登记尝试。无结果、超限或重启后均不自动重复扣费。
+            def mark(extra):
+                watch = extra.setdefault("mr_watch", {})
+                chosen = [c for c in watch.get("pending_comments", []) if int(c["note_id"]) in note_ids]
+                if automatic and (len(chosen) != len(note_ids) or any(
+                        c.get("triage") or c.get("triage_attempted") for c in chosen)):
+                    raise RuntimeError("评论状态已变化，等待下一轮核实")
+                for comment in chosen:
+                    comment["triage_attempted"] = True
+                watch["triage_report_ids"] = []
+            self.db.mutate_extra_context(task_id, mark)
+
         if sync:
+            reserve()
             self._run_mr_triage(
                 task_id,
+                automatic=automatic,
                 comments_text=comments_text,
                 note_ids=note_ids,
                 extra_note=extra_note,
@@ -890,6 +906,8 @@ class PipelineRunner:
             self._spawn(
                 task_id,
                 self._run_mr_triage,
+                before_start=reserve,
+                automatic=automatic,
                 comments_text=comments_text,
                 note_ids=note_ids,
                 extra_note=extra_note,
@@ -904,12 +922,14 @@ class PipelineRunner:
         extra_note: str = "",
         fresh_session: bool = True,
         retest_ids: Optional[List[str]] = None,
+        mr_retest: Optional[dict] = None,
         sync: bool = False,
     ) -> None:
         """按 GitLab MR 评审意见启动定点修复（默认 Fresh Context，修完停在闸门 B，绝不自动 push）。"""
         if sync:
             self._run_mr_comments_fix(
                 task_id,
+                mr_retest=mr_retest,
                 comments_text=comments_text,
                 note_ids=note_ids,
                 extra_note=extra_note,
@@ -920,6 +940,7 @@ class PipelineRunner:
             self._spawn(
                 task_id,
                 self._run_mr_comments_fix,
+                mr_retest=mr_retest,
                 comments_text=comments_text,
                 note_ids=note_ids,
                 extra_note=extra_note,
@@ -1517,6 +1538,7 @@ class PipelineRunner:
         comments_text: str,
         note_ids: List[int],
         extra_note: str = "",
+        automatic: bool = False,
     ) -> None:
         try:
             task = self.db.get_task(task_id)
@@ -1567,10 +1589,12 @@ class PipelineRunner:
                 if ws.mr_triage_path.exists()
                 else 0.0
             )
-            if after_mtime <= before_mtime and result.output_text.strip():
-                ws.write_text(ws.mr_triage_path, result.output_text.strip() + "\n")
-
-            triage_md = ws.read_text(ws.mr_triage_path).strip()
+            if after_mtime <= before_mtime:
+                triage_md = result.output_text.strip()
+                if triage_md:
+                    ws.write_text(ws.mr_triage_path, triage_md + "\n")
+            else:
+                triage_md = ws.read_text(ws.mr_triage_path).strip()
             self._assert_ai_stage_ok(
                 stage="mr_triage",
                 run_id=run_id,
@@ -1602,16 +1626,18 @@ class PipelineRunner:
             # 自动解析结构化分流结论回填到 pending_comments（要改 / 不改 / 需问产品）
             triage_stats_hint = ""
             try:
-                refreshed_t = self.db.get_task(task_id) or task
-                extra_t = dict(refreshed_t.get("extra_context") or {})
-                watch_t = dict(extra_t.get("mr_watch") or {})
-                pending_t = list(watch_t.get("pending_comments") or [])
-                triage_map = parse_mr_triage_markdown(triage_md, pending_t)
+                triage_map = parse_mr_triage_markdown(triage_md, [{"note_id": i} for i in note_ids])
+                matched_t = 0
+
+                def apply_results(extra):
+                    nonlocal matched_t
+                    watch = extra.setdefault("mr_watch", {})
+                    watch["triage_report_ids"] = note_ids
+                    watch["pending_comments"], matched_t = apply_triage_to_comments(
+                        watch.get("pending_comments") or [], triage_map)
+
+                self.db.mutate_extra_context(task_id, apply_results)
                 if triage_map:
-                    new_pending_t, matched_t = apply_triage_to_comments(pending_t, triage_map)
-                    watch_t["pending_comments"] = new_pending_t
-                    extra_t["mr_watch"] = watch_t
-                    self.db.update_task(task_id, extra_context=extra_t)
                     cnt_fix = sum(1 for v in triage_map.values() if v.get("decision") == "fix")
                     cnt_wont = sum(1 for v in triage_map.values() if v.get("decision") == "wontfix")
                     cnt_ask = sum(
@@ -1622,8 +1648,8 @@ class PipelineRunner:
                     triage_stats_hint = (
                         f"（结构化分流 {matched_t} 条：建议改 {cnt_fix} · 不改 {cnt_wont} · 需问产品 {cnt_ask}）"
                     )
-            except Exception:
-                triage_stats_hint = ""
+            except Exception as exc:
+                self.db.add_event(task_id, "MR_TRIAGE_PARSE_FAILED", f"核实结论未写入，请手动重试（{type(exc).__name__}）")
 
             self.db.add_event(
                 task_id,
@@ -1633,12 +1659,14 @@ class PipelineRunner:
             )
             self._publish_state(task_id)
 
+            if automatic:
+                return  # 后台预处理只更新工作台，不额外向外发送报告。
             latest = self.db.get_task(task_id) or task
             pending = ((latest.get("extra_context") or {}).get("mr_watch") or {}).get("pending_comments") or []
-            retest = rework.suggest_retest(
+            plan = rework.mr_retest_plan(
                 [c for c in pending if (c.get("triage") or {}).get("decision") != "wontfix"], latest)
-            retest_hint = (f"🧪 合并修复后只复测 {'、'.join(retest)}，要增减请到控制台勾选\n" if retest
-                           else "🧪 影响范围没有说清，合并修复后会完整回归，可到控制台勾选要复测的场景\n")
+            retest_hint = ("🧪 部分评论影响未明确，业务改动完整回归\n" if plan["uncertain"] else
+                           f"🧪 建议复测 {'、'.join(plan['ids'])}，修复后按实际影响补充\n" if plan["ids"] else "")
             clean_triage = strip_triage_json_block(triage_md) or triage_md
             preview = clean_triage[:2200]
             if len(clean_triage) > 2200:
@@ -1657,6 +1685,8 @@ class PipelineRunner:
             err = str(exc)[:400]
             self.db.add_event(task_id, "MR_TRIAGE_FAILED", f"MR 评审意见只读核实失败：{err}")
             self._publish_state(task_id)
+            if automatic:
+                return
             task = self.db.get_task(task_id)
             if task:
                 self._notify(
@@ -1675,6 +1705,7 @@ class PipelineRunner:
         extra_note: str = "",
         fresh_session: bool = True,
         retest_ids: Optional[List[str]] = None,
+        mr_retest: Optional[dict] = None,
     ) -> None:
         try:
             task = self.db.get_task(task_id)
@@ -1696,6 +1727,8 @@ class PipelineRunner:
             )
             triage_summary = strip_triage_json_block(ws.read_text(ws.mr_triage_path))
             watch_now = (task.get("extra_context") or {}).get("mr_watch") or {}
+            if "triage_report_ids" in watch_now and watch_now["triage_report_ids"] != note_ids:
+                triage_summary = ""  # 仅整批一致时带入全文，避免增量报告的序号错配。逐条结论仍随 comments_text 传递。
             product_answers = str(watch_now.get("product_answers") or "").strip()
             if fresh_session:
                 fix_prompt = build_fix_fresh_prompt(
@@ -1734,6 +1767,7 @@ class PipelineRunner:
                 retry_reason_label=f"GitLab MR 评审意见修复（{len(note_ids)} 条）",
                 retest_target=f"{extra_note}\n{product_answers}\n{comments_text}",
                 retest_ids=retest_ids,
+                mr_retest=mr_retest or dict(manual=bool(retest_ids), required=["1.1"], uncertain=[]),
             )
             self._continue_from_build_test(task_id)
         except Exception as exc:
@@ -2928,6 +2962,8 @@ class PipelineRunner:
         """方案定稿后的收尾：记录版本、识别仓库、预警冲突，进入闸门 A 并通知。出稿和手动复核共用。"""
         task = self.db.get_task(task_id)
         assert task is not None
+        if openspec_flow.enabled(task):
+            openspec_flow.read(task, ws)
         if review:
             chat_reply = review["reply"] or chat_reply
             session_id = review["session_id"] or session_id
@@ -2955,6 +2991,10 @@ class PipelineRunner:
         requirement_sync.record_plan(
             self.db, task_id, prev_plan, plan_text_now, source
         )
+        if openspec_flow.enabled(task) or (review and review.get("requirement_updated")):
+            # 复核可以产生新版，需求同步和审批必须指向最终生效的同一份方案。
+            self.db.add_event(task_id, "REQUIREMENT_SYNC_DONE", "需求解读已与当前方案同步", {
+                "synced": requirement_sync.version(plan_text_now), "instructions": "", "diff": ""})
         known_projs = known_project_names(self.config)
         cur_targets = get_task_target_projects(task, known_projs)
         detected_targets = parse_target_projects_from_plan(
@@ -3012,7 +3052,8 @@ class PipelineRunner:
 
         if is_revision and reply_clean:
             # 续聊/修订轮次：直接推送 AI 本轮的增量回答与变更结论，绝不再重复贴 plan.md 开头静态摘要
-            card_title = f"【方案已更新 · 闸门A】#{task['zentao_id']} {task['title']}"
+            title = "方案复核结束" if source == "方案复核" else "方案已更新"
+            card_title = f"【{title} · 闸门A】#{task['zentao_id']} {task['title']}"
             body_text = reply_clean[:1800]
             if len(reply_clean) > 1800:
                 body_text += "\n...(完整方案请回复「看方案」或点下方阅读页)"
@@ -3028,7 +3069,7 @@ class PipelineRunner:
             q_parts: List[str] = []
             if tech_qs:
                 q_parts.append(
-                    "🔧 **技术待你定：**\n"
+                    "🔧 **技术待核实：**\n"
                     + "\n".join(f"{i + 1}. {q.splitlines()[0][:120]}" for i, q in enumerate(tech_qs[:5]))
                 )
             if biz_qs:
@@ -3267,6 +3308,7 @@ class PipelineRunner:
         continuation: int = 0,
         retest_target: Optional[str] = None,
         retest_ids: Optional[List[str]] = None,
+        mr_retest: Optional[dict] = None,
         comparison: tuple[rework.Snapshot | None, str, str] | None = None,
     ) -> None:
         task = self.db.get_task(task_id)
@@ -3277,7 +3319,8 @@ class PipelineRunner:
         if retest_target is not None or not resume_prompt:
             self.db.mutate_extra_context(
                 task_id, lambda extra: extra.update(
-                    retest_target=(retest_target or "").strip()[:5000], retest_ids=retest_ids or [])
+                    retest_target=(retest_target or "").strip()[:5000], retest_ids=retest_ids or [],
+                    mr_retest=mr_retest)
             )
         self.db.update_task(
             task_id,
@@ -3491,7 +3534,9 @@ class PipelineRunner:
             if untested:
                 policy = rework.merge_scope(prior_policy, policy)
             manual_ids = extra.get("retest_ids") or []
-            if manual_ids and policy["scope"] not in ("unchanged", "docs"):
+            if extra.get("mr_retest"):
+                policy = rework.apply_mr_retest(policy, extra["mr_retest"], manual_ids)
+            elif manual_ids and policy["scope"] not in ("unchanged", "docs"):
                 if untested:
                     manual_ids = sorted({*manual_ids, *policy.get("ids", [])})
                 policy = dict(policy, scope="manual", ids=manual_ids,
@@ -3509,7 +3554,7 @@ class PipelineRunner:
             if policy.get("ids"):
                 policy["ids"] = sorted(set(policy["ids"]).union(required))
             elif policy.get("scope") in rework.REUSE:
-                policy.update(scope="full", ids=[], reason="人工修订了验收预期，重新验证")
+                policy.update(scope="full", ids=[], reason="验收预期已修订，重新验证")
         if policy:
             self.db.add_event(task_id, "RETEST_SCOPE", policy["reason"], policy)
         self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(retest=policy))

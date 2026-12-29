@@ -132,7 +132,10 @@ flowchart LR
   环境、权限、预算受阻时标 `blocked`。全部跳过、打卡未完成或缺报告时停在自测阶段，续测保留通过项和明确排除项。
   部分可选场景跳过时标黄并列出编号。业务失败时标红，附上已有审查意见停在 `WAIT_REVIEW_DECISION`，不再重跑审查。
   失败项须复测通过。忽略审查、重跑草稿、切至仅单测或强行交付均不能清除失败记录。
-- MR 核实的 `case_changes` 只用于展示建议。用户在 MR 修复、审查打回或人工返工时勾选修订，系统核对原预期后同步方案、需求解读和 `validation_cases`，在 `CASE_REVISED` 记录来源与新旧值。
+- MR 核实只读生成 `case_changes`，不直接改验收。工作台按编号合并重复意见，同一业务选择只问一次，来源与新旧预期折叠展示。
+  AI 明确标为 `coverage`、原场景和预期完全一致、只在末尾追加补测且所选评论一致建议修复时，工作台默认带入，可取消。
+  提交修复时 `auto_case_changes` 单独传递，服务端按当轮评论复核。改变规则或突破已排除范围用 `decision`，只接受人工确认。旧报告不自动采用，过期或冲突不预选。
+  生效后同步方案、需求解读和 `validation_cases`，在 `CASE_REVISED` 记录来源与新旧值。未勾选的建议不能作为范围变更依据。
   编码报告的 `CASE_CHANGES` 非空时，任务停在 `WAIT_REVIEW_DECISION`，由 `POST /api/tasks/{task_id}/case-decision` 确认或保留原预期，再继续构建。
   已有本地自测失败的任务也可从同一入口修订并补测。先核对原工作树和方案指纹，沿用未变的通过项，修订项记入 `revision_required`，不能跳过。审查按新方案重新核对。
 - 基础和增量造数分别写入每次调用独占的临时 Markdown。协调器检查退出状态、清单四个章节、当前任务句柄与方案版本后，才原子替换正式清单并登记版本。失败只记告警，旧清单须先核验，历史报错文件不提供给下游。
@@ -202,6 +205,12 @@ sequenceDiagram
    - `mt-product-qa-poller`：每 5 分钟轮询产品专项群/私聊回复并自动吸收；
    - `mt-mr-watch-poller` 每 5 分钟按仓库轮询评审意见。交付后按 `bound_repos` 中各自的分支登记 MR，旧任务在轮询时补查缺失仓库。`mr_watch.checked_slots` 记录查询成功的仓库槽位，避免将查询失败当作没有 MR。
      MR 以 `project_path + iid` 区分，评论携带所属项目和槽位，核实与修复轮次按任务汇总。闸门 B 仅自动回复本次交付仓库的评论，并使用对应提交号。全部仓库查询成功且 MR 均已合并或关闭后，才允许自动回收干净槽位。
+     半自动模式下，后台在最新评论静默 `quiet_window_sec` 后的首次空闲轮询，合并调用一次审查引擎只读核实未处理评论。
+     每条评论在启动时持久化 `triage_attempted`，包括升级前积压的未核实项。失败、遗漏或范围不明均不自动重试，可手动重新核实。
+     仅拉取、无新增核实项和已开启 `auto_fix` 的任务不增加这轮 AI 调用。自动核实不触发修复、回复或新的报告通知。
+     每条结论保存在对应评论上，`mr-triage.md` 只记录最近一批，旧格式序号按该批的 `triage_report_ids` 对齐。
+     原流程和 OpenSpec 共用验收清单。工作台仅保留本批手调项，其他项随核实结论重算。不手调时省略 `retest_ids`。
+     MR 修复后合并推荐或手调项、主流程、失败与修订项以及实际影响项。范围不明或实际高风险时完整回归，沿用无改动和纯文档的证据复用规则。
 3. **每任务编排线程（`mt-task-{id}`，`daemon=True`）**：
    - 由 `PipelineRunner._spawn()` 在 `uvicorn` 进程内创建并登记到内存字典 `self._active_tasks`；
    - 通过 `subprocess.Popen(..., stdout=subprocess.PIPE)` 同步读取 AI CLI 的 `stream-json` 输出，负责：落盘轨迹、提取 `session_id`、实时费用/工具调用次数熔断、串联后续阶段与发送钉钉通知。
@@ -257,7 +266,7 @@ sequenceDiagram
 | `mt_pipeline/codex_cli.py` | 解析 `codex exec --json` 的会话、工具、回复、失败与 token 事件。只在收到 `turn.completed` 后交付最终回复，按工具条目 ID 计次 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI / Codex 套餐额度只读缓存查询。Codex 通过本机 app-server 标准输入输出调用 `account/rateLimits/read`，不创建对话 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
-| `mt_pipeline/plan_review.py`、`web/static/plan-review.js` | 方案复核。`_stage_analyze` 出稿后（续聊除外）或 `POST /api/tasks/{id}/review-plan` 触发，状态保持 `ANALYZING`。从 `plan_review.reviewers` 取与作者不同的前两家，以 `plan_review` 步骤并行只读运行，意见按 `plan-review-json` 代码块解析。作者在原会话以 `analyze` 步骤逐条给出 `adopted` / `rejected` / `ask_user` 并改稿，未回应的条目归为 `ask_user`。某一家失败、改稿不完整或被中止时保留原方案进入闸门 A。记录里的 `plan_hash` 用于判断复核后方案是否又改过。只提示，不拦截批准 |
+| `mt_pipeline/plan_review.py`、`web/static/plan-review.js` | 方案复核。`_stage_analyze` 出稿后（续聊除外）或 `POST /api/tasks/{id}/review-plan` 触发，状态保持 `ANALYZING`。从 `plan_review.reviewers` 取与作者不同的前两家，以 `plan_review` 步骤并行只读运行，意见按 `plan-review-json` 代码块解析。有意见才由作者以 `analyze` 步骤统一查证一次。采纳和未采纳分别记为 `adopted` 和 `rejected`，重复意见以 `duplicate_of` 关联。技术缺证、缺项和失效引用记为 `unverified`。只有业务、范围或不可逆操作的明确问题记为 `ask_user`。裁决失败保留原稿并提示风险。记录里的 `plan_hash` 用于判断复核后方案是否又改过。只提示，不拦截批准 |
 | `mt_pipeline/selftest_data_prep.py` | 后台测试数据并行准备协调器（与 `IMPLEMENT` + `BUILD_TEST` 并行）：阶段 A 按定稿方案走公共测试环境正常业务流程预造单据（数据库只读、不起本地 Java 服务、业务仓只读），阶段 B 在编码后 0 AI 额度解析 `TEST_DATA_DELTA` 按需增量补造，锁死外部三方 API 显式白名单门禁，进入 `SELFTEST` 前限时汇合软降级。引擎默认跟随自测，可用 `engines.prep_test_data` 单独指定 |
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`，续测保护 `resuming` 防止 `init` 清空已通过项）与后台监控（失败/排查、超时未打卡控制群告警） |
 | `mt_pipeline/stage_results.py` | 解析编码完成度，识别待核对的表结构变更，核验自测打卡和本轮交付证据 |
@@ -265,7 +274,7 @@ sequenceDiagram
 | `mt_pipeline/openspec_flow.py` | OpenSpec 单仓模式。合并分析、隔离追问、保存版本，核验审批、编码基线与验收修订。 |
 | `mt_pipeline/spec_library.py` | 在仓外按项目检索现行规则，按批准版本合并、严格校验、备份和归档。 |
 | `mt_pipeline/openspec_offline.py` | 临时副本中运行 OpenSpec 严格校验并回读开发步骤和验收表。独立回放的模拟证据不参与真实任务判定。 |
-| `mt_pipeline/case_revision.py`、`web/static/case-revision.js` | 人工修订验收预期、同步文档和复测范围、显示清单可用状态 |
+| `mt_pipeline/case_revision.py`、`web/static/case-revision.js` | 合并 MR 验收建议、自动追加补测或人工修订预期、同步文档和复测范围 |
 | `mt_pipeline/selftest_timeout.py` | 自测「按打卡续期」超时策略：连续 `selftest_idle_timeout_min` 分钟无打卡/报告落盘才终止（取代固定 1800s 硬顶），每满 `selftest_long_run_alert_min` 分钟控制群提醒一次 |
 | `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播、每轮提示词文件路径 |
 | `mt_pipeline/cron_admin.py` | 定时任务工作台：当前用户 crontab 逐行解析/渲染（round-trip 不丢行）、调度大白话 + 下次运行（`croniter`）、日志尾、暂停/恢复/编辑/新增/删除的 diff 预览与「备份→`crontab <file>`→回读」写入、`base_hash` 防并发覆盖、立即执行（独立会话）；`/api/cron*` 路由由本模块提供，`app.py` 仅 `include_router` |
@@ -328,8 +337,9 @@ mt/
 手工建单和收件箱的每一行均可选 `planning_mode=openspec`。缺省为 `legacy`，历史任务沿用原流程。
 模式保存在任务的 `extra_context` 中。OpenSpec 由本机 CLI 执行，新版生成前先检查依赖。
 只读分析用 Codex，演练可选 mock。一次调用同时生成需求、设计、验收场景和开发步骤，编码引擎仍单独选。
-自动复核沿用现有配置，意见供人取舍。追问使用独立会话，按 Ctrl+Enter 仅追问。
-显式更新方案、重新分析、吸收产品回复或人工确认验收修订才产生新版。
+自动复核沿用现有配置，由 Codex 统一裁决。追问使用独立会话，按 Ctrl+Enter 仅追问。
+复核采纳后只提交改动字段，复用原规格和长期引用，通过校验才发布新版。旧版不能批准，新版不再自动复核。
+复核记录绑定最终版本和方案摘要。没有实质改动、裁决失败或校验失败时沿用原版。
 
 实例根目录为 `~/agent-workspace/{tasks|bugs}/<禅道号>-<标题>/runs/mt-<流水线任务ID>/`。
 
@@ -345,7 +355,7 @@ mt/
 严格校验、回读步骤与验收表成功后才发布。旧页、未处理产品回复、输入或规格不一致均阻止批准。
 审批回网页进行，批准绑定版本、验收项及授权。编码前核对提交基线，基线不符须重新分析并批准。
 测试依据仍是 Pipeline 的构建、审查、自测进度和证据。规格校验和步骤清单均不能证明业务通过。
-人工修订已有验收预期会生成新版本，变更项必须重测。
+修订已有验收预期或追加补测会生成新版本，变更项必须重测。
 
 ### OpenSpec 长期规格
 

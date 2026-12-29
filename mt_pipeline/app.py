@@ -2629,6 +2629,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 override_escalation=req.override_escalation,
                 retest_ids=req.retest_ids,
                 case_changes=req.case_changes,
+                auto_case_changes=req.auto_case_changes,
                 selftest_mode=req.selftest_mode.value if req.selftest_mode else None,
             )
             if isinstance(res, dict):

@@ -87,7 +87,7 @@ class MrWatchConfig(BaseModel):
     enabled: bool = True
     poll_interval_sec: int = 300
     auto_fix: bool = False  # 默认半自动：先通知，人工点击后再启动修复
-    quiet_window_sec: int = 180  # 防抖静默窗口：自动模式下，最新评论距今不足 N 秒先继续攒着，避免审核人连续发评论被拆成多次修复
+    quiet_window_sec: int = 180  # 评审静默后，半自动模式集中只读核实，自动修复模式沿用原流程。
     max_retries: int = 2
     escalate_after_min: int = 60
 

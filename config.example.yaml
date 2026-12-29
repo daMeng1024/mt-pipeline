@@ -106,9 +106,9 @@ plan_review:
 mr_watch:
   enabled: true
   poll_interval_sec: 300
-  # false=半自动（拉到评论打包通知，人工点击「合并修复」才启动 AI）；true=自动修到闸门 B（绝不自动 push）
+  # false=后台集中调用 AI 只读核实，手动点击后才修复；true=自动修到闸门 B（绝不自动 push）
   auto_fix: false
-  # 自动模式防抖静默窗口（秒）
+  # 只读核实和自动修复共用评论静默窗口（秒）
   quiet_window_sec: 180
   max_retries: 2
   escalate_after_min: 60

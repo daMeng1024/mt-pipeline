@@ -1,4 +1,4 @@
-"""验收预期只能由人工修订。保留审批编号和历史失败，修订后必须重新取证。"""
+"""变更业务预期须人工确认。已批准场景允许追加补测，修订后必须重新取证。"""
 from __future__ import annotations
 
 import json
@@ -20,6 +20,39 @@ class CaseChange(BaseModel):
     before: str = Field(min_length=1)
     title: str = Field(min_length=1, max_length=1500, pattern=r"^[^\r\n]+$")
     reason: str = Field(min_length=1, max_length=600, pattern=r"^[^\r\n]+$")
+
+
+class MrSuggestion(CaseChange):
+    """只读核实的建议和实际写入的 CaseChange 分开，旧报告默认不自动采用。"""
+    kind: str = Field(default="decision", pattern="^(coverage|decision)$")
+    question: str = Field(default="", max_length=300)
+    scenario: str = Field(default="", max_length=1500)
+
+    def can_append(self) -> bool:
+        # 自动补充只扩展同一场景的检查步骤。旧断言必须逐字保留，不能用“加严”代替核实。
+        prefix = self.before + "；补测："
+        return bool(self.kind == "coverage" and self.scenario and not self.question
+                    and self.title.startswith(prefix) and self.title[len(prefix):].strip())
+
+
+def mr_supplements(comments: list[dict], cases: list[dict]) -> dict[str, CaseChange]:
+    """以本次选中评论重算。相同预期只取一次，任一来源冲突、过期或未明确要修都不自动写。"""
+    current = {c["id"]: c for c in cases}
+    picked = {}
+    blocked = set()
+    for comment in comments:
+        triage = comment.get("triage") or {}
+        for raw in triage.get("case_changes") or []:
+            change = MrSuggestion.model_validate(raw)
+            case = current.get(change.id) or {}
+            if (triage.get("decision") != "fix" or triage.get("product_question")
+                    or not change.can_append() or case.get("title") != change.before
+                    or case.get("scenario") != change.scenario
+                    or (change.id in picked and picked[change.id].title != change.title)):
+                blocked.add(change.id)
+                continue
+            picked.setdefault(change.id, CaseChange(**change.model_dump(include=set(CaseChange.model_fields))))
+    return {key: value for key, value in picked.items() if key not in blocked}
 
 
 class CaseDecision(BaseModel):
@@ -48,7 +81,7 @@ def proposals(report: str) -> list[dict]:
 def _annotate(text: str, cases: list[dict]) -> str:
     """正文可能有多种自然语言表述，顶部集中标明生效版本，不猜测替换无关段落。"""
     text = re.sub(r"(?ms)^<!-- cases:start -->.*?^<!-- cases:end -->\n*", "", text)
-    block = ["<!-- cases:start -->", "> **人工修订的验收口径（覆盖下文同场景旧描述）**"]
+    block = ["<!-- cases:start -->", "> **当前验收口径（覆盖下文同场景旧描述）**"]
     block.extend(f"> - {c['id']} {c['scenario']}：{c['title']}" for c in cases)
     block.append("<!-- cases:end -->")
     lines = text.splitlines(keepends=True)
@@ -112,7 +145,7 @@ def apply_changes(runner, task: dict, changes: list[CaseChange], source: str, *,
                 scenario.then = by_id[scenario.id]["title"]
         draft.design = _annotate(draft.design, revised)
         draft.requirement = _annotate(draft.requirement, revised)
-        draft.reply = "人工修订验收预期 " + "、".join(sorted(ids))
+        draft.reply = "修订验收预期 " + "、".join(sorted(ids))
         spec_meta, docs = openspec_flow.prepare(
             task, ws, draft, openspec_flow.current(task)["baseline"],
             feedback="\n".join(f"{c.id} {c.before} → {c.title}（{c.reason}）" for c in changes),
@@ -162,7 +195,7 @@ def apply_changes(runner, task: dict, changes: list[CaseChange], source: str, *,
             raise
     info = requirement_sync.status(db, tid, originals[plan])
     if not info["pending"]:
-        db.add_event(tid, "REQUIREMENT_SYNC_DONE", "人工修订同步至需求解读与方案", {
+        db.add_event(tid, "REQUIREMENT_SYNC_DONE", "验收修订同步至需求解读与方案", {
             "synced": requirement_sync.version(docs[plan], info["instructions"]),
             "instructions": info["instructions"], "diff": requirement_sync.changes(originals[req], docs[req])})
     db.add_event(tid, "CASE_REVISED", f"{source}确认修订验收项 {'、'.join(sorted(ids))}，须重新验证",

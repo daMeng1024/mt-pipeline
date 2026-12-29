@@ -1,4 +1,4 @@
-"""方案复核：作者引擎出稿后，另外两家并行只读挑问题，作者逐条核实并改稿，拿不准的留给用户判断。
+"""方案复核：两家并行只读检查，作者统一查证改稿，仅业务、范围和不可逆选择交给用户。
 
 复核只是给方案加一道检查，任何一步失败都保留原方案并写明原因，不阻断闸门 A。
 """
@@ -11,10 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from mt_pipeline import openspec_flow, requirement_sync, rework
 from mt_pipeline.config import AppConfig, StageEngineConfig
 from mt_pipeline.db import utc_now_iso
 from mt_pipeline.engines import detect_quota_or_rate_limit_error, is_missing_session_error
 from mt_pipeline.gates import snapshot_dirty_fingerprint
+from mt_pipeline.multi_repo import known_project_names, parse_target_projects_from_plan
 from mt_pipeline.prompts import (
     CHAT_REPLY_START,
     build_plan_review_prompt,
@@ -24,7 +26,8 @@ from mt_pipeline.prompts import (
 from mt_pipeline.requirement_sync import body, version
 
 STAGE = "plan_review"
-RESULT_LABELS = {"adopted": "已改进方案", "rejected": "核实后不成立", "ask_user": "待你判断"}
+RESULT_LABELS = {"ask_user": "待你判断", "unverified": "技术待核实", "adopted": "已改进方案",
+                 "rejected": "未采纳", "duplicate": "已合并"}
 _ENGINE_LABELS = {"claude": "Claude", "codex": "Codex", "agy": "AGY", "mock": "Mock"}
 _BLOCK = re.compile(r"```plan-review-json[ \t]*\n(.*?)\n[ \t]*```", re.S)
 _MAX_ITEMS = 8
@@ -50,7 +53,7 @@ def pick_reviewers(config: AppConfig, author_engine: str) -> List[StageEngineCon
     return picked[:2]
 
 
-def parse_block(text: str, key: str) -> Optional[List[Dict[str, Any]]]:
+def _payload(text: str, key: str) -> Optional[dict]:
     """取最后一个合法的 plan-review-json 代码块。没有合法块返回 None，区别于「没发现问题」的空列表。"""
     for match in reversed(list(_BLOCK.finditer(text or ""))):
         try:
@@ -58,8 +61,13 @@ def parse_block(text: str, key: str) -> Optional[List[Dict[str, Any]]]:
         except json.JSONDecodeError:
             continue
         if isinstance(data, dict) and isinstance(data.get(key), list):
-            return [row for row in data[key] if isinstance(row, dict)]
+            return data
     return None
+
+
+def parse_block(text: str, key: str) -> Optional[List[Dict[str, Any]]]:
+    data = _payload(text, key)
+    return [row for row in data[key] if isinstance(row, dict)] if data else None
 
 
 def _clip(value: Any, limit: int) -> str:
@@ -115,9 +123,12 @@ def summary_line(review: Optional[Dict[str, Any]]) -> str:
     if not review["items"]:
         return f"方案复核：{who}，没有挑出问题"
     num = counts(review)
-    return f"方案复核：{who} → " + " · ".join(
-        f"{label} {num[key]}" for key, label in RESULT_LABELS.items() if num[key]
-    )
+    if review.get("revise_error"):
+        return f"方案复核：{who}，裁决未完成，保留原稿"
+    summary = f"方案复核：{who}，待你判断 {num['ask_user']} 项"
+    if num["unverified"]:
+        summary += f"，技术待核实 {num['unverified']} 项"
+    return summary
 
 
 def notice(review: Optional[Dict[str, Any]]) -> str:
@@ -126,7 +137,7 @@ def notice(review: Optional[Dict[str, Any]]) -> str:
         return ""
     lines = [f"🔎 {summary_line(review)}"]
     pending = [i for i in review["items"] if i["result"] == "ask_user"]
-    lines += [f"- {i['id']} {i['title'][:100]}" for i in pending[:5]]
+    lines += [f"- {i['id']} {i.get('question', i['title'])[:150]}" for i in pending[:5]]
     if len(pending) > 5:
         lines.append(f"- 其余 {len(pending) - 5} 条见控制台")
     return "\n".join(lines)
@@ -134,13 +145,15 @@ def notice(review: Optional[Dict[str, Any]]) -> str:
 
 def render_markdown(review: Dict[str, Any]) -> str:
     out = ["# 方案复核记录", "", summary_line(review), ""]
+    if review.get("summary"):
+        out += [review["summary"], ""]
     for r in review["reviewers"]:
         model = f" / {r['model']}" if r["model"] else ""
         state = f"提出 {r['count']} 条" if r["status"] == "ok" else f"没跑成：{r['error']}"
         out.append(f"- {r['label']}（{r['engine']}{model}）：{state}")
     if review["revise_error"]:
         out.append(f"- 改稿没完成：{review['revise_error']}。方案保持复核前的内容。")
-    for key in ("ask_user", "adopted", "rejected"):
+    for key in RESULT_LABELS:
         rows = [i for i in review["items"] if i["result"] == key]
         if not rows:
             continue
@@ -148,10 +161,11 @@ def render_markdown(review: Dict[str, Any]) -> str:
         for i in rows:
             out += ["", f"### {i['id']} [{i['level']}] {i['title']}", ""]
             for name, field in (
+                ("需要决定", "question"), ("合并至", "duplicate_of"),
                 ("依据", "evidence"), ("会出问题的场景", "scenario"),
                 ("复核建议", "suggestion"), (f"{review['author']} 的核实结论", "reason"),
             ):
-                if i[field]:
+                if i.get(field):
                     out.append(f"- **{name}**：{i[field]}")
     return "\n".join(out) + "\n"
 
@@ -209,11 +223,80 @@ def _review_once(runner, task, ws, repo_path: Path, cfg, label: str, prompt: str
     return out
 
 
+def _decisions(items: list[dict], rows: list) -> list[dict]:
+    """仅接受原始编号和有依据的裁决。缺项、冲突、无效引用均不得算作已处理。"""
+    by_id = {i["id"]: [] for i in items}
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("id")) in by_id:
+            by_id[str(row["id"])].append(row)
+    resolved = {}
+    questions = {}
+    for item in items:
+        key = item["id"]
+        row = by_id[key][0] if len(by_id[key]) == 1 else {}
+        result = str(row.get("result", ""))
+        reason = _clip(row.get("reason"), 2000)
+        entry = resolved[key] = dict(item, result="unverified", reason=reason or "缺少明确的核实依据，风险尚未排除。")
+        if not reason or result not in RESULT_LABELS:
+            continue
+        if result == "ask_user":
+            question = _clip(row.get("question"), 500) if isinstance(row.get("question"), str) else ""
+            canonical = re.sub(r"\s+", "", question).rstrip("？?")
+            if row.get("kind") not in ("business", "scope", "irreversible") or not canonical:
+                continue
+            if canonical in questions:
+                entry.update(result="duplicate", duplicate_of=questions[canonical])
+                continue
+            questions[canonical] = key
+            entry.update(kind=row["kind"], question=question)
+        if result == "duplicate":
+            entry["duplicate_of"] = _clip(row.get("duplicate_of"), 80)
+        entry["result"] = result
+    primary = {key for key, entry in resolved.items() if entry["result"] != "duplicate"}
+    for entry in resolved.values():
+        if entry["result"] == "duplicate" and entry["duplicate_of"] not in primary:
+            entry.update(result="unverified", reason="合并目标缺失或存在重复引用，需重新核实。")
+            entry.pop("duplicate_of")
+    return list(resolved.values())
+
+
+def _apply_markdown(ws, draft: str, plan: str, revision: dict, projects: list[str]) -> bool:
+    """普通方案保留验收编号、目标仓库，必要时联动更新需求解读。"""
+    from mt_pipeline.case_revision import _replace
+
+    if "#" not in plan or len(body(plan)) < len(body(draft)) * 0.6:
+        raise ValueError("返回的方案不完整")
+    if body(plan) == body(draft):
+        raise ValueError("说要改方案，但方案内容没有变化")
+    if not {c["id"] for c in rework.plan_cases(draft)} <= {c["id"] for c in rework.plan_cases(plan)}:
+        raise ValueError("复核遗漏原有验收编号")
+    if parse_target_projects_from_plan(draft, projects) != parse_target_projects_from_plan(plan, projects):
+        raise ValueError("自动复核不能改变目标仓库")
+    if not isinstance(revision, dict) or revision.keys() - {"requirement"}:
+        raise ValueError("需求修订格式不正确")
+    if revision and (not isinstance(revision["requirement"], str) or not requirement_sync.complete(revision["requirement"])):
+        raise ValueError("需求修订缺少完整解读或流程图")
+    try:
+        ws.write_text(ws.plan_path, plan.strip() + "\n", stamp_updated_at=True)
+        if revision:
+            _replace(ws.requirement_path, revision["requirement"].strip() + "\n")
+    except Exception:
+        _replace(ws.plan_path, draft)
+        raise
+    return bool(revision)
+
+
 def _revise(runner, task, ws, repo_path: Path, author_cfg, session_id: str,
             review: Dict[str, Any], draft: str) -> Dict[str, str]:
-    """作者逐条核实并改稿，结果写回 review['items']。返回改稿正文、聊天回复和会话 ID，失败则抛异常。"""
+    """作者一次查证全部意见。校验和发布成功后才记录采纳结论。"""
+    spec = openspec_flow.enabled(task)
+    if spec:
+        if author_cfg.engine not in ("codex", "mock"):
+            raise ValueError("OpenSpec 仅支持 Codex 只读裁决")
+        author_cfg = author_cfg.model_copy(update={"readonly": True, "extra_args": []})
+        draft = openspec_flow.read(task, ws).model_dump_json()
     prompt = build_plan_revise_prompt(
-        workspace=ws, plan_md=draft, findings=[
+        workspace=ws, plan_md=draft, openspec=spec, findings=[
             {k: i[k] for k in ("id", "level", "title", "evidence", "scenario", "suggestion")}
             for i in review["items"]
         ],
@@ -242,35 +325,33 @@ def _revise(runner, task, ws, repo_path: Path, author_cfg, session_id: str,
         runner._clear_stage_session(task["id"], "analyze")
         run_id, result = call(None)
 
-    error = _engine_error(result)
-    decisions = parse_block(result.output_text, "decisions")
-    if not error and decisions is None:
-        error = "没有按格式逐条给出核实结论"
-    reply, plan = split_chat_reply_and_plan(_BLOCK.sub("", result.output_text))
-    if CHAT_REPLY_START in plan:
-        plan = ""  # 只有聊天回复，没有附方案
-    by_id = {str(d.get("id") or "").strip(): d for d in decisions or []}
-    adopted = any(d.get("result") == "adopted" for d in by_id.values())
-    if not adopted:
-        plan = ""  # 一条都没采纳就不该动方案
-    elif not error:
-        # 改稿应是完整方案。明显变短多半只写了改动片段，覆盖会丢内容。
-        if "#" not in plan or len(body(plan)) < len(body(draft)) * 0.6:
-            error = "返回的方案不完整"
-        elif body(plan) == body(draft):
-            error = "说要改方案，但方案内容没有变化"
-    if error:
-        _finish(runner, run_id, "FAILED", error, result)
-        raise RuntimeError(error)
-
-    for item in review["items"]:
-        row = by_id.get(item["id"]) or {}
-        item["reason"] = _clip(row.get("reason"), 2000)
-        item["result"] = row.get("result") if row.get("result") in RESULT_LABELS else "ask_user"
-        if not row:
-            item["reason"] = f"{review['author']} 没有回应这一条，请你看一下。"
+    try:
+        error = _engine_error(result)
+        if error or _cancelled(runner, task["id"]):
+            raise ValueError(error or "已被人工中止")
+        payload = _payload(result.output_text, "decisions")
+        if not payload or not payload["decisions"]:
+            raise ValueError("没有按格式逐条给出核实结论")
+        items = _decisions(review["items"], payload["decisions"])
+        text = _BLOCK.sub("", result.output_text)
+        reply, plan = split_chat_reply_and_plan(text)
+        if CHAT_REPLY_START in plan:
+            plan = ""
+        # 普通分析的兜底文案会声称方案已更新，缺少裁决摘要时不能用它冒充结论。
+        summary = _clip("\n".join(reply.splitlines()[:5]), 500) if CHAT_REPLY_START in text else ""
+        if any(i["result"] == "adopted" for i in items):
+            revision = payload.get("revision", {})
+            if spec:
+                review["spec_version"] = openspec_flow.apply_review(runner, task, ws, revision, summary)
+            else:
+                review["requirement_updated"] = _apply_markdown(
+                    ws, draft, plan, revision, known_project_names(runner.config))
+        review.update(items=items, summary=summary)
+    except Exception as exc:
+        _finish(runner, run_id, "FAILED", str(exc), result)
+        raise
     _finish(runner, run_id, "SUCCESS", summary_line(review), result)
-    return {"plan": plan.strip(), "reply": reply, "session_id": result.session_id}
+    return {"reply": summary, "session_id": result.session_id}
 
 
 def run_plan_review(runner, task: Dict[str, Any], ws, repo_path: Path, *,
@@ -305,28 +386,24 @@ def run_plan_review(runner, task: Dict[str, Any], ws, repo_path: Path, *,
         "author": engine_label(author_cfg.engine), "reviewers": results,
         "items": items, "revise_error": "", "plan_hash": "",
     }
-    outcome = {"plan": "", "reply": "", "session_id": session_id}
-    spec = (task.get("extra_context") or {}).get("openspec")
+    outcome = {"reply": "", "session_id": session_id}
+    spec = openspec_flow.current(task)
     if spec:
-        from mt_pipeline.openspec_flow import read
-        read(task, ws)
         review["spec_version"] = spec["version"]
-        for item in items:
-            item.update(result="ask_user", reason="请核对后将采纳的意见带入「更新方案」")
-    elif items:
+    if items:
         try:
             if _cancelled(runner, task_id):
                 raise RuntimeError("已被人工中止")
             outcome = _revise(runner, task, ws, repo_path, author_cfg, session_id, review, draft)
         except Exception as exc:
-            review["revise_error"] = str(exc)[:300]
+            review["revise_error"] = str(exc)[:300] or "裁决异常"
             for item in items:
-                item["result"] = "ask_user"
-                item["reason"] = f"{review['author']} 没能处理这一条，请你看一下。"
-    # 引擎可能自己写过 plan.md，这里统一以核对过的内容为准。
-    final = f"{outcome['plan']}\n" if outcome["plan"] else draft
-    if body(ws.read_text(ws.plan_path)) != body(final):
-        ws.write_text(ws.plan_path, final, stamp_updated_at=True if outcome["plan"] else False)
+                item.update(result="unverified", reason="裁决未完成，未排除原始意见中的风险。")
+    # 普通模式兼容老引擎自行写稿。OpenSpec 只能经版本发布切换阅读稿。
+    if spec:
+        openspec_flow.read(runner.db.get_task(task_id), ws)
+    elif not counts(review)["adopted"] and body(ws.read_text(ws.plan_path)) != body(draft):
+        ws.write_text(ws.plan_path, draft, stamp_updated_at=False)
     if snapshot_dirty_fingerprint(repo_path, ignored) != before:
         runner.db.add_event(task_id, "READONLY_WARN", "方案复核期间仓库文件出现变化，请核实")
 

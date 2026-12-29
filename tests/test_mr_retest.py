@@ -31,9 +31,9 @@ def note(nid, retest, decision="fix"):
     ([note(1, ["3.8", "3.4"]), note(2, [])], [], ["1.1", "3.4", "3.8"]),
     ([note(1, [])], [], ["1.1"]),                         # 只删测试文件，仍跑主流程
     ([note(1, ["3.4"])], ["2.1"], ["1.1", "2.1", "3.4"]),  # 上次失败的一并复测
-    ([note(1, ["3.4"]), note(2, None)], [], []),          # 有一条说不清
-    ([note(1, ["3.4", "9.9"])], [], []),                  # 编号不存在
-    ([note(1, ["3.4"]), {"note_id": 2}], [], []),         # 有一条没核实
+    ([note(1, ["3.4"]), note(2, None)], [], ["1.1", "3.4"]),  # 不确定项单独标记，保留已知建议
+    ([note(1, ["3.4", "9.9"])], [], ["1.1", "3.4"]),
+    ([note(1, ["3.4"]), {"note_id": 2}], [], ["1.1", "3.4"]),
     ([], [], []),
 ])
 def test_suggestion_is_same_on_server_and_page(comments, failed, expected):
@@ -50,10 +50,14 @@ def test_triage_asks_for_and_parses_case_ids(tmp_path):
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     cfg, db, _runner, ws, task = _make_runner_env(tmp_path, repo)
+    ws.write_text(ws.plan_path, "# 方案\n" + "原文" * 2000 + "\n本单不处理原数量保存\n| 3.8 | 场景3.8 | 预期 |\n")
+    ws.write_text(ws.requirement_path, "# 需求\n仅限修改配货数量弹窗")
     db.update_task(task["id"], extra_context={"validation_cases": CASES})
     prompt = build_mr_triage_prompt(config=cfg, task=db.get_task(task["id"]), workspace=ws, repo_path=repo,
                                     comments_text="1. 意见", diff_bundle="")
     assert "3.8 | 场景3.8" in prompt and '"retest": ["2.1", "3.4"]' in prompt
+    assert "本单不处理原数量保存" in prompt and "仅限修改配货数量弹窗" in prompt
+    assert "原值提交" in prompt and "coverage" in prompt and prompt.count("3.8 | 场景3.8") == 1
     items = [{"note_id": 1, "decision": "fix", "retest": ["3.4"]}, {"note_id": 2, "decision": "fix", "retest": "ALL"},
              {"note_id": 3, "decision": "fix"}]
     parsed = parse_mr_triage_markdown(f"```mr-triage-json\n{json.dumps({'items': items})}\n```",
@@ -88,7 +92,7 @@ def test_fix_api_uses_suggestion_or_manual_choice(tmp_path, monkeypatch, body, e
 
 
 @pytest.mark.parametrize("ids", [["1.1", "3.4"], []])
-def test_fix_after_delivery_commit_narrows_only_with_a_known_scope(tmp_path, monkeypatch, ids):
+def test_mr_selection_cannot_override_risky_changes_or_missing_baseline(tmp_path, monkeypatch, ids):
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     _cfg, db, runner, ws, task = _make_runner_env(tmp_path, repo)
@@ -104,13 +108,10 @@ def test_fix_after_delivery_commit_narrows_only_with_a_known_scope(tmp_path, mon
 
     monkeypatch.setattr(runner_mod, "run_engine", engine)
     monkeypatch.setattr(runner, "_continue_from_build_test", lambda *_a, **_kw: None)
-    runner.fix_mr_comments(task["id"], comments_text="提交绕过数量校验", note_ids=[1], retest_ids=ids, sync=True)
+    runner.fix_mr_comments(task["id"], comments_text="提交绕过数量校验", note_ids=[1], retest_ids=ids, sync=True,
+                           mr_retest=dict(manual=bool(ids), required=["1.1"], uncertain=[]))
     after = db.get_task(task["id"])
     assert after["status"] != "FAILED", after["error_message"]
     policy = after["extra_context"]["retest"]
     text = build_retest_context(after, resume=False)
-    if ids:
-        assert policy["scope"] == "manual" and [c["id"] for c in selected_cases(after)] == ids
-        assert "定向回归" in text and "每个修复点都要实测" in text
-    else:
-        assert policy["scope"] == "full" and selected_cases(after) == CASES and "完整回归" in text
+    assert policy["scope"] == "full" and selected_cases(after) == CASES and "完整回归" in text

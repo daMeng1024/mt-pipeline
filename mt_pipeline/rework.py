@@ -76,20 +76,43 @@ def selected_cases(task: dict) -> list[dict]:
     return [c for c in cases if c["id"] in subset] if subset else cases
 
 
-def suggest_retest(comments: list[dict], task: dict) -> list[str]:
-    """按只读核实给出的编号汇总本批 MR 意见要复测的场景，另加主流程和上次失败项。
-
-    任何一条没核实、写 ALL 或编号不存在都算说不清，返回空表示不缩小范围。
-    """
+def mr_retest_plan(comments: list[dict], task: dict) -> dict:
+    """可显示的建议和能否缩小范围分别判断。部分命中仍可展示，但不能据此跳过回归。"""
     extra = task.get("extra_context") or {}
     known = [c["id"] for c in extra.get("validation_cases") or []]
-    picked = {"1.1", *((extra.get("selftest_gate") or {}).get("failed_ids") or [])}
+    required = {"1.1", *((extra.get("selftest_gate") or {}).get("failed_ids") or []),
+                *(extra.get("revision_required") or [])}
+    picked, uncertain = set(required), []
     for comment in comments:
         ids = (comment.get("triage") or {}).get("retest")
-        if not isinstance(ids, list) or not set(ids) <= set(known):
-            return []
-        picked.update(ids)
-    return [i for i in known if i in picked] if comments else []
+        if not isinstance(ids, list) or any(i not in known for i in ids):
+            uncertain.append(comment["note_id"])
+        if isinstance(ids, list):
+            picked.update(i for i in ids if i in known)
+    return dict(ids=[i for i in known if i in picked] if comments else [], total=len(known),
+                required=[i for i in known if i in required], uncertain=uncertain)
+
+
+def suggest_retest(comments: list[dict], task: dict) -> list[str]:
+    return mr_retest_plan(comments, task)["ids"]
+
+
+def apply_mr_retest(policy: dict, plan: dict, ids: list[str]) -> dict:
+    """合并修复前的建议与修复后的实测影响面，不能用预选范围覆盖全量判定。"""
+    if policy["scope"] in ("unchanged", "docs"):
+        return policy
+    if policy["scope"] == "full":
+        return policy
+    if plan["uncertain"]:
+        return dict(policy, scope="full", ids=[], reason="部分评论影响范围不明，完整回归")
+    if not ids:
+        return policy
+    combined = sorted(set(ids).union(plan["required"], policy.get("ids", [])))
+    source = "人工调整" if plan["manual"] else "AI 推荐"
+    if plan.get("total") == len(combined):
+        return dict(policy, scope="full", ids=[], reason=f"{source}与实际影响覆盖全部场景，完整回归")
+    return dict(policy, scope="ui" if policy["scope"] == "ui" else "local", ids=combined,
+                reason=f"{source}与实际影响合并复测 {'、'.join(combined)}。{policy['reason']}")
 
 
 def case_text(cases: list[dict]) -> str:
@@ -198,7 +221,9 @@ def _is_doc(key: str) -> bool:
 def merge_scope(prev: dict, now: dict) -> dict:
     """上一轮改动还没自测就再次返工（多为审查先打回）时，合并两轮的复测范围，不退回完整回归。"""
     if "full" in (prev["scope"], now["scope"]):
-        return dict(now, scope="full")
+        result = dict(now, scope="full")
+        result.pop("ids", None)  # 上轮要求全量时，本轮即使识别出局部编号也不能缩小范围。
+        return result
     result = dict(now, reason=f"上一轮改动还没自测，两轮合并复测。{now['reason']}",
                   files=sorted({*prev.get("files", []), *now.get("files", [])}))
     if prev["scope"] in REUSE and now["scope"] in REUSE:

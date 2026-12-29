@@ -352,6 +352,8 @@ class AbsorbProductReplyRequest(BaseModel):
 
 class MrWatchFixRequest(BaseModel):
     case_changes: List[CaseChange] = Field(default_factory=list)
+    # 分开传递，后端才能针对自动项复核原场景、范围与评论来源。
+    auto_case_changes: List[CaseChange] = Field(default_factory=list)
     note_ids: Optional[List[int]] = Field(
         default=None, description="可选：指定按哪些评审评论 note_id 修复，不传则按全部待处理评论修复"
     )

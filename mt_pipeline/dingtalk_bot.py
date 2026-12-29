@@ -2202,7 +2202,8 @@ class DingTalkControlPoller:
         return (
             f"🔧 已打包 {res['consumed_count']} 条 MR 评审评论启动合并修复{img_tip}"
             f"（第 {res['fix_rounds']} 轮，全新上下文），修完自动跑构建/审查/自测并停在闸门 B。\n"
-            + (f"🧪 本轮只复测 {'、'.join(retest)}" if retest else "🧪 复测范围按实际改动判断，说不清时完整回归")
+            + ("🧪 部分评论范围未明确，业务改动完整回归" if res.get("uncertain_notes") else
+               f"🧪 建议复测 {'、'.join(retest)}，修复后按实际影响补充" if retest else "🧪 复测范围按实际改动判断，说不清时完整回归")
         )
 
     # ==================== 后台轮询循环 ====================

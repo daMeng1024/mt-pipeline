@@ -79,7 +79,7 @@ const STEPS = [
     label: '3.方案',
     short: '只读扫库 · 写 plan.md · 拆分问题（停闸门A）',
     mode: '只读 · 停在闸门 A',
-    desc: '结合需求解读只读扫描仓库代码，输出大白话摘要、改动范围与「技术待你定 / 业务问产品」清单到 docs/plan.md，自动匹配钉钉项目表产品/测试同事，出稿后由另外两家模型挑问题，核实改完再停在闸门 A 等你确认。',
+    desc: '结合需求解读只读扫描仓库代码，输出大白话摘要、改动范围与「技术待核实 / 业务问产品」清单到 docs/plan.md，自动匹配钉钉项目表产品/测试同事，出稿后由另外两家模型挑问题，核实改完再停在闸门 A 等你确认。',
     canRetry: true,
   },
   {
@@ -1814,7 +1814,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           ${chatMsgsHtml}
           ${isAnalyzing ? `
             <div class="chat-msg thinking">
-              <div class="chat-meta"><span class="pulse-dot"></span>${specMode ? (lp?.stage === 'plan_review' ? '正在复核，只记录意见' : '正在处理本次请求…') : lp?.stage === 'plan_review' ? `${esc((d.plan_reviewers || []).join('、'))} 正在复核方案，核实改完后给你最终版...` : 'AI 方案代理正在思考并更新方案...'}</div>
+              <div class="chat-meta"><span class="pulse-dot"></span>${specMode ? (lp?.stage === 'plan_review' ? '正在复核，方案作者将合并意见并核实改稿' : '正在处理本次请求…') : lp?.stage === 'plan_review' ? `${esc((d.plan_reviewers || []).join('、'))} 正在复核方案，核实改完后给你最终版...` : 'AI 方案代理正在思考并更新方案...'}</div>
               <div id="chatThinkingText">${esc(liveSummary)}</div>
             </div>` : ''}
         </div>
@@ -3199,7 +3199,7 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
     if (!planMd || !planMd.trim()) return '';
     return `
       <div class="pqa-empty-bar">
-        <span>📋 方案已生成：可自动拆分「🔧 技术待你定」与「📋 业务问产品」，并从钉钉项目进度表自动匹配产品/测试同事。</span>
+        <span>📋 方案已生成：可自动拆分「🔧 技术待核实」与「📋 业务问产品」，并从钉钉项目进度表自动匹配产品/测试同事。</span>
         <button class="primary mini-btn" ${state.pqaLoading ? 'disabled' : ''} onclick="prepareProductQA(${t.id})">
           ${state.pqaLoading ? '正在查钉钉表并拆分...' : '自动拆分问题 & 匹配产品同事'}
         </button>
@@ -3302,7 +3302,7 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
       <div class="pqa-head collapsible-head" onclick="toggleSection(${t.id}, 'pqa', ${pqaDefaultOpen ? 'true' : 'false'})">
         <div class="pqa-head-title collapsible-title-wrap">
           <span class="collapse-arrow">${pqaOpen ? '▾' : '▸'}</span>
-          <span>🔧 技术待你定 vs 📋 业务问产品</span>
+          <span>🔧 技术待核实 vs 📋 业务问产品</span>
           <span class="status-badge ${stMeta.cls}">${esc(stMeta.label)}</span>
           ${!pqaOpen ? `<span class="collapse-summary">技术 ${techQs.length} 项 · 业务 ${bizQs.length} 项 · 回复 ${replies.length} 条</span>` : ''}
         </div>
@@ -3318,7 +3318,7 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
       <div class="pqa-split">
         <div class="pqa-box tech">
           <div class="pqa-box-head">
-            <span>🔧 技术 / 研发待确认（待你定 · ${techQs.length} 项）</span>
+            <span>🔧 技术待核实（${techQs.length} 项）</span>
             <div class="row" style="gap:4px;">
               ${techQs.length ? `<button class="mini-btn" onclick="setAllPqaMode('tech', 'rec')" title="全部技术待确认项一键采用推荐方案">全按推荐</button>` : ''}
               ${techQs.length ? `<button class="mini-btn" onclick="fillTechQuestionsToChat()">填入续聊框</button>` : ''}
@@ -3326,7 +3326,7 @@ function renderProductQASection(t, inq, planMd, pastGateA = false) {
           </div>
           ${techQs.length
             ? renderPqaInteractiveList('tech', techQs)
-            : `<div class="hint">无纯技术待拍板项（或在下方续聊框直接回复技术意见）。</div>`}
+            : `<div class="hint">暂无需要补充核实的技术问题。</div>`}
         </div>
         <div class="pqa-box biz">
           <div class="pqa-box-head">
@@ -3955,7 +3955,7 @@ function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
       <div class="flow-rules-grid">
         <div class="flow-rule-card">
           <strong>1️⃣ 需求重写 + 闸门 A 分流闭环</strong>
-          接单后先自动输出大白话 + 业务流程图（不卡点），再扫仓生成方案并拆出「技术待你定 / 业务问产品」；你能定的直接拍板落方案，剩下的建专项群 @产品 5 分钟 0 额度轮询回读。
+          接单后先自动输出大白话 + 业务流程图（不卡点），再扫仓生成方案并拆出「技术待核实 / 业务问产品」；你能定的直接拍板落方案，剩下的建专项群 @产品 5 分钟 0 额度轮询回读。
         </div>
         <div class="flow-rule-card">
           <strong>2️⃣ 构建单测硬门禁 & 自动回炉</strong>
@@ -5012,16 +5012,16 @@ async function triggerMrWatchFix(taskId) {
   const fresh_session = document.getElementById('chkMrWatchFresh') ? !!document.getElementById('chkMrWatchFresh').checked : true;
   const override_escalation = !!document.getElementById('chkMrWatchOverride')?.checked;
   const selftest_mode = document.getElementById('selMrWatchSelftestMode')?.value || undefined;
-  const cases = state.selectedDetail?.task?.extra_context?.validation_cases || [];
-  const retest_ids = selftest_mode === 'auto_local'
-    ? pickedIndexes(mrRetestListId(taskId, note_ids)).map(i => cases[i].id) : [];
+  const listId = mrRetestListId(taskId, state.selectedDetail?.mr_watch);
+  const retest_ids = selftest_mode === 'auto_local' ? mrRetestPayload(listId) : [];
   try {
     const res = await api(`/api/tasks/${taskId}/mr-watch/fix`, {
       method: 'POST',
       body: JSON.stringify({ note_ids, extra_note, images, fresh_session, override_escalation, selftest_mode, retest_ids,
-        case_changes: selectedRevisions('mr') }),
+        ...mrRevisionPayload() }),
     });
     clearSlot('mrWatchFix');
+    resetPickList(listId);
     note_ids.forEach(nid => { delete state.mrCheckedNotes[nid]; });
     toast(`已打包 ${res.consumed_count} 条评审意见启动合并修复（第 ${res.fix_rounds} 轮，修完停在闸门 B）`);
     await reloadSelectedDetail(true);
@@ -5082,29 +5082,29 @@ function isMrReplyResolve(c) {
 
 function toggleMrCommentCheck(noteId, checked) {
   state.mrCheckedNotes[noteId] = Boolean(checked);
+  refreshMrRetestPicker();
+}
+
+function refreshMrRetestPicker() {
   const box = document.getElementById('mrWatchRetest');
   if (box) box.innerHTML = mrRetestHtml(state.selectedDetail?.task, state.selectedDetail?.mr_watch);
 }
 
-/** 勾选的评论变了就换一份清单，按新的核实结论重新预选。 */
-function mrRetestListId(taskId, noteIds) {
-  return `mr-retest-${taskId}-${[...noteIds].sort((a, b) => a - b).join('_')}`;
+/** 同批核实后“不改”项会自动取消选择。按整批标识人工调整，推荐项每次由所选评论重算。 */
+function mrRetestListId(taskId, mw) {
+  const ids = (mw?.pending_comments || []).map(c => Number(c.note_id)).sort((a, b) => a - b);
+  return `mr-retest-${Number(taskId)}-${ids.join('_')}`;
 }
 
 function mrRetestHtml(t, mw) {
-  const cases = t?.extra_context?.validation_cases || [];
+  const extra = t?.extra_context || {};
   const chosen = (mw?.pending_comments || []).filter(isMrCommentChecked);
-  const ids = suggestedRetestIds(chosen, cases, t?.extra_context?.selftest_gate?.failed_ids);
-  return revisionEditor(t, 'mr', chosen) + pickListHtml(
-    mrRetestListId(t?.id, chosen.map(c => c.note_id)),
-    cases.map(c => `${c.id} ${c.scenario} ${c.title}`),
-    {
-      title: ids.length
-        ? `本轮复测场景，已按核实结论选好 ${ids.length} 个，可增减`
-        : '本轮复测场景，核实结论没有给出范围，不勾选会完整回归',
-      checked: text => ids.includes(text.split(' ')[0]),
-    },
-  );
+  const id = mrRetestListId(t?.id, mw);
+  const cases = extra.validation_cases || [];
+  const groups = mrRevisionGroups(cases, chosen, t.id);
+  const required = groups.filter(g => g.checked).flatMap(g => g.rows.map(r => r.c.id));
+  return mrRevisionEditor(groups) + revisionEditor(t, 'mr', chosen) +
+    mrRetestPicker(id, cases, chosen, extra, t.is_running, required);
 }
 
 function selectMrCommentsPreset(mode) {
@@ -5724,7 +5724,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
         监听状态：<strong>${mw?.enabled ? '运行中' : '已暂停/未登记'}</strong>
         · 已修复轮次：<code>${mw?.fix_rounds || 0} / ${mwMaxRetries}</code>
         · 上次拉取：<code>${esc(mw?.last_polled_at || '尚未拉取')}</code>
-        ${mw?.waiting_quiet_sec ? ` · <span style="color:#b45309;">防抖等待中（约 ${mw.waiting_quiet_sec}s）</span>` : ''}
+        ${mw?.waiting_quiet_sec ? ` · <span style="color:#b45309;">等待评审结束，静默期满后随下次轮询处理</span>` : ''}
       </div>
       ${mwMrs.length ? renderWatchedMrs(mw) : '<div class="hint" style="margin-bottom:8px;">尚未登记 open MR，可点右上角「立即拉取评审评论」按各仓任务分支发现。</div>'}
       ${mw?.escalated ? `
@@ -5737,7 +5737,7 @@ function renderMrWatchSection(t, mw, mrInq, art) {
       ${mrPqaHtml}
       ${mwPending.length ? `
         <div class="mr-ctx-chips">
-          ${triageCleanMd ? '<span class="mr-ctx-chip">✓ 修复时自动带入核实结论（mr-triage.md）</span>' : ''}
+          ${hasAnyTriage ? '<span class="mr-ctx-chip">✓ 修复时自动带入所选评论的核实结论</span>' : ''}
           ${hasProductAnswers ? '<span class="mr-ctx-chip">✓ 修复时自动带入产品确认口径</span>' : ''}
           ${cntAsk > 0 && !hasProductAnswers ? `<span class="mr-ctx-chip warn">⚠️ 还有 ${cntAsk} 条需问产品，建议问完填好上方口径后再勾选一起合并修复（只编译一次）</span>` : ''}
         </div>
@@ -5771,10 +5771,10 @@ function renderMrWatchSection(t, mw, mrInq, art) {
         </div>
       ` : ''}
       ${fixedReplyHtml}
-      ${triageCleanMd ? `
+      ${triageCleanMd && mw?.triage_report_ids?.length !== 0 ? `
         <details style="margin-top:12px;padding:8px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;" ${hasAnyTriage ? '' : 'open'}>
           <summary style="cursor:pointer;font-weight:600;display:flex;justify-content:space-between;align-items:center;">
-            <span>🔍 AI 只读核实全文报告（mr-triage.md）</span>
+            <span>🔍 最近一批 AI 只读核实报告（mr-triage.md）</span>
             <a href="/api/tasks/${t.id}/docs/mr_triage" target="_blank" class="muted-sm" onclick="event.stopPropagation()">独立阅读页 ↗</a>
           </summary>
           <div class="md-body" style="margin-top:8px;">${renderMarkdown(triageCleanMd)}</div>

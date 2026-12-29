@@ -36,7 +36,8 @@ class Engines:
         self.revise = block("decisions", [
             {"id": "Codex-1", "result": "adopted", "reason": "Foo.java:12 确实没有重查"},
             {"id": "Codex-2", "result": "rejected", "reason": "Export.java:8 已复用同一条件"},
-            {"id": "AGY-1", "result": "ask_user", "reason": "查不到旧数据，倾向兼容"},
+            {"id": "AGY-1", "result": "ask_user", "kind": "business", "question": "旧数据缺字段时是否兼容？",
+             "reason": "需求未定历史数据范围，建议兼容以免老单无法操作"},
         ]) + CHAT.format("最终版说明") + FINAL
         self.hook = lambda cfg, kw: None
 
@@ -175,14 +176,15 @@ def _decide(result):
     (_decide("adopted") + CHAT.format("改好了"), "不完整"),
     (_decide("adopted") + CHAT.format("改好了") + DRAFT, "没有变化"),
 ])
-def test_bad_revision_keeps_draft_and_hands_every_item_to_user(case, revise, reason):
+def test_bad_revision_keeps_draft_without_inventing_user_decisions(case, revise, reason):
     *_, engines, plan = case
     engines.revise = revise
     detail = plan()
     assert detail["task"]["status"] == "WAIT_PLAN_APPROVAL"
     assert "初稿内容" in detail["artifacts"]["plan_md"]
     assert reason in detail["artifacts"]["plan_review"]["revise_error"]
-    assert set(results(detail).values()) == {"ask_user"}
+    assert set(results(detail).values()) == {"unverified"}
+    assert "裁决未完成" in detail["messages"][-1]["content"]
 
 
 def test_rejecting_everything_never_touches_plan(case):
@@ -193,12 +195,12 @@ def test_rejecting_everything_never_touches_plan(case):
     assert not detail["artifacts"]["plan_review"]["revise_error"]
 
 
-def test_unanswered_or_unknown_decision_goes_to_user(case):
+def test_unanswered_or_unknown_decision_is_unverified(case):
     *_, engines, plan = case
     engines.revise = block("decisions", [
         {"id": "Codex-1", "result": "adopted", "reason": "r"}, {"id": "Codex-2", "result": "maybe"},
     ]) + CHAT.format("说明") + FINAL
-    assert results(plan()) == {"Codex-1": "adopted", "Codex-2": "ask_user", "AGY-1": "ask_user"}
+    assert results(plan()) == {"Codex-1": "adopted", "Codex-2": "unverified", "AGY-1": "unverified"}
 
 
 def test_unformatted_review_is_not_lost(case):
@@ -309,3 +311,72 @@ def test_first_plan_baseline_ignores_number_of_analyze_runs(case):
         ctx.db.finish_step_run(run, status="SUCCESS", exit_code=0)
     requirement_sync.record_plan(ctx.db, tid, "", FINAL, "重新分析")
     assert not requirement_sync.status(ctx.db, tid, FINAL)["pending"]
+
+
+def test_only_qualified_decisions_reach_user_and_invalid_links_stay_visible():
+    items = [dict(id=str(i), title="意见") for i in range(8)]
+    ask = dict(result="ask_user", kind="scope", reason="需求未包含历史订单，建议仅处理新增订单", question="是否补历史订单？")
+    rows = [dict(ask, id="0"), dict(ask, id="1", question="是否补历史订单 ?"),
+            dict(ask, id="2", kind="technical"), dict(ask, id="3", question=""),
+            dict(id="4", result="duplicate", duplicate_of="5", reason="同一个问题"),
+            dict(id="5", result="duplicate", duplicate_of="4", reason="同一个问题"),
+            dict(id="6", result="duplicate", duplicate_of="unknown", reason="无效引用"),
+            dict(ask, id="7"), dict(ask, id="7")]
+    resolved = plan_review._decisions(items, rows)
+    assert [i["result"] for i in resolved] == ["ask_user", "duplicate"] + ["unverified"] * 6
+    assert resolved[1]["duplicate_of"] == "0"
+
+
+def test_markdown_revision_updates_requirement_and_guards_cases(case):
+    _, ctx, tid, engines, plan = case
+    requirement = "# 新解读\n保存后再次确认。\n```mermaid\nflowchart TD\nA --> B\n```"
+    engines.revise = _decide("adopted").replace('{"decisions":', '{"revision":' + json.dumps(
+        {"requirement": requirement}) + ', "decisions":') + CHAT.format("更新解读") + FINAL
+    detail = plan()
+    ws = ctx.runner._load_workspace(ctx.db.get_task(tid))
+    assert ws.read_text(ws.requirement_path).strip() == requirement
+    assert detail["artifacts"]["plan_review"]["requirement_updated"]
+    for bad in [FINAL.replace("1.1", "2.1"), FINAL.replace("trade_cloud", "other")]:
+        with pytest.raises(ValueError):
+            plan_review._apply_markdown(ws, DRAFT, bad, {}, ["trade_cloud", "other"])
+    assert "加锁后重新查询状态" in ws.read_text(ws.plan_path)
+
+
+def test_review_card_distinguishes_legacy_risks_and_decisions():
+    import shutil
+    import subprocess
+
+    if not shutil.which("node"):
+        pytest.skip("需要 Node 验证控制台复核卡片")
+    script = r"""
+const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const task = {id: 16, extra_context: {openspec: {version: 'v1'}}, status: 'WAIT_PLAN_APPROVAL'};
+const review = {spec_version: 'v1', reviewers: [{label:'AGY', status:'ok', count:10}],
+  items: Array.from({length:10}, (_, i) => ({id:'AGY-'+i, title:'原始意见'+i, result:'ask_user'}))};
+const detail = {task, plan_reviewers:['AGY'], artifacts:{plan_review:review}};
+let draft = '已有回复';
+const ctx = {state:{selectedDetail:detail}, isSectionOpen:(_,key,open)=>open,
+  getComposerDraft:()=>draft, setComposerDraft:(_,value)=>{ draft=value; },
+  document:{getElementById:()=>null}, renderDetail:()=>{}, toast:()=>{},
+  esc:s=>String(s).replaceAll('<','&lt;')};
+vm.runInNewContext(fs.readFileSync('web/static/plan-review.js','utf8'),ctx);
+const render = ()=>ctx.renderPlanReview(task,detail), hint = ()=>ctx.planReviewGateHint(detail);
+assert(render().includes('旧版意见未分类') && !render().includes('待你判断 10') && !hint().includes('10'));
+review.items = [{...review.items[0], result:'adopted'}];
+review.summary = '等待退出\n<script>';
+assert(render().includes('待你判断 0 项') && render().includes('&lt;script>') && !render().includes('原始意见0'));
+review.items[0].result = 'unverified';
+assert(hint().includes('技术风险') && !hint().includes('待你判断'));
+Object.assign(review.items[0], {result:'ask_user',question:'是否处理历史数据？'});
+assert(render().includes('回复这个问题') && hint().includes('1 项待你判断'));
+assert(render().indexOf('是否处理历史数据') < render().indexOf('原始意见0'));
+ctx.answerPlanReview('AGY-0');
+draft += '只处理新数据';
+ctx.answerPlanReview('AGY-0');
+assert(draft.startsWith('已有回复') && draft.endsWith('只处理新数据') && draft.split('我的决定').length===2);
+review.revise_error = '超时';
+assert(render().includes('裁决未完成') && hint().includes('原稿'));
+review.spec_version = 'old';
+assert(!render().includes('回复这个问题') && !render().includes('&lt;script>') && hint().includes('又改过'));
+"""
+    subprocess.run(["node", "-e", script], check=True, timeout=10)

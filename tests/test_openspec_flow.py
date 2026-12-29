@@ -216,8 +216,9 @@ def test_review_is_advisory(simulated, monkeypatch):
     assert client.post(f"/api/tasks/{tid}/review-plan", json={"spec_version": version}).status_code == 200
     ctx.runner.wait_for_idle(tid)
     review = plan_review.load_review(ws)
-    assert review["spec_version"] == version and review["items"][0]["result"] == "ask_user"
-    assert [r["stage"] for r in ctx.db.list_step_runs(tid)].count("analyze") == 1
+    assert review["spec_version"] == version and review["items"][0]["result"] == "unverified"
+    assert review["revise_error"]
+    assert [r["stage"] for r in ctx.db.list_step_runs(tid)].count("analyze") == 2
     flow.read(ctx.db.get_task(tid), ws)
 
 
@@ -244,3 +245,104 @@ def test_missing_cli_stops_before_ai(pipeline, monkeypatch):
     task = ctx.db.get_task(tid)
     assert task["status"] == "FAILED" and "CLI 不可用" in task["error_message"]
     assert [r["stage"] for r in ctx.db.list_step_runs(tid)] == ["intake"]
+
+
+def _review_engines(ctx, monkeypatch, revision, *, findings=True, adopt=True):
+    import json
+    from mt_pipeline import runner
+    from mt_pipeline.config import StageEngineConfig
+    from mt_pipeline.engines import EngineResult
+
+    ctx.config.plan_review.reviewers = [StageEngineConfig(engine="mock") for _ in range(2)]
+    original = runner.run_engine
+    calls = []
+
+    def engine(cfg, **kw):
+        if kw["stage"] == "plan_review":
+            calls.append("review")
+            data = {"findings": [{"title": "等待退出", "evidence": "Foo.java:12"}] if findings else []}
+        elif kw["stage"] == "analyze" and "## 复核意见" in kw["prompt"]:
+            calls.append("revise")
+            assert cfg.readonly and not cfg.extra_args
+            assert "Mock2-1" in kw["prompt"] and "scenarios" in kw["prompt"]
+            data = {"decisions": [
+                dict(id="Mock-1", result="adopted" if adopt else "rejected", reason="Foo.java:12 已核实"),
+                dict(id="Mock2-1", result="duplicate", reason="同一根因", duplicate_of="Mock-1"),
+            ], "revision": revision}
+        else:
+            return original(cfg, **kw)
+        text = "```plan-review-json\n" + json.dumps(data, ensure_ascii=False) + "\n```\n"
+        if kw["stage"] == "analyze":
+            text += "<!-- CHAT_REPLY_START -->\n等待旧进程退出并校验。\n<!-- CHAT_REPLY_END -->"
+        return EngineResult(0, text, "mock", "", session_id="author")
+
+    monkeypatch.setattr(runner, "run_engine", engine)
+    return calls
+
+
+@pytest.mark.skipif(not shutil.which("openspec"), reason="需要本机 OpenSpec CLI")
+def test_auto_review_publishes_one_validated_version_and_rejects_stale_approval(pipeline, monkeypatch):
+    from mt_pipeline import plan_review, requirement_sync
+
+    client, ctx = pipeline
+    initial = flow.parse(flow.mock("trade_cloud"))
+    revision = dict(design=initial.design + "\n等待退出并检查结果。", requirement=initial.requirement.replace("查看", "确认"),
+                    scenarios=[initial.scenarios[0].model_dump(),
+                               dict(id="1.2", key=False, name="超时", when="等待超时", then="停止启动并提示")],
+                    tasks=["处理退出和超时，验证 1.1 和 1.2"])
+    calls = _review_engines(ctx, monkeypatch, revision)
+    tid, task, ws = start(client, ctx)
+    review = plan_review.load_review(ws)
+    assert calls == ["review", "review", "revise"]
+    assert not review["revise_error"], review
+    assert flow.current(task)["number"] == 2
+    assert review["spec_version"] == flow.current(task)["version"]
+    assert plan_review.counts(review)["duplicate"] == 1 and not plan_review.counts(review)["ask_user"]
+    assert review["summary"] == "等待旧进程退出并校验。"
+    assert flow.read(task, ws).tasks == revision["tasks"]
+    assert "等待退出" in ws.read_text(ws.plan_path) and "1.2" in ws.read_text(ws.plan_path)
+    assert ws.read_text(ws.requirement_path).strip() == revision["requirement"]
+    sync = requirement_sync.status(ctx.db, tid, ws.read_text(ws.plan_path))
+    assert review["plan_hash"] == sync["synced"] and not sync["pending"]
+    first = next((ws.dir / "versions").glob("v1-*"))
+    assert "等待退出" not in (first / "plan.md").read_text()
+    assert client.post(f"/api/tasks/{tid}/approve-plan", json={"spec_version": first.name}).status_code == 409
+
+
+@pytest.mark.parametrize("revision,findings,adopt,failed", [
+    ({}, False, False, False), ({"design": "不应发布"}, True, False, False),
+    ({}, True, True, True), ({"project": "other"}, True, True, True),
+    ({"tasks": ["缺少关联编号"]}, True, True, True),
+    ({"scenarios": [dict(id="1.2", key=True, name="新", when="条件", then="预期")]}, True, True, True),
+])
+def test_manual_review_no_change_or_failure_keeps_spec(simulated, monkeypatch, revision, findings, adopt, failed):
+    from mt_pipeline import plan_review
+
+    client, ctx, tid, task, ws = simulated
+    calls = _review_engines(ctx, monkeypatch, revision, findings=findings, adopt=adopt)
+    ctx.runner.review_plan(tid, sync=True)
+    current = ctx.db.get_task(tid)
+    assert current["status"] == "WAIT_PLAN_APPROVAL" and flow.current(current) == flow.current(task)
+    flow.read(current, ws)
+    review = plan_review.load_review(ws)
+    assert calls.count("revise") == int(findings)
+    assert bool(review["revise_error"]) == failed
+    assert not plan_review.counts(review)["ask_user"]
+    assert len(list((ws.dir / "versions").iterdir())) == 1
+    if failed:
+        assert plan_review.counts(review)["unverified"] == 2
+        assert any(step["status"] == "FAILED" for step in ctx.db.list_step_runs(tid))
+
+
+def test_manual_review_syncs_new_version_without_second_review(simulated, monkeypatch):
+    from mt_pipeline import plan_review, requirement_sync
+
+    client, ctx, tid, task, ws = simulated
+    calls = _review_engines(ctx, monkeypatch, {"design": flow.read(task, ws).design + "\n补充退出校验。"})
+    ctx.runner.review_plan(tid, sync=True)
+    updated = ctx.db.get_task(tid)
+    review = plan_review.load_review(ws)
+    assert not review["revise_error"], review
+    assert calls == ["review", "review", "revise"]
+    assert flow.current(updated)["number"] == 2 and review["spec_version"] == flow.current(updated)["version"]
+    assert not requirement_sync.status(ctx.db, tid, ws.read_text(ws.plan_path))["pending"]
