@@ -1148,10 +1148,56 @@ function stepClass(task, stepKey, runs) {
   return '';
 }
 
+function renderSpecLibrary(t, release = false) {
+  const meta = t.extra_context?.openspec;
+  if (!meta?.module) return '';
+  const archive = t.extra_context.spec_archive;
+  const stateText = archive?.status === 'done' ? '已归档' : archive?.status === 'failed' ? '归档失败' : '待正式上线核验';
+  return `<div class="section-card" style="overflow-wrap:anywhere">
+    <strong>长期规格 · ${esc(t.project)} / ${esc(meta.module)}</strong>
+    <span class="muted-sm">${stateText}</span>
+    ${archive?.path ? `<div><code>${esc(archive.path)}</code></div>` : ''}
+    ${archive?.reason ? `<div class="hint">${esc(archive.reason)}</div>` : ''}
+    ${release && archive?.status !== 'done' && t.release_phase === 'merged'
+      ? `<button class="mini-btn" onclick="retrySpecArchive(${t.id})">重试本地归档</button>` : ''}
+    <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px">
+      <button class="mini-btn" onclick="searchSpecLibrary(${t.id}, true)">本版引用（${meta.references.length}）</button>
+      <input id="specQuery" placeholder="输入模块或业务关键词" aria-label="长期规格关键词"
+        onkeydown="if(event.key==='Enter'){event.preventDefault();searchSpecLibrary(${t.id})}" />
+      <button class="mini-btn" onclick="searchSpecLibrary(${t.id})">查询本项目现行规则</button>
+    </div>
+    <div class="muted-sm">查询只供阅读。如需纳入方案，请把要求写入「更新方案」。</div>
+    <div id="specMatches"></div>
+  </div>`;
+}
+
+async function searchSpecLibrary(id, snapshot = false) {
+  const out = document.getElementById('specMatches');
+  const q = snapshot ? '' : document.getElementById('specQuery').value.trim();
+  if (!snapshot && !q) { out.textContent = '请先输入关键词'; return; }
+  out.textContent = '查询中…';
+  try {
+    const data = await api(`/api/tasks/${id}/spec-library?q=${encodeURIComponent(q)}`);
+    out.innerHTML = data.items.map(r => `<details><summary>${esc(r.title)} · ${esc(r.source || r.module)} · ${esc(r.ref)}</summary>
+      <pre style="white-space:pre-wrap">${esc(r.text)}</pre></details>`).join('') || '暂无匹配条款';
+  } catch (e) { out.textContent = e.message; }
+}
+
+async function retrySpecArchive(id) {
+  const version = state.selectedDetail.task.extra_context.openspec.version;
+  try {
+    await api(`/api/tasks/${id}/spec-library/archive?spec_version=${encodeURIComponent(version)}`, {method: 'POST'});
+    await reloadSelectedDetail(true);
+    toast('长期规格已归档');
+  } catch (e) { alert(e.message); }
+}
+
 function renderDetail() {
   const d = state.selectedDetail;
   if (!d) return;
   const t = d.task;
+  const specMode = t.extra_context?.planning_mode === 'openspec';
+  const spec = t.extra_context?.openspec;
   const art = d.artifacts || {};
   const draft = art.mr_draft || {};
   const files = d.changed_files || [];
@@ -1609,7 +1655,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
           <h4 style="margin:0;">📖 2. 产品需求重写：大白话 + 业务流程图（docs/requirement.md）</h4>
           <div class="row" style="gap:6px;">
-            ${hasReq ? `
+            ${specMode ? '<span>OpenSpec · 请在方案页统一更新</span>' : hasReq ? `
               <span class="mode-switch">
                 <button class="${!state.reqEditMode ? 'active' : ''}" onclick="setReqMode(false)">图文预览</button>
                 <button class="${state.reqEditMode ? 'active' : ''}" onclick="setReqMode(true)">编辑源码</button>
@@ -1617,31 +1663,31 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
               ${state.reqEditMode ? `<button class="primary mini-btn" onclick="saveRequirementDoc(${t.id})">保存修改</button>` : ''}
               <a class="mini-btn" href="/api/tasks/${t.id}/docs/requirement" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>
             ` : ''}
-            ${!t.is_running ? `<button class="${hasReq ? 'mini-btn' : 'primary mini-btn'}" onclick="triggerClarifyRequirement(${t.id}, false)">${hasReq ? '🔄 重新生成解读' : '✨ 立即生成大白话+流程图'}</button>` : ''}
+            ${!specMode && !t.is_running ? `<button class="${hasReq ? 'mini-btn' : 'primary mini-btn'}" onclick="triggerClarifyRequirement(${t.id}, false)">${hasReq ? '🔄 重新生成解读' : '✨ 立即生成大白话+流程图'}</button>` : ''}
           </div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-          <button class="mini-btn" id="syncRequirement" disabled onclick="syncRequirementFromPlan(${t.id})">按方案同步解读和流程图</button>
+          ${specMode ? '' : `<button class="mini-btn" id="syncRequirement" disabled onclick="syncRequirementFromPlan(${t.id})">按方案同步解读和流程图</button>`}
           <span class="muted-sm" id="requirementSyncHint"></span>
         </div>
         <details style="margin-bottom:10px" ontoggle="loadRequirementHistory(this, ${t.id})">
           <summary>方案与需求解读变更记录</summary>
           <div style="line-height:1.9;overflow-wrap:anywhere"></div>
         </details>
-        ${renderModuleRunBar('clarify', '需求解读与流程图', false)}
-        ${state.reqEditMode
+        ${specMode ? '' : renderModuleRunBar('clarify', '需求解读与流程图', false)}
+        ${!specMode && state.reqEditMode
           ? `<textarea id="reqEditor" class="code-area" style="min-height:360px;" oninput="state.reqDraftText=this.value">${esc(currentReq)}</textarea>`
           : (hasReq
             ? `<div class="md-body">${renderMarkdown(currentReq)}</div>`
             : `<div class="empty-state" style="padding:36px 16px;">
                  <div class="empty-title">${isClarifying ? '正在将禅道需求翻译为大白话与业务流程图...' : '本单尚未生成「大白话 + 流程图」需求解读'}</div>
                  <div style="margin-bottom:12px;">${isClarifying ? '完成后自动在此渲染可视化业务流程图，并自动衔接进入「3.方案」分析。' : '新接单任务会自动生成；历史存量任务可点击下方按钮只读补跑（不会重置当前后续阶段进度）。'}</div>
-                 ${!t.is_running ? `<button class="primary" onclick="triggerClarifyRequirement(${t.id}, false)">✨ 立即生成本单「大白话 + 流程图」需求解读</button>` : ''}
+                 ${!specMode && !t.is_running ? `<button class="primary" onclick="triggerClarifyRequirement(${t.id}, false)">✨ 立即生成本单「大白话 + 流程图」需求解读</button>` : ''}
                </div>`)
         }
       </div>
 
-      ${!t.is_running ? `
+      ${!specMode && !t.is_running ? `
       <div class="section-card">
         <h4 style="margin-top:0;margin-bottom:8px;">✏️ 纠偏需求理解 / 贴图重绘流程图</h4>
         <label class="check-row" style="margin-bottom:8px;">
@@ -1688,7 +1734,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     const totalRoundHint = chatSess.session_index > 1 && chatSess.total_rounds > chatSess.session_round
       ? `（累计 ${chatSess.total_rounds} 轮）`
       : '';
-    const chatStatusHint = isAnalyzing
+    const chatStatusHint = specMode ? '追问使用独立会话 · 更新方案会保存新版本' : isAnalyzing
       ? '正在执行分析，完成后自动刷新下方方案并可继续回复'
       : chatSess.fresh_hint
         ? `${sessBadgeText}（本会话已续聊 ${chatSess.session_resume_rounds} 轮${chatSess.session_index > 1 ? '，累计 ' + chatSess.total_rounds + ' 轮' : ''}），建议改点右侧「新会话重分析」防止上下文腐化`
@@ -1733,17 +1779,23 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
       rightHtml: `
         <span class="mode-switch">
           <button class="${!state.planEditMode ? 'active' : ''}" onclick="setPlanMode(false)">Markdown 预览</button>
-          <button class="${state.planEditMode ? 'active' : ''}" onclick="setPlanMode(true)">编辑源码</button>
+          ${specMode ? '' : `<button class="${state.planEditMode ? 'active' : ''}" onclick="setPlanMode(true)">编辑源码</button>`}
         </span>
         <a class="mini-btn" href="/api/tasks/${t.id}/docs/plan" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>
       `,
       defaultOpen: planDocDefaultOpen,
-      bodyHtml: state.planEditMode
+      bodyHtml: !specMode && state.planEditMode
         ? `<textarea id="planEditor" class="code-area" style="min-height:380px;" oninput="state.planDraftText=this.value">${esc(currentPlan)}</textarea>`
         : `<div class="md-body">${renderMarkdown(currentPlan)}</div>`,
     });
 
     tabBody = `
+      ${specMode ? `<div class="section-card" style="overflow-wrap:anywhere">
+        <strong>OpenSpec · ${spec ? '第 ' + spec.number + ' 版 · ' + spec.ids.length + ' 个验收场景 · ' + spec.steps + ' 个开发步骤' : '等待分析'}</strong>
+        <div>追问只回答问题。要修改需求、方案或验收条件，请点「更新方案」。</div>
+        ${spec ? `<code>${esc(t.workspace_dir + '/' + spec.path)}</code>` : ''}
+      </div>` : ''}
+      ${renderSpecLibrary(t)}
       ${productQaHtml}
 
       <div class="chat-panel ${chatOpen ? '' : 'is-collapsed'}">
@@ -1762,7 +1814,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           ${chatMsgsHtml}
           ${isAnalyzing ? `
             <div class="chat-msg thinking">
-              <div class="chat-meta"><span class="pulse-dot"></span>${lp?.stage === 'plan_review' ? `${esc((d.plan_reviewers || []).join('、'))} 正在复核方案，核实改完后给你最终版...` : 'AI 方案代理正在思考并更新方案...'}</div>
+              <div class="chat-meta"><span class="pulse-dot"></span>${specMode ? (lp?.stage === 'plan_review' ? '正在复核，只记录意见' : '正在处理本次请求…') : lp?.stage === 'plan_review' ? `${esc((d.plan_reviewers || []).join('、'))} 正在复核方案，核实改完后给你最终版...` : 'AI 方案代理正在思考并更新方案...'}</div>
               <div id="chatThinkingText">${esc(liveSummary)}</div>
             </div>` : ''}
         </div>
@@ -1784,8 +1836,9 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
               <span class="muted-sm" style="${chatSess.fresh_hint && !isAnalyzing ? 'color:#b45309;font-weight:600;' : ''}">${esc(chatStatusHint)}</span>
             </div>
             <div class="row">
-              <button ${t.is_running || planChatUploading ? 'disabled' : ''} onclick="chatPlan(${t.id}, true)" title="放弃原会话重新扫描仓库分析">新会话重分析</button>
-              <button class="warn" ${t.is_running || planChatUploading ? 'disabled' : ''} onclick="chatPlan(${t.id}, false)">${isAnalyzing ? 'AI 分析中...' : '发送并续聊修订方案'}</button>
+              <button ${t.is_running || planChatUploading ? 'disabled' : ''} onclick="chatPlan(${t.id}, true, 'revise')" title="放弃原会话重新扫描仓库分析">新会话重分析</button>
+              <button class="warn" ${t.is_running || planChatUploading ? 'disabled' : ''} onclick="chatPlan(${t.id}, false)">${specMode ? '仅追问 (Ctrl+Enter)' : isAnalyzing ? 'AI 分析中...' : '发送并续聊修订方案'}</button>
+              ${specMode ? `<button class="primary" ${t.is_running || planChatUploading ? 'disabled' : ''} onclick="chatPlan(${t.id}, false, 'revise')">更新方案</button>` : ''}
             </div>
           </div>
         </div>
@@ -1799,16 +1852,16 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         <h3>🛑 闸门 A：确认方案无误后放行编码</h3>
         <div style="margin-bottom:8px;padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:#fff;">
           <div style="font-size:12px;font-weight:600;margin-bottom:5px;">
-            📦 本次编码目标仓库 <span class="muted-sm" style="font-weight:400;">（已按 AI 方案自动勾选；可多选跨多个仓库协同修改、统一构建与合并提 MR）</span>
+            📦 本次编码目标仓库 <span class="muted-sm" style="font-weight:400;">${specMode ? '（OpenSpec 单仓，按当前版本锁定）' : '（已按 AI 方案自动勾选，可多选跨多个仓库协同修改、统一构建与合并提 MR）'}</span>
           </div>
           <div class="row" style="gap:12px;flex-wrap:wrap;">
-            ${availableProjects.map(p => {
+            ${(specMode ? [t.project] : availableProjects).map(p => {
               const checked = targetProjects.includes(p);
               const poolStats = state.repos.filter(r => r.project === p);
               const cleanFree = poolStats.filter(r => r.exists && !r.lock_task_id && r.is_clean).length;
               return `
                 <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;padding:2px 6px;border-radius:4px;background:${checked ? 'rgba(37,99,235,0.08)' : 'transparent'};">
-                  <input type="checkbox" class="gate-a-proj-cb" value="${esc(p)}" ${checked ? 'checked' : ''} />
+                  <input type="checkbox" class="gate-a-proj-cb" value="${esc(p)}" ${checked ? 'checked' : ''} ${specMode ? 'disabled' : ''} />
                   <code>${esc(p)}</code>
                   <span class="muted-sm">(${cleanFree}/${poolStats.length} 空闲)</span>
                 </label>
@@ -1856,7 +1909,9 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
             <input type="text" id="gateAExtApiWhitelist" value="${esc(t.extra_context?.external_api_whitelist || '')}" placeholder="必填：仅允许触发的外部三方名称与具体接口/业务动作范围（未列入范围仍一律禁止）" />
           </div>
         </div>
-        ${renderReplyComposer({
+        ${specMode ? `<div class="row"><span class="muted-sm">${esc(planReviewGateHint(d) || '补充要求请先在上方更新方案，再批准当前版本。')}</span>
+          <button class="success" ${t.is_running || !spec ? 'disabled' : ''} onclick="approvePlan(${t.id})">批准第 ${spec?.number || '—'} 版并开始编码</button></div>`
+          : renderReplyComposer({
           taskId: t.id,
           slotKey: 'planApprove',
           inputId: 'planExtraInput',
@@ -2189,6 +2244,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     tabBody = typeof renderTaskReleaseStageHtml === 'function'
       ? renderTaskReleaseStageHtml(t, d)
       : '<div class="section-card"><div class="hint">上线模块加载中...</div></div>';
+    tabBody = renderSpecLibrary(t, true) + tabBody;
   } else if (activeStage === 'flow') {
     tabBody = renderPipelineFlowPanelHtml(d, { isFullPage: false });
   } else if (activeStage === 'logs') {
@@ -3095,7 +3151,7 @@ async function applySelfDecidedToChat(taskId, sendNow = false) {
   state.sectionToggles[`${taskId}:plan_chat`] = true;
   renderDetail();
   if (sendNow) {
-    await chatPlan(taskId, false);
+    await chatPlan(taskId, false, 'revise');
     return;
   }
   const ta = document.getElementById('planChatInput');
@@ -3607,7 +3663,7 @@ async function absorbProductReplies(taskId) {
   try {
     const res = await api(`/api/tasks/${taskId}/product-qa/absorb`, {
       method: 'POST',
-      body: JSON.stringify({ reply_ids, extra_note, images }),
+      body: JSON.stringify({ reply_ids, extra_note, images, spec_version: state.selectedDetail.task.extra_context?.openspec?.version }),
     });
     clearSlot('pqaAbsorb');
     toast(`已吸收 ${res.absorbed_count} 条产品回复，正在原会话 --resume 更新方案...`);
@@ -4217,6 +4273,10 @@ function renderInboxTable() {
                 <div class="muted-sm" style="margin-top:2px;">初判: <code>${esc(it.suggested_project || 'trade_cloud')}</code></div>
               </td>
               <td>
+                <select aria-label="方案模式" id="inbox_planning_${esc(rowKey)}" ${it.in_pipeline ? 'disabled' : ''}>
+                  <option value="legacy">原流程</option>
+                  <option value="openspec">OpenSpec（单仓 · Codex 分析）</option>
+                </select>
                 <select id="inbox_mode_${esc(rowKey)}" ${it.in_pipeline ? 'disabled' : ''}>
                   <option value="auto_local">自动受管联调</option>
                   <option value="unit_only">仅编译单测</option>
@@ -4267,6 +4327,8 @@ function prefillCreateFromInbox(itemType, zentaoId) {
   document.getElementById('inItemType').value = itemType;
   document.getElementById('inProject').value = proj;
   document.getElementById('inSelftestMode').value = mode;
+  document.getElementById('inPlanningMode').value = inboxPlanningMode(rowKey);
+  syncPlanningMode();
   renderRepoSlotOptions();
   openModal('createModal');
 }
@@ -4279,7 +4341,7 @@ async function enqueueSingleInbox(itemType, zentaoId) {
     const res = await api('/api/zentao/inbox/enqueue', {
       method: 'POST',
       body: JSON.stringify({
-        items: [{ zentao_id: zentaoId, item_type: itemType, title: it?.title || null, project: null, selftest_mode }],
+        items: [{ zentao_id: zentaoId, item_type: itemType, title: it?.title || null, project: null, selftest_mode, planning_mode: inboxPlanningMode(rowKey) }],
         auto_start: true,
       }),
     });
@@ -4315,6 +4377,7 @@ async function batchEnqueueInbox() {
       item_type: itemType,
       title: it?.title || null,
       project: null,
+      planning_mode: inboxPlanningMode(rowKey),
       selftest_mode: document.getElementById(`inbox_mode_${rowKey}`)?.value || 'auto_local',
     };
   });
@@ -4373,6 +4436,30 @@ function renderEngineOverrideInputs() {
       </div>
     `;
   }).join('');
+  syncPlanningMode();
+}
+
+function inboxPlanningMode(key) {
+  return document.getElementById(`inbox_planning_${key}`)?.value || 'legacy';
+}
+
+function syncPlanningMode() {
+  const spec = document.getElementById('inPlanningMode')?.value === 'openspec';
+  document.getElementById('specHint').hidden = !spec;
+  const eng = document.getElementById('eng_analyze');
+  const mod = document.getElementById('mod_analyze');
+  if (!eng || !mod) return;
+  const clarify = document.getElementById('eng_clarify')?.closest('.engine-grid');
+  if (clarify) clarify.style.display = spec ? 'none' : '';
+  if (spec && !eng.disabled) {
+    eng.dataset.previous = eng.value;
+    mod.dataset.previous = mod.value;
+    if (!['codex', 'mock'].includes(eng.value)) { eng.value = 'codex'; mod.value = ''; }
+  } else if (!spec && eng.disabled) {
+    eng.value = eng.dataset.previous;
+    mod.value = mod.dataset.previous;
+  }
+  eng.disabled = spec;
 }
 
 function renderRepoModalBody() {
@@ -4427,7 +4514,10 @@ async function submitCreateTask() {
     const mod = document.getElementById(`mod_${st}`)?.value?.trim();
     if (eng) engine_overrides[st] = { engine: eng, model: mod || '' };
   });
+  const planning_mode = document.getElementById('inPlanningMode').value;
+  if (planning_mode === 'openspec') delete engine_overrides.clarify;
   const payload = {
+    planning_mode,
     zentao_ref,
     item_type: document.getElementById('inItemType').value || null,
     project: document.getElementById('inProject').value,
@@ -4445,6 +4535,8 @@ async function submitCreateTask() {
   try {
     const res = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
     closeModal('createModal');
+    document.getElementById('inPlanningMode').value = 'legacy';
+    syncPlanningMode();
     toast(`已创建任务 #${res.task.id}，开始接单与只读分析`);
     await refreshAll();
     await selectTask(res.task.id);
@@ -4659,7 +4751,8 @@ function isPendingPlanMessageSaved(messages, pending) {
   });
 }
 
-async function chatPlan(taskId, freshSession) {
+async function chatPlan(taskId, freshSession, action = 'ask') {
+  const spec_version = state.selectedDetail?.task?.extra_context?.openspec?.version;
   const msg = (document.getElementById('planChatInput')?.value || getComposerDraft('planChat')).trim();
   const images = getSlotImages('planChat').slice();
   if (!msg && !images.length) { alert('请先输入回复或附加图片'); return; }
@@ -4697,13 +4790,14 @@ async function chatPlan(taskId, freshSession) {
     await api(`/api/tasks/${taskId}/chat-plan`, {
       method: 'POST',
       body: JSON.stringify({
+        action, spec_version,
         message: msg,
         images: images.map(im => im.filename),
         fresh_session: freshSession,
       }),
     });
     state.planDraftText = null;
-    toast(freshSession ? '已新开会话重新分析' : '已发送，正在续聊原会话修订方案...');
+    toast(spec_version && action === 'ask' ? '正在回答，规格保持不变' : freshSession ? '已新开会话重新分析' : '已发送，正在续聊原会话修订方案...');
     // 稍微等 250ms 让后台 step_run 建好后再拉一次详情，避免拿到空的 live_progress
     setTimeout(() => {
       if (state.selectedTaskId === taskId) {
@@ -4715,6 +4809,7 @@ async function chatPlan(taskId, freshSession) {
     state.pendingUserMessage = null;
     state.composerDrafts.planChat = msg;
     state.composerImages.planChat = images;
+    if (spec_version && state.selectedTaskId === taskId) await reloadSelectedDetail(true).catch(() => {});
     renderDetail();
     alert('操作失败：' + e.message);
   }
@@ -4722,7 +4817,8 @@ async function chatPlan(taskId, freshSession) {
 
 async function approvePlan(taskId, deny_external_api = false) {
   const ed = document.getElementById('planEditor');
-  const plan_content = ed ? ed.value : state.planDraftText;
+  const spec_version = state.selectedDetail?.task?.extra_context?.openspec?.version;
+  const plan_content = spec_version ? null : (ed ? ed.value : state.planDraftText);
   const extra_instructions = (document.getElementById('planExtraInput')?.value || getComposerDraft('planApprove')).trim();
   const images = getSlotImageFilenames('planApprove');
   const selftest_mode = document.getElementById('gateASelftestMode')?.value || null;
@@ -4748,7 +4844,7 @@ async function approvePlan(taskId, deny_external_api = false) {
     await api(`/api/tasks/${taskId}/approve-plan`, {
       method: 'POST',
       body: JSON.stringify({
-        plan_content,
+        spec_version, plan_content,
         extra_instructions,
         images,
         selftest_mode,
@@ -4766,7 +4862,7 @@ async function approvePlan(taskId, deny_external_api = false) {
     state.planEditMode = false;
     state.planDraftText = null;
     state.userPinnedTab = false;
-    toast('方案已批准，检查并同步需求变更后开始编码');
+    toast(spec_version ? '当前版本已批准，正在核对编码仓基线' : '方案已批准，检查并同步需求变更后开始编码');
     await reloadSelectedDetail(true);
     await loadTasks();
   } catch (e) {

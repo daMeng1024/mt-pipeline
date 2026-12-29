@@ -262,6 +262,9 @@ sequenceDiagram
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`，续测保护 `resuming` 防止 `init` 清空已通过项）与后台监控（失败/排查、超时未打卡控制群告警） |
 | `mt_pipeline/stage_results.py` | 解析编码完成度，识别待核对的表结构变更，核验自测打卡和本轮交付证据 |
 | `mt_pipeline/rework.py` | 提取固定验收清单，比较多仓返工前后实际改动，决定是否复用证据和复测哪些场景 |
+| `mt_pipeline/openspec_flow.py` | OpenSpec 单仓模式。合并分析、隔离追问、保存版本，核验审批、编码基线与验收修订。 |
+| `mt_pipeline/spec_library.py` | 在仓外按项目检索现行规则，按批准版本合并、严格校验、备份和归档。 |
+| `mt_pipeline/openspec_offline.py` | 临时副本中运行 OpenSpec 严格校验并回读开发步骤和验收表。独立回放的模拟证据不参与真实任务判定。 |
 | `mt_pipeline/case_revision.py`、`web/static/case-revision.js` | 人工修订验收预期、同步文档和复测范围、显示清单可用状态 |
 | `mt_pipeline/selftest_timeout.py` | 自测「按打卡续期」超时策略：连续 `selftest_idle_timeout_min` 分钟无打卡/报告落盘才终止（取代固定 1800s 硬顶），每满 `selftest_long_run_alert_min` 分钟控制群提醒一次 |
 | `mt_pipeline/trace.py` | 结构化 `events.jsonl` 轨迹写入与读取、SSE 实时广播、每轮提示词文件路径 |
@@ -319,6 +322,46 @@ mt/
 ```
 
 ---
+
+### 单仓 OpenSpec 模式
+
+手工建单和收件箱的每一行均可选 `planning_mode=openspec`。缺省为 `legacy`，历史任务沿用原流程。
+模式保存在任务的 `extra_context` 中。OpenSpec 由本机 CLI 执行，新版生成前先检查依赖。
+只读分析用 Codex，演练可选 mock。一次调用同时生成需求、设计、验收场景和开发步骤，编码引擎仍单独选。
+自动复核沿用现有配置，意见供人取舍。追问使用独立会话，按 Ctrl+Enter 仅追问。
+显式更新方案、重新分析、吸收产品回复或人工确认验收修订才产生新版。
+
+实例根目录为 `~/agent-workspace/{tasks|bugs}/<禅道号>-<标题>/runs/mt-<流水线任务ID>/`。
+
+| 相对位置 | 用途 |
+| --- | --- |
+| `docs/zentao.md`、`docs/attachments/`、`evidence/.chat/` | 接单输入、下载的需求资料和聊天图片 |
+| `docs/requirement.md`、`docs/plan.md` | 当前生效的需求解读和实施方案，网页只读 |
+| `versions/<版本>/` | 保存该轮 zentao.md、feedback.md、source.json 和两份阅读稿 |
+| `versions/<版本>/openspec/changes/mt-<流水线任务ID>/` | proposal.md、design.md、specs/business/spec.md 和 tasks.md |
+| `docs/`、`evidence/` | 沿用原有的复核、编码、构建和自测报告及证据，业务改动仍在仓库池 |
+
+当前版本由数据库 `extra_context.openspec` 指定，禁止按目录更新时间推断。
+严格校验、回读步骤与验收表成功后才发布。旧页、未处理产品回复、输入或规格不一致均阻止批准。
+审批回网页进行，批准绑定版本、验收项及授权。编码前核对提交基线，基线不符须重新分析并批准。
+测试依据仍是 Pipeline 的构建、审查、自测进度和证据。规格校验和步骤清单均不能证明业务通过。
+人工修订已有验收预期会生成新版本，变更项必须重测。
+
+### OpenSpec 长期规格
+
+根目录为配置的 `agent_workspace_root/ongoing/openspec/projects/<项目>/`。同项目不同代码槽位共享规则。
+只检索 `specs/<业务模块>/spec.md`。旧档、未完成任务、实验和原样备份分别存放，均不自动注入提示词。
+
+1. 分析和更新方案时，按标题、补充要求和禅道正文匹配本项目条款。最多 5 条，正文合计不超过 5200 字符。
+   版本里的 `library.json` 固定引用原文和模块校验值。方案页「本版引用」显示快照，关键词查询显示当前规则。
+2. 方案列出目标模块和替换关系。新增保留其他规则，替换须指定已引用的完整条款，并覆盖原场景。
+   批准和首次编码前核对基线。编码、自测按需读取本版引用，历史规则仍须与当前代码和确认的验收核对。
+3. 正式交付和提 Master 分别记录规格版本。第 11 阶段核验所有 Master MR 已合并、无待执行 SQL、
+   无未解决的验收等问题，且与批准版本一致后，才允许更新。仅预检、交付或轮询到合并都不够。
+4. 同项目串行归档。合并结果通过 OpenSpec 严格校验后，先在 `archive/mt-<ID>-<版本>/` 保存
+   `version/`、`before.md`、`after.md` 和 `record.json`，再原子替换现行规格。重复执行不会追加相同场景。
+   其他任务先更新同一模块时保留现行文件并报告冲突。上线页「重试本地归档」只处理本地快照和规则，
+   不重新提 MR、执行 SQL 或发送通知。合并及 SQL 核验不代表已经验证生产业务效果。
 
 ## 6. 核心工程护栏设计
 

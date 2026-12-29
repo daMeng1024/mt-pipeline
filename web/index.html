@@ -170,6 +170,14 @@
             <div class="hint">默认自动挑空闲且干净的槽位；如要接管已有工作区请手动选择</div>
           </div>
           <div class="form-field flex-1">
+            <label for="inPlanningMode">方案模式</label>
+            <select id="inPlanningMode" onchange="syncPlanningMode()">
+              <option value="legacy">原流程</option>
+              <option value="openspec">OpenSpec（单仓 · Codex 分析）</option>
+            </select>
+            <div class="hint" id="specHint" hidden>需求与方案一次生成，追问不改稿，编码引擎可另选。</div>
+          </div>
+          <div class="form-field flex-1">
             <label>自测模式（批准方案时仍可改）</label>
             <select id="inSelftestMode">
               <option value="auto_local">auto_local — 自动受管起服务联调</option>
@@ -507,7 +515,7 @@
   <script src="/static/pick-list.js?v=20261225-1"></script>
   <script src="/static/plan-review.js?v=20261224-1"></script>
   <script src="/static/case-revision.js?v=20261228-1"></script>
-  <script src="/static/app.js?v=20261228-1"></script>
+  <script src="/static/app.js?v=20261229-1"></script>
   <script src="/static/release-followup.js?v=20261224-2"></script>
   <script src="/static/release.js?v=20261224-1"></script>
   <script src="/static/odc.js?v=20261224-1"></script>

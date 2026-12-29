@@ -100,6 +100,23 @@ def apply_changes(runner, task: dict, changes: list[CaseChange], source: str, *,
     docs = {plan: _annotate("".join(lines), revised), req: _annotate(originals[req], revised)}
     if any(c["title"] != by_id[c["id"]]["title"] for c in rework.plan_cases(docs[plan]) if c["id"] in ids):
         raise ValueError("新预期无法安全写入方案表格")
+    from mt_pipeline import openspec_flow
+    spec_meta = None
+    if openspec_flow.enabled(task):
+        openspec_flow.approved(task, ws)
+        draft = openspec_flow.read(task, ws)
+        if not ids <= {s.id for s in draft.scenarios}:
+            raise ValueError("只能修订已批准的 OpenSpec 场景")
+        for scenario in draft.scenarios:
+            if scenario.id in ids:
+                scenario.then = by_id[scenario.id]["title"]
+        draft.design = _annotate(draft.design, revised)
+        draft.requirement = _annotate(draft.requirement, revised)
+        draft.reply = "人工修订验收预期 " + "、".join(sorted(ids))
+        spec_meta, docs = openspec_flow.prepare(
+            task, ws, draft, openspec_flow.current(task)["baseline"],
+            feedback="\n".join(f"{c.id} {c.before} → {c.title}（{c.reason}）" for c in changes),
+        )
     before = rework.snapshot(task, runner.config.git.ignored_untracked, originals[plan]) if resume else None
     after = rework.snapshot(task, runner.config.git.ignored_untracked, docs[plan]) if before else None
     if resume and (not before or not after or before.fingerprint != gate.get("fingerprint")
@@ -125,21 +142,24 @@ def apply_changes(runner, task: dict, changes: list[CaseChange], source: str, *,
                    retest=policy, accepted_skips=[k for k in ctx.get("accepted_skips", []) if k not in ids])
         ctx.pop("pending_case_changes", None)
 
-    written = []
-    try:
-        for path, text in docs.items():
-            if ws.read_text(path) != originals[path]:
-                raise ValueError(f"{path.name} 已更新，请刷新核对")
-            _replace(path, text)
-            written.append(path)
-        db.mutate_extra_context(tid, save)
-    except Exception:
-        for path in written:
-            if originals[path]:
-                _replace(path, originals[path])
-            else:
-                path.unlink(missing_ok=True)
-        raise
+    if spec_meta:
+        openspec_flow.publish(db, task, ws, spec_meta, docs, update=save)
+    else:
+        written = []
+        try:
+            for path, text in docs.items():
+                if ws.read_text(path) != originals[path]:
+                    raise ValueError(f"{path.name} 已更新，请刷新核对")
+                _replace(path, text)
+                written.append(path)
+            db.mutate_extra_context(tid, save)
+        except Exception:
+            for path in written:
+                if originals[path]:
+                    _replace(path, originals[path])
+                else:
+                    path.unlink(missing_ok=True)
+            raise
     info = requirement_sync.status(db, tid, originals[plan])
     if not info["pending"]:
         db.add_event(tid, "REQUIREMENT_SYNC_DONE", "人工修订同步至需求解读与方案", {

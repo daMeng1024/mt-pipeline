@@ -306,7 +306,14 @@ def run_plan_review(runner, task: Dict[str, Any], ws, repo_path: Path, *,
         "items": items, "revise_error": "", "plan_hash": "",
     }
     outcome = {"plan": "", "reply": "", "session_id": session_id}
-    if items:
+    spec = (task.get("extra_context") or {}).get("openspec")
+    if spec:
+        from mt_pipeline.openspec_flow import read
+        read(task, ws)
+        review["spec_version"] = spec["version"]
+        for item in items:
+            item.update(result="ask_user", reason="请核对后将采纳的意见带入「更新方案」")
+    elif items:
         try:
             if _cancelled(runner, task_id):
                 raise RuntimeError("已被人工中止")

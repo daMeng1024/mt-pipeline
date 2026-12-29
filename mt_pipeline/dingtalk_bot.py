@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from mt_pipeline import openspec_flow
+
 import json
 import re
 import threading
@@ -1518,6 +1520,8 @@ class DingTalkControlPoller:
         message_id: str = "",
         media_ids: Optional[List[str]] = None,
     ) -> str:
+        if openspec_flow.enabled(task):
+            return "请在网页核对当前 OpenSpec 版本并吸收产品回复。"
         tid = int(task["id"])
         zid = task["zentao_id"]
         if self.runner.is_running(tid):
@@ -1727,6 +1731,8 @@ class DingTalkControlPoller:
         message_id: str = "",
         media_ids: Optional[List[str]] = None,
     ) -> str:
+        if openspec_flow.enabled(task):
+            return "请回网页核对 OpenSpec 版本后操作，群聊不直接改稿或批准。"
         tid = int(task["id"])
         if self.runner.is_running(tid):
             return f"#{task['zentao_id']} 正在执行中，请等本轮完成或先发 `中止`。"
@@ -1755,6 +1761,8 @@ class DingTalkControlPoller:
         message_id: str = "",
         media_ids: Optional[List[str]] = None,
     ) -> str:
+        if openspec_flow.enabled(task):
+            return "请回网页核对 OpenSpec 版本后操作，群聊不直接改稿或批准。"
         tid = int(task["id"])
         if self.runner.is_running(tid):
             return f"#{task['zentao_id']} 正在运行中。"

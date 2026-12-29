@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Literal, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -56,6 +56,7 @@ STAGE_ORDER: List[str] = [
 
 
 class CreateTaskRequest(BaseModel):
+    planning_mode: Literal["legacy", "openspec"] = "legacy"
     zentao_ref: str = Field(
         ...,
         description="禅道编号或链接，如 18760、task-18760、bug-20096 或完整 URL",
@@ -114,10 +115,13 @@ class SyncRequirementRequest(BaseModel):
 
 
 class PlanReviewRequest(BaseModel):
+    spec_version: Optional[str] = None
     plan_content: Optional[str] = None  # 页面上改过但未保存的方案
 
 
 class ChatPlanRequest(BaseModel):
+    spec_version: Optional[str] = None
+    action: Literal["ask", "revise"] = "ask"
     message: str = Field(default="", description="回答待确认取舍点、追问或纠偏指令（可仅发图片）")
     images: List[str] = Field(
         default_factory=list,
@@ -130,6 +134,7 @@ class ChatPlanRequest(BaseModel):
 
 
 class ApprovePlanRequest(BaseModel):
+    spec_version: Optional[str] = None
     plan_content: Optional[str] = Field(default=None)
     extra_instructions: str = Field(default="")
     images: List[str] = Field(
@@ -289,6 +294,7 @@ class RetryStageRequest(BaseModel):
 
 
 class EnqueueInboxItem(BaseModel):
+    planning_mode: Literal["legacy", "openspec"] = "legacy"
     zentao_id: str = Field(..., min_length=1)
     item_type: ItemType = Field(default=ItemType.TASK)
     title: Optional[str] = Field(default=None)
@@ -335,6 +341,7 @@ class SendProductInquiryRequest(BaseModel):
 
 
 class AbsorbProductReplyRequest(BaseModel):
+    spec_version: Optional[str] = None
     reply_ids: Optional[List[str]] = Field(default=None, description="可选：指定吸收哪些回复消息 ID，不传则吸收全部未消费回复")
     extra_note: str = Field(default="", description="附加给 AI 续聊方案的补充说明")
     images: List[str] = Field(

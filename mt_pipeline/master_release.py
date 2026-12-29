@@ -1453,6 +1453,10 @@ class MasterReleaseCoordinator:
             "existing_odc_flows": list(report.existing_odc_flows),
         }
 
+        # 在正式提 master 时绑定交付版本。后续刷新旧 MR 不能证明新版已经上线。
+        if report.ok and not dry_run and extra.get("delivered_spec"):
+            extra["master_release"]["spec_version"] = extra["delivered_spec"]
+
         # 重复提 master 时 GitLab 只返回仍打开的 MR，之前登记的仓库要一起保留。
         prior = self.followups._get(tid)
         if prior and report.ok and not dry_run and prior["zid"] == report.zentao_id and prior["kind"] == report.item_type:

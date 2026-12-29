@@ -94,6 +94,7 @@ class TaskWorkspace:
         item_type: str = "task",
         branch: str = "",
         existing_dir: Optional[str] = None,
+        instance_id: Optional[int] = None,
     ) -> "TaskWorkspace":
         root = Path(workspace_root).expanduser()
 
@@ -108,6 +109,19 @@ class TaskWorkspace:
             else:
                 slug = make_slug(title)
                 task_dir = tasks_root / f"{zentao_id}-{slug}"
+
+        if instance_id is not None:
+            if not existing_dir:
+                task_dir = task_dir / "runs" / f"mt-{instance_id}"
+            if (not task_dir.resolve().is_relative_to(root.resolve())
+                    or task_dir.name != f"mt-{instance_id}" or task_dir.parent.name != "runs"
+                    or task_dir.is_symlink() or task_dir.parent.is_symlink()):
+                raise ValueError("OpenSpec 工作目录与任务实例不符")
+            if not existing_dir and not (task_dir.parent.parent / "README.md").exists():
+                parent = task_dir.parent.parent
+                parent.mkdir(parents=True, exist_ok=True)
+                cls(root, parent).write_readme(zentao_id=zentao_id, project=project, title=title,
+                                              branch=branch, status="doing", preserve_if_exists=True)
 
         task_dir.mkdir(parents=True, exist_ok=True)
         (task_dir / "docs").mkdir(parents=True, exist_ok=True)

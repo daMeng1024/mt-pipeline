@@ -334,8 +334,12 @@ def build_analyze_prompt(
         if req_md.strip()
         else ""
     )
+    spec_mode = (task.get("extra_context") or {}).get("planning_mode") == "openspec"
+    # OpenSpec 改稿已传入唯一的结构化版本，不再重复注入需求和整份旧方案。
+    if spec_mode:
+        req_block = ""
     prev_plan = workspace.read_text(workspace.plan_path)
-    memory_block = render_plan_history_memory(
+    memory_block = "" if spec_mode else render_plan_history_memory(
         history_messages,
         prev_plan,
         exclude_latest_user_text=feedback,
@@ -535,6 +539,14 @@ def build_plan_revise_prompt(
 """
 
 
+def _spec_reference(task, workspace):
+    meta = (task.get("extra_context") or {}).get("openspec") or {}
+    if not meta.get("references"):
+        return ""
+    path = workspace.dir / "versions" / meta["version"] / "library.json"
+    return f"相关历史规则见只读快照 {path}，按需核对回归场景。以本版批准的验收为准，冲突须单独说明。\n"
+
+
 def build_implement_prompt(
     *,
     config: AppConfig,
@@ -543,7 +555,12 @@ def build_implement_prompt(
     repo_path: Path,
     extra_instructions: str = "",
 ) -> str:
-    plan_md = workspace.read_text(workspace.plan_path)
+    plan_md = workspace.read_text(workspace.plan_path)[:12000]
+    if (task.get("extra_context") or {}).get("planning_mode") == "openspec":
+        spec = task["extra_context"]["openspec"]
+        plan_md = (f"OpenSpec 已批准版本 {spec['version']}，原件 {workspace.dir / spec['path']}。"
+                   "按以下步骤实现，逐项核对验收编号。规格与阅读稿只读，不能自行改预期或勾选任务。\n"
+                   + _spec_reference(task, workspace) + plan_md)
     extra_block = (
         f"\n## 用户批准方案时附加的要求\n{extra_instructions.strip()}\n"
         if extra_instructions.strip()
@@ -574,7 +591,7 @@ def build_implement_prompt(
 - 仓库：`{repo_path}` | 分支：`{task.get('branch_name', '')}`
 
 ## 已批准实施方案（{workspace.plan_path}）
-{plan_md[:12000]}
+{plan_md}
 {seafile_docs.prompt_section(workspace.read_text(workspace.zentao_md_path))}{extra_block}
 
 ## 输出要求
@@ -1052,7 +1069,7 @@ def build_selftest_prompt(
 {build_md[:2000]}
 
 ## 方案中的自测清单
-{plan_md[:12000]}
+{_spec_reference(task, workspace)}{plan_md[:12000]}
 {prepped_data_block}{feedback_block}
 ## 输出要求
 请把结构化自测报告写入 `{workspace.selftest_report_path}`（并在回复中给出摘要），包含：

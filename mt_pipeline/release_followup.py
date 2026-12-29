@@ -190,6 +190,9 @@ class ReleaseFollowups:
             if s.get("merged") and not s["pending"]:
                 rel["phase"] = "merged"
         self.co.db.mutate_extra_context(s["tid"], update)
+        if (task.get("extra_context") or {}).get("planning_mode") == "openspec" and action not in ("cancel", "pause"):
+            from mt_pipeline.spec_library import after_release
+            after_release(self.co.db, self.co.config.paths.agent_workspace_root, s["tid"])
         if task.get("workspace_dir"):
             doc = Path(task["workspace_dir"]) / "docs" / "master-release.md"
             if doc.parent.is_dir():

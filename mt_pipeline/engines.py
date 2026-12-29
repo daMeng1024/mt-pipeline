@@ -730,6 +730,11 @@ def _run_mock_stage(
         workspace.write_text(workspace.requirement_path, req_doc)
         out = f"[mock] 已生成大白话需求解读与流程图 {workspace.requirement_path}"
 
+    elif stage == "spec_question":
+        out = "[mock] 已回答问题，规格不变"
+    elif stage == "analyze" and (task.get("extra_context") or {}).get("planning_mode") == "openspec":
+        from mt_pipeline.openspec_flow import mock
+        out = mock(task["project"])
     elif stage == "analyze":
         from mt_pipeline.multi_repo import get_task_target_projects
 

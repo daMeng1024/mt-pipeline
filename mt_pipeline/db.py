@@ -539,6 +539,21 @@ class Database:
         assert task is not None
         return task
 
+    def freeze_spec_approval(self, task: dict, extra: dict, updates: dict) -> bool:
+        """单进程数据库锁内核对页面读取的快照，审批、验收项与引擎选项一次写入。"""
+        with self._lock:
+            latest = self.get_task(task["id"])
+            if (not latest or latest["status"] != "WAIT_PLAN_APPROVAL"
+                    or latest["extra_context"].get("approved_spec")
+                    or any(latest[k] != task[k] for k in (
+                        "extra_context", "project", "repo_path", "selftest_mode", "test_command",
+                        "engine_overrides", "session_map"))
+                    or (self.get_latest_inquiry(task["id"]) or {}).get("pending_replies")):
+                return False
+            self.update_task(task["id"], extra_context=extra, current_stage="implement",
+                             status="IMPLEMENTING", **updates)
+            return True
+
     def save_stage_session(self, task_id: int, stage: str, session_id: str) -> None:
         if not session_id:
             return

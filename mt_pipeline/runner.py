@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from mt_pipeline import openspec_flow
+
 import hashlib
 import json
 import re
@@ -357,6 +359,7 @@ class PipelineRunner:
             project=task["project"],
             branch=task.get("branch_name") or "",
             existing_dir=task.get("workspace_dir"),
+            instance_id=task["id"] if openspec_flow.enabled(task) else None,
         )
 
     def _collect_task_review_bundle(
@@ -749,14 +752,16 @@ class PipelineRunner:
         *,
         message: str,
         fresh_session: bool = False,
+        question: bool = False,
         sync: bool = False,
     ) -> None:
         if sync:
-            self._run_plan_chat(task_id, message=message, fresh_session=fresh_session)
+            self._run_plan_chat(task_id, message=message, fresh_session=fresh_session, question=question)
         else:
             self._spawn(
                 task_id,
                 self._run_plan_chat,
+                question=question,
                 message=message,
                 fresh_session=fresh_session,
             )
@@ -1118,13 +1123,22 @@ class PipelineRunner:
             self._fail_task(task_id, stage, str(exc))
 
     def _run_plan_chat(
-        self, task_id: int, *, message: str, fresh_session: bool = False
+        self, task_id: int, *, message: str, fresh_session: bool = False, question: bool = False
     ) -> None:
+        task = self.db.get_task(task_id)
         try:
+            if question and openspec_flow.enabled(task):
+                openspec_flow.analyze(self, task, message, not fresh_session, question=True)
+                return
             self._stage_analyze(
                 task_id, feedback=message, resume=not fresh_session
             )
         except Exception as exc:
+            if openspec_flow.enabled(task) and openspec_flow.current(task):
+                self.db.update_task(task_id, status="WAIT_PLAN_APPROVAL", current_stage="analyze", error_message=str(exc))
+                self.db.add_event(task_id, "SPEC_ACTION_FAILED", f"当前规格未替换：{str(exc)[:300]}")
+                self._publish_state(task_id)
+                return
             self._fail_task(task_id, "analyze", str(exc))
 
     def _run_plan_review(self, task_id: int) -> None:
@@ -1251,17 +1265,22 @@ class PipelineRunner:
         self, task_id: int, *, extra_instructions: str = ""
     ) -> None:
         try:
-            requirement_sync.sync_requirement(task_id, runner=self, automatic=True, notes=extra_instructions)
+            task = self.db.get_task(task_id)
+            if openspec_flow.enabled(task):
+                openspec_flow.approved(task, self._load_workspace(task), check_head=True)
+            else:
+                requirement_sync.sync_requirement(task_id, runner=self, automatic=True, notes=extra_instructions)
             cancel = self._get_cancel_event(task_id)
             if cancel and cancel.is_set():
                 raise RuntimeError("已人工中止，未进入编码")
-            task = self.db.get_task(task_id)
-            ws = self._load_workspace(task)
-            cases = rework.plan_cases(ws.read_text(ws.plan_path))
-            self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
-                validation_cases=cases, approval_notes=extra_instructions, retest={}, accepted_skips=[],
-                pending_case_changes=[], revision_required=[],
-            ))
+            if not openspec_flow.enabled(task):
+                task = self.db.get_task(task_id)
+                ws = self._load_workspace(task)
+                cases = rework.plan_cases(ws.read_text(ws.plan_path))
+                self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
+                    validation_cases=cases, approval_notes=extra_instructions, retest={}, accepted_skips=[],
+                    pending_case_changes=[], revision_required=[],
+                ))
             self._stage_implement(
                 task_id, extra_instructions=extra_instructions, resume_prompt=None
             )
@@ -1738,6 +1757,8 @@ class PipelineRunner:
             return
         start_stage = (stage or task.get("current_stage") or "intake").lower()
         try:
+            if openspec_flow.enabled(task) and start_stage not in ("intake", "clarify", "analyze"):
+                openspec_flow.approved(task, self._load_workspace(task))
             if start_stage == "intake":
                 self._stage_intake(task_id)
                 self._stage_clarify(task_id, feedback=feedback, resume=False)
@@ -2204,7 +2225,7 @@ class PipelineRunner:
             )
 
         def _save_session_if_engine_matches(sid: str) -> None:
-            if not sid or stage in ("acceptance", plan_review.STAGE):
+            if not sid or stage in ("acceptance", plan_review.STAGE, "spec_question"):
                 return
             latest = self.db.get_task(task_id)
             if not latest:
@@ -2429,6 +2450,7 @@ class PipelineRunner:
                 project=primary_project,
                 branch=branch_name,
                 existing_dir=task.get("workspace_dir"),
+                instance_id=task["id"] if openspec_flow.enabled(task) else None,
             )
             zentao_md = hydrate_zentao_markdown_images(
                 zentao_md,
@@ -2490,6 +2512,8 @@ class PipelineRunner:
         """阶段 2：用几句大白话 + Mermaid 流程图重写产品需求（只读，允许轻查代码术语，自动往下进方案分析）。"""
         task = self.db.get_task(task_id)
         assert task is not None
+        if openspec_flow.enabled(task):
+            return  # 需求解读与方案由同一次分析生成
         ws = self._load_workspace(task)
         has_git_repo = bool(
             task.get("repo_path") and (Path(task["repo_path"]) / ".git").exists()
@@ -2678,6 +2702,10 @@ class PipelineRunner:
         assert task is not None
         if not task.get("repo_path"):
             raise RepoPoolError("尚未分配仓库，请先执行 INTAKE 阶段")
+
+        if openspec_flow.enabled(task):
+            openspec_flow.analyze(self, task, feedback, resume)
+            return
 
         self.db.update_task(
             task_id,
@@ -3018,12 +3046,15 @@ class PipelineRunner:
             if ws.requirement_path.exists() and ws.read_text(ws.requirement_path).strip()
             else ""
         )
+        actions = (f"OpenSpec 第 {openspec_flow.current(task)['number']} 版，请在控制台核对、改稿和批准。"
+                   if openspec_flow.enabled(task) else
+                   format_next_actions_menu(TaskStatus.WAIT_PLAN_APPROVAL.value, task['zentao_id']))
         self._notify(
             task_id,
             f"{card_title}\n"
             f"仓库：{format_task_repos_display(task)} | 引擎：{eng_cfg.engine} | {qa_summary}{conflict_line}\n\n"
             f"{body_text}\n\n"
-            f"{format_next_actions_menu(TaskStatus.WAIT_PLAN_APPROVAL.value, task['zentao_id'])}\n"
+            f"{actions}\n"
             f"{req_doc_line}"
             f"📄 完整方案阅读页：{self._doc_url(task_id, 'plan')}\n"
             f"控制台：{self._task_url(task_id)}",
@@ -3240,6 +3271,8 @@ class PipelineRunner:
     ) -> None:
         task = self.db.get_task(task_id)
         assert task is not None
+        if openspec_flow.enabled(task):
+            openspec_flow.approved(task, self._load_workspace(task))
         prior_status = task["status"]
         if retest_target is not None or not resume_prompt:
             self.db.mutate_extra_context(
@@ -3258,6 +3291,8 @@ class PipelineRunner:
             skip_branch_prepare=bool(resume_prompt or skip_branch_prepare),
         )
         ws = self._load_workspace(task)
+        if openspec_flow.enabled(task):
+            openspec_flow.approved(task, ws, check_head=not (resume_prompt or skip_branch_prepare))
         repo_path = Path(task["repo_path"])
 
         extra = task.get("extra_context") or {}
@@ -4726,6 +4761,10 @@ class PipelineRunner:
                     jobs_summary += "\n交付结果文件写入失败，请查看轨迹"
                 self.db.add_event(task_id, "TEST_XXL_JOB", jobs_summary)
 
+            if openspec_flow.enabled(task):
+                # 第 11 阶段只归档本轮真实交付的版本，预演、未交付的修订稿不入库。
+                self.db.mutate_extra_context(task_id, lambda ex: ex.update(
+                    delivered_spec=openspec_flow.current(task)["version"]))
             self.db.update_task(
                 task_id,
                 status=TaskStatus.DELIVERED.value,

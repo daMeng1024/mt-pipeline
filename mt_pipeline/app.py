@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from mt_pipeline import openspec_flow, spec_library
+
 import asyncio
 import base64
 import html as html_lib
@@ -428,6 +430,16 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "items": items_enriched,
         }
 
+    def _planning_engines(mode, overrides):
+        if mode != "openspec":
+            return overrides
+        analyze = overrides.get("analyze") or {}
+        if analyze.get("engine") not in (None, "", "codex", "mock"):
+            raise HTTPException(400, "OpenSpec 分析请选择 Codex")
+        default = ctx.config.engines.get("analyze")
+        engine = analyze.get("engine") or ("mock" if default and default.engine == "mock" else "codex")
+        return {**overrides, "analyze": {**analyze, "engine": engine}}
+
     @app.post("/api/zentao/inbox/enqueue")
     def enqueue_zentao_inbox(req: EnqueueInboxRequest) -> Dict[str, Any]:
         existing_tasks = ctx.db.list_tasks(limit=300)
@@ -471,6 +483,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             init_proj = explicit_proj or (inferred_list[0] if inferred_list else "trade_cloud")
             inbox_extra: Dict[str, Any] = {
                 "source": "zentao_inbox",
+                "planning_mode": item.planning_mode,
                 "auto_detect_project": not bool(explicit_proj),
             }
             if item.repo_slot:
@@ -486,6 +499,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 user_notes=item.user_notes,
                 repo_slot=None,
                 extra_context=inbox_extra,
+                engine_overrides=_planning_engines(item.planning_mode, {}),
             )
             ctx.db.add_event(
                 task["id"],
@@ -562,7 +576,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             req.target_projects, known_projs, fallback_project=req.project
         )
         primary_proj = preset_targets[0] if preset_targets else req.project
+        if req.planning_mode == "openspec" and len(preset_targets) != 1:
+            raise HTTPException(400, "OpenSpec 仅支持单仓任务")
         extra_ctx: Dict[str, Any] = {
+            "planning_mode": req.planning_mode,
             "skip_zentao_fetch": req.skip_zentao_fetch,
             "manual_title": req.manual_title,
             "manual_desc": req.manual_desc,
@@ -584,7 +601,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             user_notes=req.user_notes,
             repo_slot=None,
             branch_name=req.existing_branch or None,
-            engine_overrides=req.engine_overrides,
+            engine_overrides=_planning_engines(req.planning_mode, req.engine_overrides),
             extra_context=extra_ctx,
         )
         ctx.db.add_event(
@@ -599,6 +616,37 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
         task["is_running"] = ctx.runner.is_running(task["id"])
         return {"task": task}
+
+    @app.get("/api/tasks/{task_id}/spec-library")
+    def search_specs(task_id: int, q: str = "") -> Dict[str, Any]:
+        task = ctx.db.get_task(task_id)
+        if not task or not openspec_flow.enabled(task):
+            raise HTTPException(404, "未找到 OpenSpec 任务")
+        root = ctx.config.paths.agent_workspace_root
+        try:
+            if q.strip():
+                refs = spec_library.search(root, task["project"], q.strip())
+            elif openspec_flow.current(task).get("module"):
+                ws = TaskWorkspace(root, task["workspace_dir"])
+                openspec_flow.read(task, ws)
+                file = ws.dir / "versions" / openspec_flow.current(task)["version"] / "library.json"
+                refs = json.loads(file.read_text(encoding="utf-8"))["refs"]
+            else:
+                refs = []
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, "长期规格读取失败，请核对版本和目录") from exc
+        return {"items": refs}
+
+    @app.post("/api/tasks/{task_id}/spec-library/archive")
+    def retry_archive(task_id: int, spec_version: str) -> Dict[str, Any]:
+        if ctx.runner.is_running(task_id):
+            raise HTTPException(409, "任务正在执行中")
+        try:
+            return spec_library.archive(ctx.db, ctx.config.paths.agent_workspace_root, task_id, spec_version)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(409, "请检查本地规格与归档目录") from exc
 
     @app.get("/api/tasks/{task_id}")
     def get_task_detail(task_id: int) -> Dict[str, Any]:
@@ -631,7 +679,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 )
                 if hydrated_zt != raw_zt:
                     artifacts["zentao_md"] = hydrated_zt
-                    if ws.zentao_md_path.exists():
+                    if ws.zentao_md_path.exists() and not openspec_flow.enabled(task):
                         ws.write_text(ws.zentao_md_path, hydrated_zt)
             if artifacts.get("selftest_progress"):
                 artifacts["selftest_progress"]["stall_alert_min"] = (
@@ -1068,12 +1116,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/tasks/{task_id}/product-qa/absorb")
-    def absorb_product_replies(
+    def absorb_product_replies(task_id: int, req: AbsorbProductReplyRequest) -> Dict[str, Any]:
+        with planning_lock:
+            return _absorb_product_replies(task_id, req)
+
+    def _absorb_product_replies(
         task_id: int, req: AbsorbProductReplyRequest
     ) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        _check_spec_page(task, req)
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在运行中，请稍候")
         inq = ctx.db.get_latest_inquiry(task_id)
@@ -1108,6 +1161,9 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         resume_msg = format_replies_for_plan_resume(
             inquiry=inq, replies=chosen, extra_note=merged_extra
         )
+        if openspec_flow.enabled(task):
+            # 在改稿验证通过之前，旧方案不能用已经处理的回复直接批准。
+            ctx.db.mutate_extra_context(task_id, lambda ex: ex.update(spec_pending_feedback=resume_msg))
         ctx.db.update_inquiry(
             inq["id"],
             status="REPLIED_DONE",
@@ -1140,6 +1196,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             )
         ws = TaskWorkspace.ensure(
             ctx.config.paths.agent_workspace_root,
+            instance_id=task["id"] if openspec_flow.enabled(task) else None,
             item_type=task["item_type"],
             zentao_id=task["zentao_id"],
             title=task.get("title") or f"禅道 {task['zentao_id']}",
@@ -1537,7 +1594,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             )
             if hydrated_doc != content:
                 content = hydrated_doc
-                if doc_path.exists():
+                if doc_path.exists() and not openspec_flow.enabled(task):
                     ws.write_text(doc_path, hydrated_doc + "\n", stamp_updated_at=False)
         if kind == "mr_draft" and not content and ws.mr_draft_json_path.exists():
             content = ws.render_mr_draft_markdown().strip()
@@ -1665,11 +1722,29 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         return HTMLResponse(content=html_doc)
 
     # ---------- 闸门 A：方案多轮续聊与批准 ----------
+    # 校验页面版本、保存审批和提交后台任务在同一临界区，防止重复点击与并发改稿。
+    planning_lock = threading.Lock()
+
+    def _check_spec_page(task, req):
+        if not openspec_flow.enabled(task):
+            return
+        if (task["status"] != "WAIT_PLAN_APPROVAL" or not req.spec_version
+                or req.spec_version != openspec_flow.current(task).get("version")
+                or task["extra_context"].get("approved_spec")):
+            raise HTTPException(409, "OpenSpec 版本已变更，请刷新后核对")
+        if getattr(req, "plan_content", None) is not None:
+            raise HTTPException(409, "OpenSpec 阅读稿不可直接修改，请使用「更新方案」")
+
     @app.post("/api/tasks/{task_id}/chat-plan")
     def chat_plan(task_id: int, req: ChatPlanRequest) -> Dict[str, Any]:
+        with planning_lock:
+            return _chat_plan(task_id, req)
+
+    def _chat_plan(task_id: int, req: ChatPlanRequest) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        _check_spec_page(task, req)
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
 
@@ -1690,15 +1765,21 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             f"方案多轮续聊（{'新会话' if req.fresh_session else '续聊原会话'}）{ev_img_tag}：{(base_msg or '查看附带截图')[:200]}",
         )
         ctx.runner.chat_plan(
-            task_id, message=final_message, fresh_session=req.fresh_session
+            task_id, message=final_message, fresh_session=req.fresh_session,
+            **({"question": req.action == "ask"} if openspec_flow.enabled(task) else {}),
         )
         return {"ok": True, "images": valid_img_names}
 
     @app.post("/api/tasks/{task_id}/review-plan")
     def review_plan_api(task_id: int, req: PlanReviewRequest) -> Dict[str, Any]:
+        with planning_lock:
+            return _review_plan_api(task_id, req)
+
+    def _review_plan_api(task_id: int, req: PlanReviewRequest) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        _check_spec_page(task, req)
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
         if task.get("status") != TaskStatus.WAIT_PLAN_APPROVAL.value or not task.get("workspace_dir"):
@@ -1721,6 +1802,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        if openspec_flow.enabled(task):
+            raise HTTPException(409, "OpenSpec 需求与方案同步生成，请使用「更新方案」")
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
 
@@ -1765,6 +1848,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         task = ctx.db.get_task(task_id)
         if not task or not task.get("workspace_dir"):
             raise HTTPException(status_code=404, detail="任务或工作区不存在")
+        if openspec_flow.enabled(task):
+            raise HTTPException(409, "OpenSpec 需求与方案同步生成，请使用「更新方案」")
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
         ws = TaskWorkspace(ctx.config.paths.agent_workspace_root, task["workspace_dir"])
@@ -1795,6 +1880,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         task = ctx.db.get_task(task_id)
         if not task or not task.get("workspace_dir"):
             raise HTTPException(status_code=404, detail="任务或工作区不存在")
+        if openspec_flow.enabled(task):
+            raise HTTPException(409, "OpenSpec 需求与方案同步生成，请使用「更新方案」")
         ws = TaskWorkspace(
             ctx.config.paths.agent_workspace_root, task["workspace_dir"]
         )
@@ -1808,6 +1895,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @app.post("/api/tasks/{task_id}/approve-plan")
     def approve_plan(task_id: int, req: ApprovePlanRequest) -> Dict[str, Any]:
+        with planning_lock:
+            return _approve_plan(task_id, req)
+
+    def _approve_plan(task_id: int, req: ApprovePlanRequest) -> Dict[str, Any]:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
@@ -1821,6 +1912,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 status_code=409,
                 detail=f"当前状态 {task['status']} 不在待审批方案阶段",
             )
+
+        if openspec_flow.enabled(task):
+            try:
+                ws = _ensure_task_ws(task)
+                openspec_flow.approve(ctx.db, task, ws, req)
+                for name in (req.preferred_slots or {}).values():
+                    slot = ctx.db.get_repo_slot(name) if name else None
+                    if name and (not slot or slot["project"] != task["project"]):
+                        raise ValueError("所选槽位不属于当前项目")
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                raise HTTPException(409, str(exc)) from exc
 
         ext_whitelist = (req.external_api_whitelist or "").strip()
         if req.allow_external_api and not ext_whitelist:
@@ -1875,10 +1977,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 )
             updates["project"] = chosen_targets[0]
 
-        if updates:
+        if updates and not openspec_flow.enabled(task):
             ctx.db.update_task(task_id, **updates)
 
         def _sync_ext_api_policy(extra: Dict[str, Any]) -> None:
+            if openspec_flow.enabled(task):
+                extra["approved_spec"] = req.spec_version
             extra["test_schema_ready"] = req.test_schema_ready
             extra["allow_external_api"] = bool(req.allow_external_api)
             extra["external_api_whitelist"] = (
@@ -1894,9 +1998,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 }
                 extra["preferred_slots"] = clean_prefs
 
-        ctx.db.mutate_extra_context(task_id, _sync_ext_api_policy)
+        if openspec_flow.enabled(task):
+            extra = dict(task["extra_context"])
+            _sync_ext_api_policy(extra)
+            extra.update(validation_cases=rework.plan_cases(ws.read_text(ws.plan_path)),
+                         approval_notes="", retest={}, accepted_skips=[], pending_case_changes=[], revision_required=[])
+            if not ctx.db.freeze_spec_approval(task, extra, updates):
+                raise HTTPException(409, "方案或审批选项已变化，请刷新核对")
+        else:
+            ctx.db.mutate_extra_context(task_id, _sync_ext_api_policy)
 
-        if req.plan_content is not None and task.get("workspace_dir"):
+        if not openspec_flow.enabled(task) and req.plan_content is not None and task.get("workspace_dir"):
             ws = TaskWorkspace(
                 ctx.config.paths.agent_workspace_root, task["workspace_dir"]
             )
@@ -1919,6 +2031,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "PLAN_APPROVED",
             f"人工批准方案（闸门 A 通过，自测模式={req.selftest_mode.value if req.selftest_mode else task.get('selftest_mode')}{ext_api_tag}{ev_img_tag}）",
             {
+                **({"spec_version": req.spec_version} if openspec_flow.enabled(task) else {}),
                 "extra_instructions": merged_extra,
                 "images": valid_imgs,
                 "test_schema_ready": req.test_schema_ready,
@@ -1936,6 +2049,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         task = ctx.db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
+        if openspec_flow.enabled(task):
+            raise HTTPException(409, "请在 OpenSpec 当前版本使用「更新方案」")
         if ctx.runner.is_running(task_id):
             raise HTTPException(status_code=409, detail="任务正在执行中")
         merged_fb, valid_imgs = _merge_text_and_images(
@@ -2806,6 +2921,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             new_effort = cfg_patch.get("effort")
             if new_eng is not None:
                 eng_norm = str(new_eng).strip().lower()
+                if openspec_flow.enabled(task) and st == "analyze" and eng_norm not in ("codex", "mock"):
+                    raise HTTPException(400, "OpenSpec 分析请选择 Codex")
                 if eng_norm not in _VALID_ENGINES:
                     raise HTTPException(
                         status_code=400,
@@ -2973,6 +3090,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if (task.get("extra_context") or {}).get("pending_case_changes"):
             raise HTTPException(409, "请先确认编码提出的验收修订")
         target = req.stage or task.get("current_stage") or "intake"
+        if openspec_flow.enabled(task):
+            if target not in ("intake", "clarify", "analyze"):
+                try:
+                    openspec_flow.approved(task, _ensure_task_ws(task))
+                except (ValueError, OSError) as exc:
+                    raise HTTPException(409, str(exc)) from exc
+            if req.external_api_whitelist.strip() and req.external_api_whitelist.strip() != task["extra_context"].get("external_api_whitelist"):
+                raise HTTPException(409, "扩大外部接口授权范围须重新核对并批准方案")
         if target in ("draft_mr", "deliver") and (blocker := selftest_blocker(task)):
             raise HTTPException(status_code=409, detail=blocker)
         eng_tag = ""

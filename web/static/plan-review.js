@@ -6,6 +6,7 @@ const PLAN_REVIEW_RESULTS = [
 ];
 
 function planReviewIsStale(review, art) {
+  if (review?.spec_version && review.spec_version !== state.selectedDetail?.task?.extra_context?.openspec?.version) return true;
   const now = art.requirement_sync?.plan_hash;
   return Boolean(review?.plan_hash && now && review.plan_hash !== now);
 }
@@ -15,7 +16,7 @@ function planReviewItemHtml(t, item, author, canAnswer) {
   return `
     <div style="padding:8px 0;border-top:1px solid var(--border);font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere;"><div><code>${esc(item.id)}</code> <span class="muted-sm">${esc(item.level)}</span> <b>${esc(item.title)}</b></div>${
       row('依据', item.evidence)}${row('会出问题的场景', item.scenario)}${row('复核建议', item.suggestion)}${
-      row(`${esc(author)} 的核实结论`, item.reason)}${canAnswer ? `<div class="row" style="gap:6px;margin-top:6px;">
+      row(t.extra_context?.openspec ? '处理方式' : `${esc(author)} 的核实结论`, item.reason)}${canAnswer ? `<div class="row" style="gap:6px;margin-top:6px;">
         <button class="mini-btn" onclick="answerPlanReview('${esc(item.id)}', true)">问题成立，改方案</button>
         <button class="mini-btn" onclick="answerPlanReview('${esc(item.id)}', false)">不成立，不用改</button>
       </div>` : ''}</div>`;
@@ -27,12 +28,13 @@ function renderPlanReview(t, d) {
   const names = d.plan_reviewers || [];
   const atGate = t.status === 'WAIT_PLAN_APPROVAL' && !t.is_running;
   if (!review && !(atGate && names.length)) return '';
+  const reviewHint = t.extra_context?.openspec ? '只读复核，采纳后请点「更新方案」' : '只读挑问题，核实后直接改进方案';
   const button = atGate && names.length
-    ? `<button class="mini-btn" onclick="startPlanReview(${t.id})" title="由 ${esc(names.join('、'))} 只读挑问题，核实后直接改进方案">${review ? '再复核一次' : '复核方案'}</button>`
+    ? `<button class="mini-btn" onclick="startPlanReview(${t.id})" title="由 ${esc(names.join('、'))} ${reviewHint}">${review ? '再复核一次' : '复核方案'}</button>`
     : '';
   if (!review) {
     return renderPlanReviewCard(t, {badge: '<span class="muted-sm">尚未复核</span>', button, open: false, page: false,
-      body: `<div class="hint">点「复核方案」，由 ${esc(names.join('、'))} 只读挑问题，核实后直接改进方案。</div>`});
+      body: `<div class="hint">点「复核方案」，由 ${esc(names.join('、'))} ${reviewHint}。</div>`});
   }
 
   const stale = planReviewIsStale(review, art);
@@ -106,7 +108,7 @@ function answerPlanReview(itemId, agreed) {
   setComposerDraft('planChat', kept ? `${kept}\n${line}` : line);
   renderDetail();
   document.getElementById('planChatInput')?.focus();
-  toast('已填入下方回复框，全部选完后点「发送并续聊修订方案」');
+  toast(state.selectedDetail.task.extra_context?.openspec ? '已填入回复框，选完后点「更新方案」' : '已填入下方回复框，全部选完后点「发送并续聊修订方案」');
 }
 
 async function startPlanReview(taskId) {
@@ -114,7 +116,7 @@ async function startPlanReview(taskId) {
   const edited = state.planDraftText !== null && state.planDraftText !== artifacts.plan_md;
   try {
     await api(`/api/tasks/${taskId}/review-plan`, {
-      method: 'POST', body: JSON.stringify({plan_content: edited ? state.planDraftText : null}),
+      method: 'POST', body: JSON.stringify({spec_version: state.selectedDetail.task.extra_context?.openspec?.version, plan_content: edited ? state.planDraftText : null}),
     });
     state.planDraftText = null;
     state.planEditMode = false;

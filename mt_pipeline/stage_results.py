@@ -155,7 +155,15 @@ def selftest_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str:
     """起草和交付前的硬门禁。"""
     if (task.get("extra_context") or {}).get("pending_case_changes"):
         return "验收变更尚未确认，不能起草或交付"
+    if (task.get("extra_context") or {}).get("planning_mode") == "openspec":
+        from mt_pipeline.openspec_flow import approved
+        try:
+            approved(task, workspace or TaskWorkspace("", task["workspace_dir"]))
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            return f"OpenSpec 审批校验失败，不能交付。{exc}"
     gate = _gate_of(task, workspace)
+    if (task.get("extra_context") or {}).get("planning_mode") == "openspec" and gate.get("key_skipped"):
+        return "关键场景尚未验证，请补测或明确处理跳过项"
     if gate.get("status") == "pending":
         return "本轮改动还没自测，不能进入草稿或交付。请先完成审查和自测。"
     if gate.get("status") in ("fail", "blocked"):
@@ -168,6 +176,8 @@ def unit_only_blocker(task: dict, workspace: TaskWorkspace | None = None) -> str
     if (task.get("extra_context") or {}).get("revision_required"):
         return "修订的验收场景必须复测，不能切换到仅单测"
     gate = _gate_of(task, workspace)
+    if (task.get("extra_context") or {}).get("planning_mode") == "openspec" and gate.get("key_skipped"):
+        return "关键场景尚未验证，请补测或明确处理跳过项"
     if unresolved_selftest(gate):
         detail = "未通过场景 " + "、".join(gate.get("failed_ids") or ["见自测报告"]) if gate["status"] == "pending" else gate["detail"]
         return "上次自测没有通过，不能改用仅单测代替。请修复或补测。" + detail
