@@ -286,6 +286,15 @@ def analyze(runner, task, feedback: str, resume: bool, *, question: bool = False
         _analyze(runner, task, feedback, resume, question=question)
 
 
+def _keep_partial_answer(db, tid: int, engine: str, result) -> None:
+    """追问没答完时保留中途记录和会话，用户能看到已查到的内容，也能接着问。本次仍算失败。"""
+    db.add_message(tid, stage="analyze", role="assistant", session_id=result.session_id, content=(
+        f"⚠️ **这次没答完**（{result.error_summary}）。下面是中途记录，不是最终结论。"
+        "可以接着问「不再查新内容，按已查到的直接给结论」。\n\n---\n\n" + result.partial_text))
+    if result.session_id:
+        db.mutate_extra_context(tid, lambda ctx: ctx.update(spec_qa_session=result.session_id, spec_qa_engine=engine))
+
+
 def _analyze(runner, task, feedback: str, resume: bool, *, question: bool = False) -> None:
     """问答与方案作者使用不同会话。只有完整、通过验证的改稿才替换当前版本。"""
     from mt_pipeline import plan_review
@@ -318,6 +327,8 @@ def _analyze(runner, task, feedback: str, resume: bool, *, question: bool = Fals
         read(task, ws)
         sid = extra.get("spec_qa_session") if resume and extra.get("spec_qa_engine") == cfg.engine else None
         request = ("只读问答，只回答下面的问题，不修改方案或文件，不输出完整方案。\n"
+                   f"本次最长 {cfg.timeout_sec // 60} 分钟，超时会被终止。不要等待或轮询新数据出现，"
+                   "现有数据不够就直接说明还差什么。每查清一个问题，先写出结论再查下一个。\n"
                    + ("" if sid else f"当前方案：\n{old_plan}\n") + f"问题：{feedback}")
     else:
         try:
@@ -355,6 +366,8 @@ def _analyze(runner, task, feedback: str, resume: bool, *, question: bool = Fals
         task_id=tid, stage=stage, eng_cfg=cfg, prompt=request, repo_path=repo,
         task=task, workspace=ws, resume_session_id=sid)
     text = result.output_text.strip()
+    if question and result.partial_text:
+        _keep_partial_answer(db, tid, cfg.engine, result)
     runner._assert_ai_stage_ok(stage=stage, run_id=run_id, result=result, report_text=text)
     try:
         if head(repo) != before or snapshot_dirty_fingerprint(repo, runner.config.git.ignored_untracked):

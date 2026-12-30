@@ -54,6 +54,8 @@ class CodexStream:
 
     def __init__(self) -> None:
         self._last_message = ""
+        # 全部中途消息。只在超时或熔断后给人看，不能当阶段产物
+        self.messages: list[str] = []
         self._tools: set[str] = set()
         self.completed = False
         self.error = ""
@@ -96,6 +98,8 @@ class CodexStream:
         typ = item.get("type")
         if typ == "agent_message" and kind == "item.completed":
             text = str(item.get("text") or "").strip()
+            if text:
+                self.messages.append(text)
             if text and item.get("phase") != "commentary":
                 self._last_message = text
             return _event("ai_text", f"Codex 输出 {len(text)} 字符")

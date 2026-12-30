@@ -98,6 +98,35 @@ def test_question_revise_approve_and_implement(simulated):
     flow.approved(task, ws)
 
 
+@pytest.mark.parametrize("partial", ["查到 1 笔缺码", ""])
+def test_unfinished_question_keeps_findings(simulated, monkeypatch, partial):
+    from mt_pipeline.engines import EngineResult
+
+    _, ctx, tid, task, _ = simulated
+    prompts = []
+
+    def timeout(**kwargs):
+        prompts.append(kwargs["prompt"])
+        run_id = ctx.db.create_step_run(task_id=tid, stage=kwargs["stage"], engine="mock")
+        return run_id, EngineResult(exit_code=124, output_text="", command_display="", log_path="",
+                                    session_id="qa-1", error_summary="引擎执行超时", partial_text=partial)
+
+    monkeypatch.setattr(ctx.runner, "_execute_ai_step", timeout)
+    ctx.runner.chat_plan(tid, message="缺多少", sync=True, question=True)
+    latest = ctx.db.get_task(tid)
+    # 仍算失败、规格不变，但查到的内容和会话都留下
+    assert latest["status"] == "WAIT_PLAN_APPROVAL" and "超时" in latest["error_message"]
+    assert flow.current(latest) == flow.current(task)
+    assert ctx.db.list_step_runs(tid)[0]["status"] == "FAILED"
+    assert "不要等待或轮询" in prompts[0]
+    last = ctx.db.list_messages(tid)[-1]
+    if partial:
+        assert last["role"] == "assistant" and partial in last["content"] and "没答完" in last["content"]
+        assert latest["extra_context"]["spec_qa_session"] == "qa-1"
+    else:
+        assert last["role"] == "user" and "spec_qa_session" not in latest["extra_context"]
+
+
 def test_no_bypass_and_new_instance(simulated):
     client, ctx, tid, task, ws = simulated
     url = f"/api/tasks/{tid}/approve-plan"

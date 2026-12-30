@@ -107,6 +107,9 @@ def test_codex_incomplete_protects_artifacts(cli, prompt):
 def test_codex_tool_fuse_and_cron(cli):
     result, _ = execute(cli, "limit", limit=1)
     assert result.budget_exceeded and result.exit_code == 125 and not result.output_text
+    # 熔断或超时后保留中途文字供人查看，正常结束时不带
+    assert result.partial_text == "阶段进度"
+    assert not execute(cli, "ok")[0].partial_text
     cfg = StageEngineConfig(engine="codex", readonly=False)
     rc, report = default_exec_runner(cfg, "run", cli, [], lambda _: None, cli / "cron.log")
     assert rc == 0 and report == "最终报告 3"

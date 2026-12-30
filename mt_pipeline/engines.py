@@ -45,6 +45,8 @@ class EngineResult:
     budget_exceeded: bool = False
     fuse_reason: str = ""
     assistant_chunks: List[str] = field(default_factory=list)
+    # Codex 超时或熔断前写过的文字，只供人查看，不能当阶段产物
+    partial_text: str = ""
 
 
 @dataclass
@@ -1449,4 +1451,5 @@ def run_engine(
         budget_exceeded=bool(fuse_reason),
         fuse_reason=fuse_reason,
         assistant_chunks=list(assistant_chunks),
+        partial_text="\n\n".join(codex.messages) if codex and last_rc in (124, 125) else "",
     )
