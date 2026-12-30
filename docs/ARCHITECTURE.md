@@ -285,6 +285,7 @@ sequenceDiagram
 | `mt_pipeline/print_windows.py` | print 的 `auto_local` 首测及续测从 WSL2 调用原生 PowerShell 并将预检结果写入 `evidence/mt-print-*.json`。自测引擎按用例调用 `probe / prepare / launch / stop`，从 `windows_print_template` 只复制 exe 和 JRE，配合 WSL 本轮 Maven 包、回环 FTP 与更新代理，在独立目录启动。启动前复查桌面会话、进程、9898 及共享录像目录。退出仅匹配本轮路径和会话。设备枚举不代表验收通过。mock 不执行 Windows 命令。 |
 | `mt_pipeline/stage_results.py` | 解析编码完成度，识别待核对的表结构变更，核验自测打卡和本轮交付证据 |
 | `mt_pipeline/rework.py` | 提取固定验收清单，比较多仓返工前后实际改动，决定是否复用证据和复测哪些场景 |
+| `mt_pipeline/code_baseline.py` | OpenSpec 的代码基线。分析前更新参考仓，批准时和编码前核对方案涉及的文件是否变化 |
 | `mt_pipeline/openspec_flow.py` | OpenSpec 单仓模式。合并分析、隔离追问、保存版本，核验审批、编码基线与验收修订。 |
 | `mt_pipeline/spec_library.py` | 在仓外按项目检索现行规则，按批准版本合并、严格校验、备份和归档。 |
 | `mt_pipeline/openspec_offline.py` | 临时副本中运行 OpenSpec 严格校验并回读开发步骤和验收表。独立回放的模拟证据不参与真实任务判定。 |
@@ -368,7 +369,9 @@ mt/
 
 当前版本由数据库 `extra_context.openspec` 指定，禁止按目录更新时间推断。
 严格校验、回读步骤与验收表成功后才发布。旧页、未处理产品回复、输入或规格不一致均阻止批准。
-审批回网页进行，批准绑定版本、验收项及授权。编码前核对提交基线，基线不符须重新分析并批准。
+审批回网页进行，批准绑定版本、验收项及授权。
+生成新版前，`code_baseline.py` 将停在主干、干净且未被其他任务锁定的参考仓快进到最新。其他 OpenSpec 分析正在读取时跳过，拉取失败按本地代码继续，均记录 `REFERENCE_REPO_SYNC`。
+批准时先拉取主干，编码分支切好后再核对一次。只有方案涉及的文件（按文件名匹配）变化才拦截，须更新方案并重新批准。其他新提交放行，记录 `SPEC_BASELINE_OK`。无法比较或方案没写文件时拦截。
 测试依据仍是 Pipeline 的构建、审查、自测进度和证据。规格校验和步骤清单均不能证明业务通过。
 修订已有验收预期或追加补测会生成新版本，变更项必须重测。
 

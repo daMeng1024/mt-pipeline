@@ -122,6 +122,7 @@ from mt_pipeline import print_windows
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline import case_revision, plan_review, requirement_sync, rework, seafile_docs
+from mt_pipeline.code_baseline import ReferenceRepos
 from mt_pipeline.prompt_limits import usage_hint
 from mt_pipeline.stage_results import (
     assess_selftest, business_items, current_selftest, ignore_review_blocker, implementation_result,
@@ -187,6 +188,7 @@ class PipelineRunner:
         # 本机只能跑一套业务服务。只查全局锁不够，两个任务可能同时看到空闲，所以自测之间再排一次队。
         self._selftest_slot = threading.Lock()
         self._selftest_slot_owner = ""
+        self.reference_repos = ReferenceRepos()
         self.acceptance_previews: Dict[tuple[int, int], Path] = {}
         self._cancel_events: Dict[int, threading.Event] = {}
         self._data_prep = SelftestDataPrepManager(
@@ -1308,7 +1310,8 @@ class PipelineRunner:
         try:
             task = self.db.get_task(task_id)
             if openspec_flow.enabled(task):
-                openspec_flow.approved(task, self._load_workspace(task), check_head=True)
+                # 此时还是只读参考仓，可能已被别的任务切走。锁定编码仓并切好分支后再核对代码。
+                openspec_flow.approved(task, self._load_workspace(task))
             else:
                 requirement_sync.sync_requirement(task_id, runner=self, automatic=True, notes=extra_instructions)
             cancel = self._get_cancel_event(task_id)
@@ -3358,7 +3361,8 @@ class PipelineRunner:
         )
         ws = self._load_workspace(task)
         if openspec_flow.enabled(task):
-            openspec_flow.approved(task, ws, check_head=not (resume_prompt or skip_branch_prepare))
+            if note := openspec_flow.approved(task, ws, check_head=not (resume_prompt or skip_branch_prepare)):
+                self.db.add_event(task_id, "SPEC_BASELINE_OK", note)
         repo_path = Path(task["repo_path"])
 
         extra = task.get("extra_context") or {}

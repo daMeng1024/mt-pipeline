@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from mt_pipeline import requirement_sync, rework, spec_library
+from mt_pipeline import code_baseline, requirement_sync, rework, spec_library
 from mt_pipeline.openspec_offline import cli_version, convert
 
 
@@ -266,7 +266,27 @@ def apply_review(runner, task, ws, revision: dict, reply: str) -> str:
     return updated["version"]
 
 
+def _slot_of(db, repo: Path) -> dict:
+    """任务所用仓库在仓库池里的记录，用来取主干名和锁。"""
+    return next((s for s in db.list_repo_slots() if s.get("path") and Path(s["path"]).resolve() == repo.resolve()), {})
+
+
 def analyze(runner, task, feedback: str, resume: bool, *, question: bool = False) -> None:
+    """出方案前先把参考仓更新到最新。编码从最新主干切分支，用旧代码出的方案很可能作废。"""
+    repo = Path(task["repo_path"])
+    slot = _slot_of(runner.db, repo)
+    # 追问不出新版，仓库被别的任务锁定时可能即将切分支，都不更新。
+    update = (not question and slot.get("lock_task_id") in (None, task["id"])
+              and not task["extra_context"].get("skip_git_fetch"))
+    with runner.reference_repos.reading(
+        repo, slot, update=update, ignored=runner.config.git.ignored_untracked
+    ) as note:
+        if note:
+            runner.db.add_event(task["id"], "REFERENCE_REPO_SYNC", note)
+        _analyze(runner, task, feedback, resume, question=question)
+
+
+def _analyze(runner, task, feedback: str, resume: bool, *, question: bool = False) -> None:
     """问答与方案作者使用不同会话。只有完整、通过验证的改稿才替换当前版本。"""
     from mt_pipeline import plan_review
     from mt_pipeline.prompts import build_analyze_prompt
@@ -321,6 +341,13 @@ def analyze(runner, task, feedback: str, resume: bool, *, question: bool = False
                                     feedback=feedback)
         refs = spec_library.search(ws.root, task["project"], f"{task['title']}\n{feedback}\n{source}")
         request = prompt(base, task, prior) + spec_library.context(refs)
+        if previous:
+            try:
+                changed = code_baseline.plan_drift(repo, previous["baseline"], before, old_plan)
+            except ValueError:
+                changed = []
+            if changed:
+                request += "\n\n上一版之后这些文件有新提交，请重新核实相关结论和行号：" + "、".join(changed[:20]) + "\n"
     if feedback:
         db.add_message(tid, stage="analyze", role="user", content=feedback, session_id=sid or "")
     stage = "spec_question" if question else "analyze"
@@ -386,12 +413,17 @@ def approve(db, task, ws, request) -> None:
     spec_library.check_base(ws, task)
     if request.plan_content is not None and request.plan_content != ws.read_text(ws.plan_path):
         raise ValueError("OpenSpec 阅读稿不可直接修改，请使用「更新方案」")
-    if head(Path(task["repo_path"])) != meta["baseline"]:
-        raise ValueError("参考仓基线已变化，请重新分析")
+    if not task["extra_context"].get("skip_git_fetch"):
+        repo = Path(task["repo_path"])
+        code_baseline.check_upstream(repo, str(_slot_of(db, repo).get("base_branch") or "master"),
+                                     meta["baseline"], ws.read_text(ws.plan_path))
 
 
-def approved(task, ws, *, check_head: bool = False) -> None:
-    """编码和重跑都要持有当前审批，避免未审批的新版直接进入编码。"""
+def approved(task, ws, *, check_head: bool = False) -> str:
+    """编码和重跑都要持有当前审批，避免未审批的新版直接进入编码。
+
+    首次编码前核对编码仓。只有方案涉及的文件变了才拦截，其他新提交放行并返回说明。
+    """
     meta = current(task)
     if not meta or task["extra_context"].get("approved_spec") != meta["version"]:
         raise ValueError("请在网页核对并批准当前 OpenSpec 版本")
@@ -402,5 +434,9 @@ def approved(task, ws, *, check_head: bool = False) -> None:
     bound = task["extra_context"].get("validation_cases", [])
     if any(not any(all(row.get(k) == v for k, v in case.items()) for row in bound) for case in cases):
         raise ValueError("验收清单与已批 OpenSpec 规格不一致，请重新核对")
-    if check_head and head(Path(task["repo_path"])) != meta["baseline"]:
-        raise ValueError("编码仓提交与 OpenSpec 分析基线不符，请回到分析阶段重新生成并批准")
+    repo = Path(task["repo_path"])
+    if not check_head or head(repo) == meta["baseline"]:
+        return ""
+    if files := code_baseline.plan_drift(repo, meta["baseline"], "HEAD", ws.read_text(ws.plan_path)):
+        raise ValueError(code_baseline.drift_error(files))
+    return "分析后主干有新提交，未改动方案涉及的文件，继续编码"
