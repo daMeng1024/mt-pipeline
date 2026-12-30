@@ -47,14 +47,50 @@ def plan_cases(plan: str, *, rows: dict[str, int] | None = None) -> list[dict]:
     return cases
 
 
-def external_api_notes(plan: str) -> list[str]:
-    """方案按约定用「⚠️ 涉及外部 API：说明」标出的待授权调用。写明不涉及的不算。"""
-    notes = []
-    for line in plan.splitlines():
+def _external_api_marks(plan: str) -> list[tuple[str, list[str]]]:
+    """每处「⚠️ 涉及外部 API：说明」标记的说明文字和紧跟的范围列表。写明不涉及的不算。"""
+    marks = []
+    lines = plan.splitlines()
+    for index, line in enumerate(lines):
         match = re.search(r"⚠\ufe0f?[\s*]*涉及外部\s*(?:三方\s*)?API[\s*]*[：:]?[\s*]*(.*)", line, re.I)
         if match and not re.match(r"(?:无|没有|不涉及)(?:[。，,；;\s]|$)", match[1]):
-            notes.append(match[1].replace("*", "").strip()[:200] or "方案未写明范围")
-    return notes
+            marks.append((match[1].replace("*", "").strip()[:200], _listed_scope(line, lines[index + 1:])))
+    return marks
+
+
+def _listed_scope(mark: str, following: list[str]) -> list[str]:
+    """属于该标记的范围列表。标记以冒号结尾时允许隔空行，否则必须紧挨着。
+
+    隔开的列表常写造数步骤或“不在白名单内”的内容，当成范围会放宽授权。
+    标记本身是列表项时只认缩进更深的子项。
+    """
+    bullet = r"(\s*)(?:[-*+]|\d+[.、)])\s+(.*)"
+    own = re.match(bullet, mark)
+    if not mark.rstrip(" *").endswith(("：", ":")) and following and not following[0].strip():
+        return []
+    items = []
+    for line in following:
+        item = re.match(bullet, line)
+        if item and "涉及外部" not in item[2] and (not own or len(item[1]) > len(own[1])):
+            items.append(item[2].strip().rstrip("。；")[:200])
+        elif line.strip():
+            break
+    return items
+
+
+def external_api_notes(plan: str) -> list[str]:
+    """待授权的外部调用，供批准时逐条提示。"""
+    return [
+        # 说明文字常以“范围：”结尾，直接接列表，不再加分号
+        ("；".join(filter(None, [text, *scope])).replace("：；", "："))[:800] or "方案未写明范围"
+        for text, scope in _external_api_marks(plan)
+    ]
+
+
+def external_api_scope(plan: str) -> str:
+    """授权框的预填内容，只取范围列表。说明文字可能写的是风险或禁止项，不能当成授权范围。"""
+    items = [item for _, scope in _external_api_marks(plan) for item in scope]
+    return "；".join(dict.fromkeys(items))[:800]
 
 
 def append_cases(cases: list[dict], progress: dict | None) -> list[dict]:

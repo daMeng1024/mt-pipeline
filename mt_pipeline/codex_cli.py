@@ -1,8 +1,12 @@
-"""Codex exec 的 JSONL 协议。只保留轨迹摘要，工具参数、输出和推理内容不写入日志。"""
+"""Codex exec 的 JSONL 协议。只保留轨迹摘要，工具参数、输出和推理内容不写入日志。
+
+被拒绝的命令例外：遮蔽密钥后记录开头一段，否则用户无法判断该授权什么。
+"""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 _TOOLS = {
@@ -13,6 +17,32 @@ _TOOLS = {
     "collab_tool_call": "协作工具",
     "dynamic_tool_call": "动态工具",
 }
+
+
+# 被拒命令展示的最大字符数，够看清调用了什么即可
+_DENIED_COMMAND_CHARS = 160
+_SECRET_RE = re.compile(
+    r"(?i)((?:[\w-]*(?:token|passwd|password|pwd|secret|cookie|api[_-]?key|access[_-]?key|authorization))"
+    r"[\"']?\s*[=:]\s*|--?(?:token|password|secret|cookie)\s+|bearer\s+)"
+    r"(\"[^\"]*\"|'[^']*'|(?:bearer\s+)?[^\s\"'&@]+)"
+)
+# Cookie 请求头可能有多段，整段遮蔽。地址里的「账号:密码@」只遮密码，不误伤端口号
+_COOKIE_HEADER_RE = re.compile(r"(?i)(cookie:\s*)[^\"']+")
+_URL_PASSWORD_RE = re.compile(r"(//[^/\s:@]+:)[^@\s/]+(?=@)")
+# 只在特定命令里才表示密钥的短参数：mysql 的 -p密码，curl 的 -u 账号:密码 和 -b cookie
+_SECRET_ARG_RE = re.compile(
+    r"((?:\b(?:mysql|mysqldump|obclient)\b[^|;&]*?\s-p)|(?:\bcurl\b[^|;&]*?\s(?:-u|--user|-b)\s+))"
+    r"(\"[^\"]*\"|'[^']*'|[^\s\"']+)"
+)
+
+
+def _denied_command(command: Any) -> str:
+    """被拒命令的单行摘要，密钥类取值一律遮蔽。"""
+    text = " ".join(command) if isinstance(command, list) else str(command or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    for pattern in (_COOKIE_HEADER_RE, _URL_PASSWORD_RE, _SECRET_RE, _SECRET_ARG_RE):
+        text = pattern.sub(r"\1***", text)
+    return text[:_DENIED_COMMAND_CHARS] + ("…" if len(text) > _DENIED_COMMAND_CHARS else "")
 
 
 def _event(kind: str, message: str, **fields: Any) -> dict[str, Any]:
@@ -90,6 +120,8 @@ class CodexStream:
             if item.get("exit_code") is not None:
                 label += f"（exit={item['exit_code']}）"
             if status in ("denied", "declined", "rejected"):
+                if command := _denied_command(item.get("command")):
+                    label += f"：{command}"
                 fields["denials"] = [label]
         return _event("tool_use" if first else "tool_result", label, **fields)
 

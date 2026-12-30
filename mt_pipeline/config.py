@@ -111,11 +111,12 @@ class ProjectHarnessConfig(BaseModel):
     display_name: str = ""
     short_name: str = ""
     title_keywords: List[str] = Field(default_factory=list)
-    build_mode: str = "custom"  # maven_auto | gradle | custom | none
+    build_mode: str = "custom"  # maven_auto（按子模块）| maven_single（根 POM）| gradle | custom | none
     use_build_queue: bool = False
     default_test_cmd: str = ""
     build_env: Dict[str, str] = Field(default_factory=dict)  # 项目级构建环境变量（如老 Gradle 需独立 JAVA_HOME / ANDROID_HOME）
     local_start_script: str = ""
+    windows_print_template: str = ""  # 只读提取 Windows 启动器和 JRE，不复用安装目录的配置和 jar
     health_url: str = ""
     rules: List[str] = Field(default_factory=list)
 
@@ -132,8 +133,8 @@ class PipelineBehaviorConfig(BaseModel):
     parallel_prep_test_data: bool = True  # 闸门 A 批准后并行启动测试数据准备协线程（unit_only 自动跳过）
     prep_test_data_join_timeout_sec: int = 180  # 进入 SELFTEST 前最多额外等待造数收尾秒数（超时软降级不阻断）
     prep_test_data_build_delay_sec: float = 3.0  # 从 build_test 单跑时延迟秒数，避开 EXIT=3 构建锁秒退白烧额度
-    build_lock_wait_timeout_min: int = 45  # BUILD_TEST 遇到全局 RUN 锁占用(EXIT=3)时自动排队最长等待分钟数（0 表示立即失败）
-    build_lock_poll_sec: int = 20  # BUILD_TEST 排队等待全局 RUN 锁释放的探测间隔秒数
+    build_lock_wait_timeout_min: int = 45  # 编译和自测遇到本机服务被占用时最长排队分钟数（0 表示立即失败），等流水台里其他任务的自测不受此限制
+    build_lock_poll_sec: int = 20  # 排队期间查询是否空闲的间隔秒数
 
 
 class PlanReviewConfig(BaseModel):

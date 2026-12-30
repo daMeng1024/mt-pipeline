@@ -86,6 +86,7 @@ STATUS_ZH = {
     "DELIVERED": "已交付",
     "FAILED": "中断失败",
     "CANCELLED": "已取消",
+    "MANUAL_TAKEOVER": "人工接管",
 }
 
 
@@ -96,7 +97,7 @@ class DingTalkControlError(RuntimeError):
 def _is_active_task(task: Dict[str, Any]) -> bool:
     """判断任务是否仍需关注：未终结任务，以及已建 MR 但仍占着仓库锁或开启 MR 评审监听的交付单。"""
     st = task.get("status")
-    if st == TaskStatus.CANCELLED.value:
+    if st in (TaskStatus.CANCELLED, TaskStatus.MANUAL_TAKEOVER):
         return False
     if st == TaskStatus.DELIVERED.value:
         watch = (task.get("extra_context") or {}).get("mr_watch") or {}
@@ -181,6 +182,8 @@ def format_next_actions_menu(
             "2. 放开预算不限\n"
             "3. 查看状态与报错详情"
         )
+    if status == TaskStatus.MANUAL_TAKEOVER:
+        return "人工接管，仅可查看历史记录"
     if status == TaskStatus.CANCELLED.value:
         return "发 `录单 <单号>` 重新入台" if compact else f"👉 已取消，如需重做请发 `录单 {zentao_id or '<单号>'}`"
     if compact:
@@ -658,7 +661,7 @@ class DingTalkControlPoller:
 
         # 编号快捷操作（仅匹配独立单个数字 1~4 或「选1~选4」，绝不与「1、xxx 2、xxx」多条反馈冲突）
         m_choice = re.match(r"^(?:选\s*)?([1-4])$", cmd_body)
-        if m_choice and not mids:
+        if m_choice and not mids and st != TaskStatus.MANUAL_TAKEOVER:
             chosen_reply = self._dispatch_numbered_choice(
                 task,
                 int(m_choice.group(1)),
@@ -689,6 +692,9 @@ class DingTalkControlPoller:
             return self._cmd_view_draft(task)
         if low in ("看核实", "核实报告", "mr核实", "triage-report"):
             return self._cmd_view_doc(task, "mr_triage", "MR 评审核实报告 (mr-triage.md)")
+
+        if st == TaskStatus.MANUAL_TAKEOVER:
+            return f"#{zid} 已由人工接管，仅可查看历史记录"
 
         # 运维控制类
         if low in ("中止", "停止", "stop"):

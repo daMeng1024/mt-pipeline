@@ -110,6 +110,15 @@ def assess_selftest(progress: dict | None, report: str, required: list[dict] | N
             "failed_ids": sorted(outstanding), **({"key_skipped": key_skipped} if key_skipped else {})}
 
 
+def note_denials(gate: dict, denials: list[str]) -> dict:
+    """自测期间有命令被拒。打卡决定能否放行，这里只把被拒内容写进结论，全部通过时降为 warn 提醒核对。"""
+    if not denials:
+        return gate
+    shown = "；".join(d[:200] for d in denials[:3]) + (" 等" if len(denials) > 3 else "")
+    return {**gate, "status": "warn" if gate["status"] == "pass" else gate["status"],
+            "detail": f"{gate['detail']}。另有 {len(denials)} 条命令被拒，请核对相关场景：{shown}"}
+
+
 def selftest_result(
     workspace: TaskWorkspace, report: str, *, require_schema: bool = False,
 ) -> tuple[str, str]:

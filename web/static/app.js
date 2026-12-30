@@ -18,6 +18,7 @@ const STATUS_LABEL = {
   DELIVERED: '已交付',
   FAILED: '已中断阻塞',
   CANCELLED: '已取消',
+  MANUAL_TAKEOVER: '人工接管',
 };
 
 function taskStatusLabel(t) {
@@ -93,9 +94,9 @@ const STEPS = [
   {
     key: 'build_test',
     label: '5.构建单测',
-    short: '串行 BUILD 锁编译与单测硬门禁',
+    short: '按项目配置编译与单测',
     mode: '硬门禁 · 失败自动修最多2轮',
-    desc: '通过全局 build-queue.sh 串行锁执行真实编译与单测，校验 Surefire 测试数 > 0；若失败会自动把报错喂回原编码会话修复（最多 2 轮）。',
+    desc: '按项目配置执行编译与单测。print 和 app 直接构建，cloud 和 web 走全局队列。print 无测试源码时只编译，有测试源码时必须实际跑出用例。失败自动回炉修复（最多 2 轮）。',
     canRetry: true,
   },
   {
@@ -937,6 +938,7 @@ function renderTaskList() {
       .some(value => String(value || '').toLowerCase().includes(query))) return false;
     if (state.filter === 'wait') return WAIT_STATUSES.includes(t.status);
     if (state.filter === 'running') return t.is_running || RUN_STATUSES.includes(t.status);
+    if (state.filter === 'manual') return t.status === 'MANUAL_TAKEOVER';
     if (state.filter === 'failed') return t.status === 'FAILED';
     if (state.filter === 'delivered') return t.status === 'DELIVERED';
     return true;
@@ -1228,17 +1230,26 @@ function renderDetail() {
   const selfPending = selfGate.status === 'pending';
   const keySkipped = !selfBlocked && !selfPending && Boolean(selfGate.key_skipped?.length);
   const retest = t.extra_context?.retest;
-  const selfNotice = selfGate.detail && !['SELFTESTING', 'WAIT_MANUAL_SELFTEST'].includes(t.status) ? `
+  const manual = t.status === 'MANUAL_TAKEOVER';
+  const selfIssues = renderSelftestIssues(t, art.selftest_progress);
+  // 只有完全相同的自测判定才合并到中断提示，权限、预算等独立错误必须原样展示。
+  const issuesInError = selfIssues && t.current_stage === 'selftest' && t.error_message === `[selftest] ${selfGate.detail}`;
+  let selfNotice = '';
+  if (selfIssues) {
+    if (manual || !issuesInError) selfNotice = `<div class="gate-banner">${selfIssues}</div>`;
+  } else if (selfGate.detail && !manual && !['SELFTESTING', 'WAIT_MANUAL_SELFTEST'].includes(t.status)) {
+    selfNotice = `
     <div class="gate-banner" style="overflow-wrap:anywhere;${selfPending ? '' : `color:var(--${selfBlocked ? 'danger' : selfGate.status === 'warn' ? 'warn' : 'success'})`}">
       <strong>${selfPending ? '自测未开始' : selfBlocked ? '自测未通过' : keySkipped ? '关键场景未验证' : selfGate.status === 'warn' ? '自测有跳过项' : selfGate.reused ? '沿用已通过的自测结果' : '自测结果'}</strong>
       · ${esc(selfGate.detail)}
       ${selfBlocked ? '<div>请修复或补测。忽略审查意见不能清除自测失败。</div>' : ''}
       ${selfPending ? '<div>审查放行后自动开始，下方报告是上一轮的。</div>' : ''}
-    </div>` : '';
-  const canCodeFeedback = !t.is_running && t.status !== 'CANCELLED' && hasEnteredCoding;
-  const canRetryStage = !t.is_running && t.status !== 'CANCELLED';
+    </div>`;
+  }
+  const canRetryStage = !manual && !t.is_running && t.status !== 'CANCELLED';
+  const canCodeFeedback = canRetryStage && hasEnteredCoding;
   const canReleaseSlot = !t.is_running && Boolean(t.repo_slot);
-  const canCancelTask = !t.is_running && !['DELIVERED', 'CANCELLED'].includes(t.status);
+  const canCancelTask = canRetryStage && t.status !== 'DELIVERED';
   const mode = acceptanceMode(t);
   const showAcceptance = mode === 'required' || state.activeTab === 'acceptance' || d.live_progress?.stage === 'acceptance';
   const visibleSteps = STEPS.filter(s => s.key !== 'acceptance' || showAcceptance);
@@ -1247,16 +1258,17 @@ function renderDetail() {
   document.getElementById('detailHeaderActions').innerHTML = `
     ${canCodeFeedback ? `<button type="button" class="mini-btn warn" title="核实修改意见，按实际改动复测，交付前仍需人工确认" onclick="openCodeFeedbackModal(${t.id})">提意见改代码</button>` : ''}
     <button type="button" class="mini-btn icon-btn" aria-label="刷新当前任务" title="刷新当前任务详情和测试人" onclick="acceptancePolicy = null; refreshButton(this, () => reloadSelectedDetail(true))">⟳</button>
-    <details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
+    ${manual ? '' : `<details class="more-menu" ${keepMoreOpen ? 'open' : ''}>
       <summary class="mini-btn">⋯ 更多</summary>
       <div class="more-menu-list">
         ${mode !== 'inactive' && mode !== 'required' ? `<button type="button" onclick="this.closest('details').open=false; switchTab('acceptance')">测试环境验收 · ${esc(acceptanceLabel(mode))}</button>` : ''}
         <button type="button" onclick="openBudgetModal(${t.id})">引擎 / 预算</button>
         ${canRetryStage ? `<button type="button" onclick="retryPrompt(${t.id})">指定阶段重跑</button>` : ''}
+        ${t.can_take_over ? `<button type="button" onclick="takeOverTask(${t.id})">人工接管并释放仓库锁</button>` : ''}
         ${canReleaseSlot ? `<button type="button" onclick="releaseSlot('${esc(t.repo_slot)}')">释放仓库锁</button>` : ''}
         ${canCancelTask ? `<div class="more-menu-sep"></div><button type="button" class="danger-text" onclick="cancelTask(${t.id})">取消任务</button>` : ''}
       </div>
-    </details>
+    </details>`}
   `;
 
   const activeStage = normalizeStageTab(state.activeTab);
@@ -1314,7 +1326,7 @@ function renderDetail() {
     repoMetaHtml = boundRepos.map(b => `${esc(b.project)}/<code>${esc(b.repo_slot)}</code>`).join(' + ');
   } else if (t.repo_slot) {
     repoMetaHtml = `${esc(t.project)} / <code>${esc(t.repo_slot)}</code>`;
-  } else if (t.status === 'DELIVERED' || t.status === 'CANCELLED') {
+  } else if (manual || t.status === 'DELIVERED' || t.status === 'CANCELLED') {
     repoMetaHtml = `${targetProjects.map(p => esc(p)).join(' + ')} / <span class="muted-sm">${releasedSlots ? esc(releasedSlots) + ' (已释放)' : '已释放'}</span>`;
   } else {
     const refSlot = t.extra_context?.readonly_ref_slot ? `参考:${esc(t.extra_context.readonly_ref_slot)} · ` : '';
@@ -1381,8 +1393,13 @@ function renderDetail() {
   const isBudgetErr = /熔断|预算/.test(t.error_message || '');
   const isResourceBlockedErr = /全局构建锁冲突|task-resource:\s*blocked|RUN 租约/.test(t.error_message || '');
   const isRealBuildFail = t.current_stage === 'build_test' && !isResourceBlockedErr && !isBudgetErr;
-  const errHtml = t.error_message ? `
-    <div class="err-banner">
+  const errHtml = manual ? `
+    <div class="gate-banner manual-takeover">
+      <strong>人工接管</strong> · 流水线已停止，仓库锁已释放。以下为接管前的记录。
+      ${t.error_message ? `<details><summary>查看原中断原因</summary>${esc(t.error_message)}</details>` : ''}
+    </div>
+  ` : t.error_message ? `
+    <div class="err-banner${issuesInError ? ' with-selftest-issues' : ''}">
       <div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:6px;">
         <strong>⚠️ 流水线已中断阻塞（阶段：${esc(t.current_stage)}${isResourceBlockedErr ? ' · 环境锁占用未扣回炉次数' : ''}）</strong>
         <div class="row" style="gap:6px;">
@@ -1392,7 +1409,7 @@ function renderDetail() {
           ${!t.is_running ? `<button class="warn mini-btn" onclick="quickRetryStage(${t.id}, '${esc(t.current_stage)}')">重跑 [${esc(t.current_stage)}] 阶段</button>` : ''}
         </div>
       </div>
-      <div>${esc(t.error_message)}</div>
+      ${issuesInError ? selfIssues : `<div>${esc(t.error_message)}</div>`}
     </div>
   ` : '';
 
@@ -1438,7 +1455,7 @@ function renderDetail() {
   ` : '';
 
   // 独立审查 P0 / 需求缺失 / 越界阻断决策横幅
-  const casePending = t.extra_context?.pending_case_changes?.length;
+  const casePending = !manual && t.extra_context?.pending_case_changes?.length;
   const reviseFailed = !casePending && selfBlocked && !t.is_running && t.selftest_mode === 'auto_local'
     && ['WAIT_REVIEW_DECISION', 'FAILED'].includes(t.status) && ['review', 'selftest'].includes(t.current_stage)
     ? revisionEditor(t, 'resume') : '';
@@ -1553,7 +1570,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           ${r?.trace_path ? `<button class="mini-btn" onclick="openRunTrace(${t.id}, ${r.id}, '${esc(stKey)}')">查看轨迹</button>` : ''}
           ${r?.log_path ? `<button class="mini-btn" onclick="openRunLog(${t.id}, ${r.id}, '${esc(stKey)}')">原始日志</button>` : ''}
           ${r?.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openRunPrompt(${t.id}, ${r.id}, '${esc(stKey)}')">提示词</button>` : ''}
-          ${allowRerun && !t.is_running ? `<button class="mini-btn" onclick="quickRetryStage(${t.id}, '${esc(stKey)}')">重跑</button>` : ''}
+          ${allowRerun && canRetryStage ? `<button class="mini-btn" onclick="quickRetryStage(${t.id}, '${esc(stKey)}')">重跑</button>` : ''}
         </div>
       </div>
       ${renderStageHistoryDetails(stKey)}
@@ -1655,7 +1672,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
           <h4 style="margin:0;">📖 2. 产品需求重写：大白话 + 业务流程图（docs/requirement.md）</h4>
           <div class="row" style="gap:6px;">
-            ${specMode ? '<span>OpenSpec · 请在方案页统一更新</span>' : hasReq ? `
+            ${manual ? '' : specMode ? '<span>OpenSpec · 请在方案页统一更新</span>' : hasReq ? `
               <span class="mode-switch">
                 <button class="${!state.reqEditMode ? 'active' : ''}" onclick="setReqMode(false)">图文预览</button>
                 <button class="${state.reqEditMode ? 'active' : ''}" onclick="setReqMode(true)">编辑源码</button>
@@ -1663,11 +1680,11 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
               ${state.reqEditMode ? `<button class="primary mini-btn" onclick="saveRequirementDoc(${t.id})">保存修改</button>` : ''}
               <a class="mini-btn" href="/api/tasks/${t.id}/docs/requirement" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>
             ` : ''}
-            ${!specMode && !t.is_running ? `<button class="${hasReq ? 'mini-btn' : 'primary mini-btn'}" onclick="triggerClarifyRequirement(${t.id}, false)">${hasReq ? '🔄 重新生成解读' : '✨ 立即生成大白话+流程图'}</button>` : ''}
+            ${!specMode && canRetryStage ? `<button class="${hasReq ? 'mini-btn' : 'primary mini-btn'}" onclick="triggerClarifyRequirement(${t.id}, false)">${hasReq ? '🔄 重新生成解读' : '✨ 立即生成大白话+流程图'}</button>` : ''}
           </div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-          ${specMode ? '' : `<button class="mini-btn" id="syncRequirement" disabled onclick="syncRequirementFromPlan(${t.id})">按方案同步解读和流程图</button>`}
+          ${manual || specMode ? '' : `<button class="mini-btn" id="syncRequirement" disabled onclick="syncRequirementFromPlan(${t.id})">按方案同步解读和流程图</button>`}
           <span class="muted-sm" id="requirementSyncHint"></span>
         </div>
         <details style="margin-bottom:10px" ontoggle="loadRequirementHistory(this, ${t.id})">
@@ -1675,19 +1692,19 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
           <div style="line-height:1.9;overflow-wrap:anywhere"></div>
         </details>
         ${specMode ? '' : renderModuleRunBar('clarify', '需求解读与流程图', false)}
-        ${!specMode && state.reqEditMode
+        ${!manual && !specMode && state.reqEditMode
           ? `<textarea id="reqEditor" class="code-area" style="min-height:360px;" oninput="state.reqDraftText=this.value">${esc(currentReq)}</textarea>`
           : (hasReq
             ? `<div class="md-body">${renderMarkdown(currentReq)}</div>`
             : `<div class="empty-state" style="padding:36px 16px;">
                  <div class="empty-title">${isClarifying ? '正在将禅道需求翻译为大白话与业务流程图...' : '本单尚未生成「大白话 + 流程图」需求解读'}</div>
                  <div style="margin-bottom:12px;">${isClarifying ? '完成后自动在此渲染可视化业务流程图，并自动衔接进入「3.方案」分析。' : '新接单任务会自动生成；历史存量任务可点击下方按钮只读补跑（不会重置当前后续阶段进度）。'}</div>
-                 ${!specMode && !t.is_running ? `<button class="primary" onclick="triggerClarifyRequirement(${t.id}, false)">✨ 立即生成本单「大白话 + 流程图」需求解读</button>` : ''}
+                 ${!specMode && canRetryStage ? `<button class="primary" onclick="triggerClarifyRequirement(${t.id}, false)">✨ 立即生成本单「大白话 + 流程图」需求解读</button>` : ''}
                </div>`)
         }
       </div>
 
-      ${!specMode && !t.is_running ? `
+      ${!specMode && canRetryStage ? `
       <div class="section-card">
         <h4 style="margin-top:0;margin-bottom:8px;">✏️ 纠偏需求理解 / 贴图重绘流程图</h4>
         <label class="check-row" style="margin-bottom:8px;">
@@ -1715,7 +1732,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
     if (state.pendingUserMessage && !isPendingPlanMessageSaved(planMsgs, state.pendingUserMessage)) {
       planMsgs.push(state.pendingUserMessage);
     }
-    const productQaHtml = renderProductQASection(t, d.product_inquiry, currentPlan, pastGateA);
+    const productQaHtml = manual ? '' : renderProductQASection(t, d.product_inquiry, currentPlan, pastGateA);
 
     const chatDefaultOpen = !pastGateA || isAnalyzing;
     const chatOpen = isSectionOpen(t.id, 'plan_chat', chatDefaultOpen);
@@ -1779,14 +1796,14 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
       rightHtml: `
         <span class="mode-switch">
           <button class="${!state.planEditMode ? 'active' : ''}" onclick="setPlanMode(false)">Markdown 预览</button>
-          ${specMode ? '' : `<button class="${state.planEditMode ? 'active' : ''}" onclick="setPlanMode(true)">编辑源码</button>`}
+          ${manual || specMode ? '' : `<button class="${state.planEditMode ? 'active' : ''}" onclick="setPlanMode(true)">编辑源码</button>`}
         </span>
         <a class="mini-btn" href="/api/tasks/${t.id}/docs/plan" target="_blank" style="text-decoration:none;">全屏阅读页 ↗</a>
       `,
       defaultOpen: planDocDefaultOpen,
-      bodyHtml: !specMode && state.planEditMode
+      bodyHtml: !manual && !specMode && state.planEditMode
         ? `<textarea id="planEditor" class="code-area" style="min-height:380px;" oninput="state.planDraftText=this.value">${esc(currentPlan)}</textarea>`
-        : `<div class="md-body">${renderMarkdown(currentPlan)}</div>`,
+        : `<div class="md-body">${renderPlan(currentPlan)}</div>`,
     });
 
     tabBody = `
@@ -1818,7 +1835,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
               <div id="chatThinkingText">${esc(liveSummary)}</div>
             </div>` : ''}
         </div>
-        <div class="chat-composer" id="planChatComposer"
+        ${manual ? '' : `<div class="chat-composer" id="planChatComposer"
           ondragover="event.preventDefault();this.classList.add('drag-over');"
           ondragleave="this.classList.remove('drag-over');"
           ondrop="handleSlotDrop(event, ${t.id}, 'planChat')">
@@ -1841,11 +1858,11 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
               ${specMode ? `<button class="primary" ${t.is_running || planChatUploading ? 'disabled' : ''} onclick="chatPlan(${t.id}, false, 'revise')">更新方案</button>` : ''}
             </div>
           </div>
-        </div>
+        </div>`}
         ` : ''}
       </div>
 
-      ${renderPlanReview(t, d)}
+      ${manual ? '' : renderPlanReview(t, d)}
 
       ${showGateA ? `
       <div class="gate-banner">
@@ -1906,7 +1923,8 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
             <span>⚠️ 显式允许本次造数/自测调用指定外部三方 API（默认不勾选：严禁触发一切外部 API，仅走内部正常业务流程造数）</span>
           </label>
           <div id="gateAExtApiBox" style="margin-top:6px;display:${(t.extra_context?.allow_external_api && t.extra_context?.external_api_whitelist) ? 'block' : 'none'};">
-            <input type="text" id="gateAExtApiWhitelist" value="${esc(t.extra_context?.external_api_whitelist || '')}" placeholder="必填：仅允许触发的外部三方名称与具体接口/业务动作范围（未列入范围仍一律禁止）" />
+            <textarea id="gateAExtApiWhitelist" rows="3" placeholder="必填：仅允许触发的外部三方名称与具体接口/业务动作范围（未列入范围仍一律禁止）">${esc(t.extra_context?.external_api_whitelist || art.external_api_scope || '')}</textarea>
+            ${!t.extra_context?.external_api_whitelist && art.external_api_scope ? '<div class="hint">已带入方案建议的范围，请核对后删改。间接触发的接口没列出也会被拒绝。</div>' : ''}
           </div>
         </div>
         ${specMode ? `<div class="row"><span class="muted-sm">${esc(planReviewGateHint(d) || '补充要求请先在上方更新方案，再批准当前版本。')}</span>
@@ -1943,7 +1961,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
         </div>
         ${renderModuleRunBar('implement', '编码实现', false)}
         <div class="md-body">${renderMarkdown(art.implement_report_md)}</div>
-        ${!t.is_running ? `
+        ${canRetryStage ? `
         <div class="inline-rerun-box" style="display:block;margin-top:12px;">
           ${renderReplyComposer({
             taskId: t.id,
@@ -2212,7 +2230,7 @@ ${r.log_path && r.engine !== 'script' ? `<button class="mini-btn" onclick="openR
   } else if (activeStage === 'deliver') {
     const mw = d.mr_watch;
     const mwPending = mw?.pending_comments || [];
-    const showMrWatch = t.status === 'DELIVERED' || Boolean(mw);
+    const showMrWatch = !manual && (t.status === 'DELIVERED' || Boolean(mw));
     const mrWatchHtml = showMrWatch ? renderMrWatchSection(t, mw, d.mr_product_inquiry || null, art) : '';
     const deliveredBadge = isDelivered ? '<span class="status-badge st-DELIVERED">✓ 已交付</span>' : '';
 
@@ -2379,7 +2397,7 @@ function renderSelftestProgress(task, prog, isLive) {
       if (st) extra = ` · 本步 ${fmtElapsed(Math.floor((now - st) / 1000))}`;
     }
     const ev = (it.evidence || []).length ? ` · 🖼 ${esc((it.evidence || []).join(', '))}` : '';
-    return `<div style="padding:2px 0 2px 18px;${isCur ? 'font-weight:600;' : ''}">
+    return `<div id="selftest-checkpoint-${esc(it.id)}" tabindex="-1" style="padding:2px 0 2px 18px;${isCur ? 'font-weight:600;' : ''}">
       ${m.icon} <code>${esc(it.id)}</code> ${esc(it.title || '')}
       ${task.extra_context?.validation_cases?.some(c => c.added && c.id === it.id) ? '<span class="muted-sm">新增场景</span>' : ''}
       <span style="color:${m.color};">${m.label}</span>${isCur ? ' ← 当前' : ''}
@@ -3850,7 +3868,7 @@ function buildPipelineFlowMermaid(detail, dir = 'TD') {
     '  B_pqa -- "吸收回复更新方案" --> S_analyze',
     '',
     `  G_gateA -- "✓ 批准方案放行" --> S_implement["4.编码 (implement)\\n切开发分支 · 最小改动 + 聚焦单测${stageStats('implement')}"]`,
-    `  S_implement --> S_build_test{"5.构建单测硬门禁 (build_test)\\n串行 BUILD 锁编译 + 单测 > 0${stageStats('build_test')}"}`,
+    `  S_implement --> S_build_test{"5.构建单测硬门禁 (build_test)\\n按项目配置编译与单测${stageStats('build_test')}"}`,
     '  S_build_test -- "失败喂报错自动回炉 (最多2轮)" --> S_implement',
     '',
     `  S_build_test -- "编译单测通过" --> S_review["6.审查 (review)\\n独立引擎查需求覆盖 + 越界 + 代码质量${stageStats('review')}"]`,
@@ -3959,7 +3977,7 @@ function renderPipelineFlowPanelHtml(detail, { isFullPage = false } = {}) {
         </div>
         <div class="flow-rule-card">
           <strong>2️⃣ 构建单测硬门禁 & 自动回炉</strong>
-          编码后强制走全局 <code>build-queue.sh</code> 串行锁编译并校验单测数 &gt; 0；失败自动喂入真实报错尾段回炉修复（最多 2 轮，第 2 轮自动切全新上下文防腐化）。
+          编码后按项目配置构建。print 和 app 可与本地服务并行，cloud 和 web 走全局队列。执行单测时校验用例数 &gt; 0，失败自动喂入真实报错尾段回炉修复（最多 2 轮，第 2 轮自动切全新上下文防腐化）。
         </div>
         <div class="flow-rule-card">
           <strong>3️⃣ 独立引擎审查 & Fresh Context</strong>
@@ -6702,6 +6720,18 @@ async function releaseSlot(slotName) {
     toast(`已释放仓库锁：${slotName}`);
     await refreshAll();
   } catch (e) { alert('释放失败：' + e.message); }
+}
+
+async function takeOverTask(taskId) {
+  const t = state.selectedDetail?.task;
+  if (!t?.can_take_over || t.id !== taskId) return;
+  if (!confirm(`确认人工接管 #${t.zentao_id}？\n流水线将结束，释放本单全部仓库锁，无法继续重跑。保留分支、文件和历史记录，不停止本地服务。`)) return;
+  try {
+    await api(`/api/tasks/${taskId}/takeover`, { method: 'POST' });
+    toast('已人工接管，仓库锁已释放');
+    await refreshAll();
+    await reloadSelectedDetail(true);
+  } catch (e) { alert('接管失败：' + e.message); }
 }
 
 async function cancelTask(taskId) {

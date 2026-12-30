@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from mt_pipeline.config import AppConfig
+from mt_pipeline.config import AppConfig, ProjectHarnessConfig
 from mt_pipeline.prompts import PDA_DEVICE_RULE, build_selftest_prompt, build_selftest_resume_prompt
 from mt_pipeline.selftest_progress import init_progress, load_progress, prepare_resume_progress, set_item
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
@@ -107,6 +107,18 @@ def test_build_selftest_resume_prompt_lists_only_remaining_todo(tmp_path):
     assert "[TODO] [2.1]" in p
     assert "严禁执行 `selftest_progress.py init`" in p
     assert "只跑 2.1" in p
+
+
+def test_resume_existing_session_refreshes_print_build_rules(tmp_path):
+    project = "epean_trade_print"
+    cfg = AppConfig(projects={project: ProjectHarnessConfig(rules=["print 直接构建，不申请构建锁"])})
+    ws = TaskWorkspace.ensure(tmp_path, zentao_id="20444", title="打印插件", project=project)
+    prompt = build_selftest_resume_prompt(
+        config=cfg, task={"zentao_id": "20444", "item_type": "bug", "project": project},
+        workspace=ws, repo_path=tmp_path, progress_data={"items": []},
+        feedback="", is_same_session=True,
+    )
+    assert prompt.count("print 直接构建，不申请构建锁") == 1
 
 
 def test_dt40_pass_lets_dt50_item_skip_and_leave_selftest(tmp_path):

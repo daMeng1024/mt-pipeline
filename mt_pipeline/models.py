@@ -39,6 +39,7 @@ class TaskStatus(str, Enum):
     DELIVERED = "DELIVERED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
+    MANUAL_TAKEOVER = "MANUAL_TAKEOVER"
 
 
 STAGE_ORDER: List[str] = [

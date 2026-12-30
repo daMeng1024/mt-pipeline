@@ -7,8 +7,9 @@
 
 from __future__ import annotations
 
-from mt_pipeline import openspec_flow
+from mt_pipeline import manual_takeover, openspec_flow
 
+import contextlib
 import hashlib
 import json
 import re
@@ -38,6 +39,7 @@ from mt_pipeline.gates import (
     detect_cross_task_file_conflicts,
     evaluate_proof_of_work,
     extract_mentioned_files,
+    foreign_queue_holder,
     parse_review_verdict,
     query_build_queue_status,
     run_build_and_test_gate,
@@ -116,12 +118,14 @@ from mt_pipeline.selftest_progress import (
     summarize as summarize_selftest_progress,
 )
 from mt_pipeline.selftest_timeout import SelftestTimeoutPolicy
+from mt_pipeline import print_windows
 from mt_pipeline.trace import TaskEventBus, TraceWriter, prompt_file_path
 from mt_pipeline.workspace import TaskWorkspace
 from mt_pipeline import case_revision, plan_review, requirement_sync, rework, seafile_docs
+from mt_pipeline.prompt_limits import usage_hint
 from mt_pipeline.stage_results import (
     assess_selftest, business_items, current_selftest, ignore_review_blocker, implementation_result,
-    pending_schema_files, pending_selftest, selftest_blocker, selftest_proof, unresolved_selftest,
+    note_denials, pending_schema_files, pending_selftest, selftest_blocker, selftest_proof, unresolved_selftest,
 )
 from mt_pipeline.zentao import (
     ZentaoError,
@@ -180,6 +184,9 @@ class PipelineRunner:
         self.mr_poller: Optional[Any] = None
         self._active_lock = threading.Lock()
         self._active_tasks: Dict[int, threading.Thread] = {}
+        # 本机只能跑一套业务服务。只查全局锁不够，两个任务可能同时看到空闲，所以自测之间再排一次队。
+        self._selftest_slot = threading.Lock()
+        self._selftest_slot_owner = ""
         self.acceptance_previews: Dict[tuple[int, int], Path] = {}
         self._cancel_events: Dict[int, threading.Event] = {}
         self._data_prep = SelftestDataPrepManager(
@@ -240,12 +247,25 @@ class PipelineRunner:
                 },
             )
 
+    def take_over(self, task_id: int) -> list[str]:
+        with self._active_lock:
+            active = self._active_tasks.get(task_id)
+            if (active and active.is_alive()) or self._data_prep.has_active_threads(task_id):
+                raise ValueError("任务仍在运行，请先中止并等待收尾")
+            with self.db.connect() as conn:
+                slots = manual_takeover.take_over(conn, task_id)
+        self._publish_state(task_id)
+        return slots
+
     def _spawn(self, task_id: int, fn, *args, before_start=None, **kwargs) -> None:
         with self._active_lock:
             existing = self._active_tasks.get(task_id)
             if existing and existing.is_alive():
                 raise RuntimeError(f"任务 #{task_id} 正在执行中，请稍候")
 
+            task = self.db.get_task(task_id)
+            if task and task["status"] == TaskStatus.MANUAL_TAKEOVER:
+                raise RuntimeError("任务已由人工接管，不能启动流水线")
             if before_start:
                 before_start()
             cancel_ev = threading.Event()
@@ -2184,6 +2204,7 @@ class PipelineRunner:
                 )
                 avail_models_for_log = list(m_res.get("available_models") or [])
 
+        prompt += usage_hint(eng_cfg)
         run_id = existing_run_id or self.db.create_step_run(
             task_id=task_id,
             stage=stage,
@@ -2322,7 +2343,9 @@ class PipelineRunner:
         result: EngineResult,
         report_text: str,
         require_non_empty: bool = True,
+        allow_denials: bool = False,
     ) -> None:
+        """allow_denials 只给自测用：它有逐项打卡判定，被拒的场景会标受阻，不需要整轮作废。"""
         if result.cancelled:
             self.db.finish_step_run(
                 run_id,
@@ -2351,7 +2374,7 @@ class PipelineRunner:
             )
             raise RuntimeError(f"[{stage}] 引擎执行失败: {result.error_summary}")
 
-        if result.permission_denials:
+        if result.permission_denials and not allow_denials:
             preview = "\n".join(f"- {d}" for d in result.permission_denials[:8])
             reason = (
                 f"[{stage}] 检测到 {len(result.permission_denials)} 项工具权限被拦截，"
@@ -3593,6 +3616,92 @@ class PipelineRunner:
             self.db.add_event(task_id, "CASE_DECISION_REQUIRED", "编码发现验收冲突，等待人工确认", {"changes": proposed})
             self._publish_state(task_id)
 
+    def _wait_queue_free(
+        self,
+        task_id: int,
+        stage: str,
+        *,
+        status: Optional[Dict[str, Any]],
+        busy: Callable[[Dict[str, Any]], bool],
+        started: float,
+        reason: str,
+    ) -> Optional[Dict[str, Any]]:
+        """按 build_lock_poll_sec 轮询全局锁，直到 busy 不成立。不消耗 AI 额度，超时或人工中止时抛错。
+
+        返回最后一次状态，查询失败时返回 None，由调用方决定是否继续。
+        """
+        wait_timeout_sec = max(
+            0.0, float(self.config.pipeline.build_lock_wait_timeout_min or 0) * 60.0
+        )
+        poll_sec = max(1.0, float(self.config.pipeline.build_lock_poll_sec or 20))
+        while status is not None and busy(status):
+            if self._clock() - started >= wait_timeout_sec:
+                raise RuntimeError(
+                    f"[{stage}] 等待全局构建锁释放超时（>{int(wait_timeout_sec // 60)} 分钟）：{reason}"
+                )
+            if self._wait_or_cancelled(task_id, poll_sec):
+                raise RuntimeError(f"[{stage}] 已被人工中止，已退出构建锁排队")
+            status = query_build_queue_status(self.config)
+        return status
+
+    @contextlib.contextmanager
+    def _selftest_turn(self, task_id: int, task: Dict[str, Any]):
+        """轮到本任务才启动自测 AI，服务停完再让给下一个。
+
+        等其他任务的自测不设上限，它们自己有卡住终止。等外部占用沿用编译的排队上限。
+        打印插件不启动 Java 服务，不排队。
+        """
+        roots = [
+            Path(b["repo_path"])
+            for b in (get_task_bound_repos(task) or [task])
+            if b.get("repo_path") and b.get("project") != print_windows.PROJECT
+        ]
+        if not roots:
+            yield
+            return
+        pipeline = self.config.pipeline
+        poll_sec = max(1.0, float(pipeline.build_lock_poll_sec or 20))
+        announced = False
+
+        def announce(holder: str) -> None:
+            nonlocal announced
+            if announced:
+                return
+            announced = True
+            msg = f"{holder}正占用本机服务，自测排队中，释放后自动开始（等待不消耗 AI 额度，可随时停止）"
+            self.db.add_event(task_id, "SELFTEST_WAITING_LOCK", msg)
+            self._notify(
+                task_id,
+                f"【自测排队中】#{task['zentao_id']} {task['title']}\n{msg}\n控制台：{self._task_url(task_id)}",
+            )
+
+        while not self._selftest_slot.acquire(blocking=False):
+            announce(self._selftest_slot_owner or "其他任务的自测")
+            if self._wait_or_cancelled(task_id, poll_sec):
+                raise RuntimeError("[selftest] 已被人工中止，已退出自测排队")
+        try:
+            self._selftest_slot_owner = f"#{task['zentao_id']} 的自测"
+            status = query_build_queue_status(self.config)
+            if status and (holder := foreign_queue_holder(status, roots)):
+                reason = f"本机服务被 {holder} 占用，自测还没开始。请先处理占用方再重跑自测"
+                if not pipeline.build_lock_wait_timeout_min:
+                    raise RuntimeError(f"[selftest] {reason}")
+                announce(holder)
+                self._wait_queue_free(
+                    task_id,
+                    "selftest",
+                    status=status,
+                    busy=lambda s: bool(foreign_queue_holder(s, roots)),
+                    started=self._clock(),
+                    reason=reason,
+                )
+            if announced:
+                self.db.add_event(task_id, "SELFTEST_LOCK_RELEASED", "本机服务已空闲，开始自测")
+            yield
+        finally:
+            self._selftest_slot_owner = ""
+            self._selftest_slot.release()
+
     def _stage_build_test_with_autofix(self, task_id: int) -> None:
         """确定性 BUILD_TEST 硬门禁：撞全局 RUN 锁时支持自动排队等锁释放；编译/单测失败时自动续聊修复（最多 N 轮）。"""
         max_fixes = max(0, int(self.config.pipeline.build_test_auto_fix_max_rounds))
@@ -3619,8 +3728,15 @@ class PipelineRunner:
                 ws = self._load_workspace(task)
                 repo_path = Path(task["repo_path"])
 
+                # 单仓直跑时避免在工作台误报占用构建锁，多仓的执行方式按各仓配置决定。
+                project_cfg = self.config.projects.get(task["project"])
+                engine = "build-queue.sh"
+                if len(get_task_bound_repos(task)) > 1:
+                    engine = "multi-repo"
+                elif project_cfg and not project_cfg.use_build_queue:
+                    engine = "direct"
                 run_id = self.db.create_step_run(
-                    task_id=task_id, stage="build_test", engine="build-queue.sh"
+                    task_id=task_id, stage="build_test", engine=engine
                 )
                 log_dir = Path(self.config.paths.log_dir)
                 log_file = log_dir / f"task-{task_id}-build_test-{run_id}.log"
@@ -3629,7 +3745,7 @@ class PipelineRunner:
                     run_id,
                     log_path=str(log_file),
                     trace_path=str(trace_file),
-                    summary="正在通过构建锁执行编译与单测...",
+                    summary="正在按项目配置执行编译与单测...",
                 )
                 tw = TraceWriter(
                     task_id=task_id,
@@ -3696,18 +3812,17 @@ class PipelineRunner:
                             f"{wait_msg}\n控制台：{self._task_url(task_id)}",
                         )
 
-                    waited_on_run = False
-                    while str((q_status or {}).get("mode") or "") == "run":
-                        waited_on_run = True
-                        if self._clock() - lock_wait_started >= wait_timeout_sec:
-                            raise RuntimeError(
-                                f"[build_test] 等待全局构建锁释放超时（>{int(wait_timeout_sec // 60)} 分钟）：{gate_res.summary}"
-                            )
-                        if self._wait_or_cancelled(task_id, poll_sec):
-                            raise RuntimeError("[build_test] 已被人工中止，已退出构建锁排队")
-                        q_status = query_build_queue_status(self.config)
-                        if q_status is None:
-                            raise RuntimeError(f"[build_test] {gate_res.summary}")
+                    waited_on_run = str(q_status.get("mode") or "") == "run"
+                    q_status = self._wait_queue_free(
+                        task_id,
+                        "build_test",
+                        status=q_status,
+                        busy=lambda s: str(s.get("mode") or "") == "run",
+                        started=lock_wait_started,
+                        reason=gate_res.summary,
+                    )
+                    if q_status is None:
+                        raise RuntimeError(f"[build_test] {gate_res.summary}")
 
                     if not waited_on_run:
                         if empty_retry_budget <= 0:
@@ -3967,6 +4082,26 @@ class PipelineRunner:
             current_stage="selftest",
             error_message="",
         )
+        self._publish_state(task_id)
+        with self._selftest_turn(task_id, task):
+            return self._run_auto_selftest(
+                task_id, task, ws, prior=prior, schema_files=schema_files, schema_hint=schema_hint,
+                feedback=feedback, resume=resume,
+            )
+
+    def _run_auto_selftest(
+        self,
+        task_id: int,
+        task: Dict[str, Any],
+        ws: TaskWorkspace,
+        *,
+        prior: Dict[str, Any],
+        schema_files: List[str],
+        schema_hint: str,
+        feedback: str,
+        resume: bool,
+    ) -> bool:
+        """已轮到本任务使用本机服务，启动 AI 自测并按打卡判定结果。"""
         repo_path = Path(task["repo_path"])
         eng_cfg = self.resolve_stage_engine(task, "selftest")
         eng_cfg.readonly = False
@@ -4036,6 +4171,13 @@ class PipelineRunner:
             preserve_existing = False
 
         prompt += build_retest_context(task, resume=preserve_existing)
+        if eng_cfg.engine != "mock":
+            for bound in get_task_bound_repos(task) or [task]:
+                if bound.get("project") == print_windows.PROJECT:
+                    prompt += print_windows.selftest_context(
+                        self.config.projects.get(print_windows.PROJECT), Path(bound["repo_path"]), ws.evidence_dir,
+                    )
+                    break
         if schema_hint:
             prompt += (
                 f"\n## 业务自测前必做\n{schema_hint}"
@@ -4121,6 +4263,7 @@ class PipelineRunner:
             result=result,
             report_text=report_text,
             require_non_empty=True,
+            allow_denials=True,
         )
         if after_mtime > before_mtime:
             ws.touch_report_updated_at(ws.selftest_report_path)
@@ -4128,6 +4271,7 @@ class PipelineRunner:
 
         gate = assess_selftest(progress, report_text, required, sorted(set(pending["failed_ids"]).union(revisions)),
                                require_schema=bool(schema_files), accepted_skips=extra.get("accepted_skips"))
+        gate = note_denials(gate, result.permission_denials)
         gate.update(fingerprint=fingerprint, targeted=bool(policy.get("ids")))
         cases = rework.append_cases(extra.get("validation_cases") or [], progress)
         self.db.mutate_extra_context(task_id, lambda ctx: ctx.update(
@@ -4142,6 +4286,7 @@ class PipelineRunner:
             session_id=result.session_id,
             cost_usd=result.cost_usd,
             duration_ms=result.duration_ms,
+            denials=result.permission_denials,
         )
         if gate["status"] == "blocked":
             raise RuntimeError(f"[selftest] {gate['detail']}")

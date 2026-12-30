@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mt_pipeline import openspec_flow, spec_library
+from mt_pipeline import manual_takeover, openspec_flow, spec_library
 
 import asyncio
 import base64
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -259,7 +259,16 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     cfg = config or load_config()
     ctx = PipelineContext(cfg)
 
-    app = FastAPI(title="mt-pipeline 研发自动化流水台", version="0.4.0")
+    def guard_taken_over_task(request: Request) -> None:
+        # 所有任务写入口共用，避免旧页面在启动线程前修改会话、审批或任务状态。
+        key = request.path_params.get("task_id")
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and key and str(key).isdecimal():
+            task = ctx.db.get_task(int(key))
+            if task and task["status"] == TaskStatus.MANUAL_TAKEOVER:
+                raise HTTPException(409, "任务已由人工接管，仅支持查看历史记录")
+
+    app = FastAPI(title="mt-pipeline 研发自动化流水台", version="0.4.0",
+                  dependencies=[Depends(guard_taken_over_task)])
     app.state.ctx = ctx
 
     web_root = Path(__file__).resolve().parent.parent / "web"
@@ -655,6 +664,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"未找到任务 #{task_id}")
 
         task["is_running"] = ctx.runner.is_running(task_id)
+        task["can_take_over"] = not task["is_running"] and task["status"] in manual_takeover.ELIGIBLE
         artifacts: Dict[str, Any] = {}
         proof_of_work: Optional[Dict[str, Any]] = None
         if task.get("workspace_dir"):
@@ -686,9 +696,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     ctx.config.pipeline.selftest_stall_alert_min
                 )
             artifacts["plan_review"] = plan_review.load_review(ws)
+            artifacts["external_api_scope"] = rework.external_api_scope(artifacts["plan_md"])
             proof_of_work = evaluate_proof_of_work(task, ws)
 
-        changed_files = collect_task_changed_files(
+        # 接管后原槽位可能属于另一任务，不再将该目录的实时改动归到本单。
+        changed_files = [] if task["status"] == TaskStatus.MANUAL_TAKEOVER else collect_task_changed_files(
             task, ctx.config.git.ignored_untracked
         )
 
@@ -827,7 +839,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
         known_projs_detail = known_project_names(ctx.config)
         task_targets_detail = get_task_target_projects(task, known_projs_detail)
-        if task.get("status") == TaskStatus.CANCELLED.value or task.get("release_phase") == "merged":
+        if task.get("status") in (TaskStatus.CANCELLED, TaskStatus.MANUAL_TAKEOVER) or task.get("release_phase") == "merged":
             live_file_conflicts: List[Dict[str, Any]] = []
         else:
             cand_for_conflict = (
@@ -3186,6 +3198,16 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             return {"ok": True, "mode": "reset"}
         ctx.db.add_event(task_id, "TASK_STOP_REQUESTED", "人工触发中止当前正在运行的步骤")
         return {"ok": True, "mode": "signaled"}
+
+    @app.post("/api/tasks/{task_id}/takeover")
+    def take_over_task(task_id: int) -> Dict[str, Any]:
+        try:
+            slots = ctx.runner.take_over(task_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True, "released_repo_slots": slots}
 
     @app.post("/api/tasks/{task_id}/cancel")
     def cancel_task(task_id: int) -> Dict[str, Any]:

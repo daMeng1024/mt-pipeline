@@ -689,16 +689,15 @@ def run_build_and_test_gate(
     t0 = time.monotonic()
     project = task.get("project", "trade_cloud")
     custom_cmd = (task.get("test_command") or "").strip()
-    changed_files = collect_branch_changed_files(
-        repo_path, config.git.ignored_untracked
-    )
+    proj_cfg = config.projects.get(project)
+    build_mode = (proj_cfg.build_mode if proj_cfg else ("maven_auto" if project == "trade_cloud" else "custom")).lower()
 
     # 非真实 Maven/Gradle 仓库（如单测里的临时 mock 仓库）平滑跳过
     has_pom = (repo_path / "pom.xml").exists()
     has_gradle = (repo_path / "gradlew").exists() or (repo_path / "build.gradle").exists()
     has_pkg = (repo_path / "package.json").exists()
 
-    if not custom_cmd and not (has_pom or has_gradle or has_pkg):
+    if not custom_cmd and build_mode != "maven_single" and not (has_pom or has_gradle or has_pkg):
         report = (
             "# 编译与单测硬门禁（BUILD_TEST）\n\n"
             "- 状态：**已跳过**（当前仓库无 `pom.xml` / `build.gradle` / `package.json`，判定为演练/非构建仓库）\n"
@@ -713,9 +712,7 @@ def run_build_and_test_gate(
         )
 
     bq_script = Path(config.paths.build_queue_script)
-    proj_cfg = config.projects.get(project)
     use_bq = bool(proj_cfg.use_build_queue) if proj_cfg else (project == "trade_cloud")
-    build_mode = (proj_cfg.build_mode if proj_cfg else ("maven_auto" if project == "trade_cloud" else "custom")).lower()
     default_cmd = (proj_cfg.default_test_cmd if proj_cfg else "").strip()
 
     def _wrap_bq(tokens: List[str], kind: str) -> List[str]:
@@ -751,7 +748,13 @@ def run_build_and_test_gate(
         base_tokens = tokens
         if tokens and (tokens[0] in ("mvn", "npm", "pnpm", "yarn", "./gradlew") or _is_gradle_command(tokens)):
             wrap_kind = kind
+    elif build_mode == "maven_single":
+        # print 的基线没有单测。按当前工作区（含新增未提交文件）判断，有测试时仍严格校验执行数。
+        expect_tests = any((repo_path / "src/test/java").rglob("*.java"))
+        base_tokens = ["mvn", "test", "-DskipTests=false"] if expect_tests else ["mvn", "compile"]
+        wrap_kind = "test" if expect_tests else "build"
     elif build_mode == "maven_auto" and has_pom:
+        changed_files = collect_branch_changed_files(repo_path, config.git.ignored_untracked)
         kind, modules, test_classes = infer_trade_cloud_mvn_plan(
             repo_path, changed_files
         )
@@ -922,7 +925,7 @@ def run_build_and_test_gate(
         summary = (
             f"编译与单测通过（Tests run={t_run}, Failures=0, Errors=0, 耗时 {dur_ms // 1000}s）"
             if expect_tests
-            else f"编译通过（test-compile, 耗时 {dur_ms // 1000}s）"
+            else f"编译通过（耗时 {dur_ms // 1000}s）"
         )
     elif resource_blocked:
         summary = reason
@@ -1467,6 +1470,53 @@ def _queue_task_ids_of_repo(status: Dict[str, Any], target_root: str) -> List[st
     return ids
 
 
+def _cps_task_ids_of_repo(status: Dict[str, Any], target_root: str) -> List[str]:
+    """该仓库里仍在运行的 CPS 任务号。
+
+    CPS 由 trade-cps-local.sh 单独启动，既不登记租约也没有状态文件，但协调器会把它算作占用 RUN。
+    归属按启动命令里的 war 路径判断，读不到进程信息时不认领，避免误停别的仓库。
+    """
+    ids: List[str] = []
+    for unit in status.get("active_units") or []:
+        if not isinstance(unit, dict):
+            continue
+        matched = re.fullmatch(r"trade-task-(.+)-cps\.service", str(unit.get("unit") or ""))
+        if not matched:
+            continue
+        try:
+            argv = Path(f"/proc/{int(unit['pid'])}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+            owned = any(a.endswith(".war") and Path(a).resolve().is_relative_to(target_root) for a in argv)
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        if owned and matched[1] not in ids:
+            ids.append(matched[1])
+    return ids
+
+
+def foreign_queue_holder(status: Dict[str, Any], repo_paths: List[Path]) -> str:
+    """其他任务正占用全局 RUN 或 BUILD 锁时返回可读说明，空闲或只有本任务仓库的服务时返回空串。"""
+    mode = str(status.get("mode") or "")
+    if mode == "build":
+        return f"{status.get('task_id') or '其他任务'} 的编译"
+    if mode != "run":
+        return ""
+    own = {
+        tid
+        for root in repo_paths
+        for find in (_queue_task_ids_of_repo, _cps_task_ids_of_repo)
+        for tid in find(status, str(root.resolve()))
+    }
+    others = [str(t) for t in status.get("task_ids") or [] if str(t) not in own]
+    if not others:
+        return ""
+    units = [
+        str(u.get("unit"))
+        for u in status.get("active_units") or []
+        if isinstance(u, dict) and str(u.get("task_id") or "") in others
+    ]
+    return f"{'、'.join(others)} 的本地服务" + (f"（{'、'.join(units)}）" if units else "")
+
+
 def _running_service_state_files(status: Dict[str, Any]) -> List[Path]:
     """状态文件和服务日志放在同一目录，从运行中进程的标准输出反查，日志目录换到哪里都能找到。"""
     files: List[Path] = []
@@ -1562,10 +1612,33 @@ def stop_task_local_services(
         elif "NOT_RUNNING" not in out and label not in stopped:
             stopped.append(label)
 
+    # 主脚本不管 CPS，要用它自己的脚本停
+    cps_script = script_path.with_name("trade-cps-local.sh")
+    cps_ids = _cps_task_ids_of_repo(st or {}, target_root)
+    for tid in cps_ids:
+        try:
+            proc = subprocess.run(
+                ["bash", str(cps_script), "stop", "--trade-root", target_root, "--task-id", tid],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{tid} CPS：{str(exc)[-200:]}")
+            continue
+        if proc.returncode != 0:
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            errors.append(f"{tid} CPS：{out[-200:] or f'退出码 {proc.returncode}'}")
+        else:
+            stopped.append(f"{cps_script.name}(task={tid})")
+
     # 以协调器回读为准：锁已释放就不算失败，查不到状态时才按脚本结果判断
-    if failures is not None and targets:
+    if failures is not None and (targets or cps_ids):
         after = query_build_queue_status(config)
-        held = _queue_task_ids_of_repo(after or {}, target_root)
+        held = list(dict.fromkeys([
+            *_queue_task_ids_of_repo(after or {}, target_root),
+            *_cps_task_ids_of_repo(after or {}, target_root),
+        ]))
         if held:
             failures.append(f"{'、'.join(held)} 的本地服务仍占用 RUN 锁。{'；'.join(errors)}")
         elif after is None:

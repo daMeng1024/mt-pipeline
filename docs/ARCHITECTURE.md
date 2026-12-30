@@ -70,6 +70,14 @@ flowchart TB
 
 ## 2. 十一阶段状态机与双人工闸门
 
+自测启动 AI 前先经过 `runner._selftest_turn`。进程内名额保证同一时间只有一个任务自测，等待不设上限。随后查询协调器，被流水台以外的服务或编译占用时按 `build_lock_wait_timeout_min` 排队，超时或人工停止时不启动 AI。print 不启动 Java 服务，不排队。
+自测结束后 `gates.stop_task_local_services` 停止本仓库的受管服务。CPS 没有登记租约，按启动命令中的 war 路径确认归属后，调用 `trade-cps-local.sh stop` 停止。仍有残留时记录 `SELFTEST_SERVICES_STOP_WARN`。
+自测期间有命令被拒时仍按打卡判定结果，被拒命令写入结论，全部通过时降为 `warn`。其他阶段有命令被拒仍会中断。
+
+「更多 → 人工接管」调用 `POST /api/tasks/{task_id}/takeover`。仅允许空闲的排队、等待人工确认和失败任务进入终态 `MANUAL_TAKEOVER`。
+Runner 在启动线程的互斥锁内核对主任务和造数线程。`mt_pipeline/manual_takeover.py` 在同一事务内释放该任务持有的全部仓库槽位、更新状态并记录接管事件。
+保留原阶段、异常、工作目录和分支，仅供回看。接管不切分支、不停服务、不处理全局构建锁，不触发交付或禅道变更。
+
 系统围绕 **11 个阶段（按测试人显示验收）** 与 **4 个人工决策停靠点**（2 个必经闸门 + 2 个条件暂停点）运行，所有外部写操作（push、建 MR、回写禅道、提生产 ODC 工单与转正 Master MR）严格受门禁或测试通过信号把关。
 
 ```mermaid
@@ -86,7 +94,7 @@ flowchart LR
   S3 -.->|"TEST_DATA_DELTA 非空则阶段 B 增量补造"| SP
 
   S3 -->|"PARTIAL 最多续做 2 轮"| S3
-  S3 -->|"COMPLETE"| S4["5. BUILD_TEST\n全局 BUILD 锁编译与单测\n(EXIT=3 锁冲突 0 额度保护)"]
+  S3 -->|"COMPLETE"| S4["5. BUILD_TEST\n按项目配置编译与单测，print 和 app 直跑\n(EXIT=3 锁冲突 0 额度保护)"]
   S4 -->|"真实编译单测失败自动修 ≤2 轮"| S3
   S4 --> S5["6. REVIEW\n独立引擎审 diff + 需求覆盖 + 范围漂移"]
   S4 -.->|"只改了测试代码，沿用上次审查和自测"| S7
@@ -266,12 +274,15 @@ sequenceDiagram
 | `mt_pipeline/acceptance_zentao.py` | 独立进程复用配置的禅道 API 脚本登录并上传本轮脱敏 Markdown 快照。仅模板生成富文本，报告文本转义。验收确认回读备注并按禅道文件编号下载，SHA-256 与预览一致才允许上线 |
 | `mt_pipeline/acceptance_policy.py` | `GET /api/tasks/{id}/acceptance/policy` 只读匹配项目表任务号和测试人员 ID。本人必测，其他人从「更多」选测，缺失或查询失败标记待确认。正式上线在 `MasterReleaseCoordinator` 统一重新核对，取最近编码、交付或验收记录，最新为真实引擎验收成功、人工确认且禅道已回读才满足必测条件。只读预检、已上线任务和无本地任务的外部单号不受影响 |
 | `mt_pipeline/acceptance.py`、`acceptance_login.cjs`、`acceptance_preview.cjs`、`web/static/acceptance.js` | 独立「10.验收」。确认部署后，`POST /api/tasks/{id}/acceptance` 固定使用 Claude（命令白名单只对它生效），沿用自测预算、任务锁和中止机制启动无头 Chrome。Playwright 仅在临时目录保留最近一帧，`GET /api/tasks/{id}/acceptance/{run_id}/preview` 按任务和执行轮次展示画面。结束后关闭会话并清理预览，截图和报告在原处查看。验收保留交付状态，不触发上线 |
-| `mt_pipeline/codex_cli.py` | 解析 `codex exec --json` 的会话、工具、回复、失败与 token 事件。只在收到 `turn.completed` 后交付最终回复，按工具条目 ID 计次 |
+| `mt_pipeline/codex_cli.py` | 解析 `codex exec --json` 的会话、工具、回复、失败与 token 事件。只在收到 `turn.completed` 后交付最终回复，按工具条目 ID 计次。被拒命令遮蔽密钥后保留开头一段 |
 | `mt_pipeline/quotas.py` | Claude OAuth / AGY CLI / Codex 套餐额度只读缓存查询。Codex 通过本机 app-server 标准输入输出调用 `account/rateLimits/read`，不创建对话 |
 | `mt_pipeline/engine_models.py` | 各引擎可选模型与思考强度目录（`agy models` / `codex debug models` 实时拉取 + claude 内置别名，10 分钟缓存） |
 | `mt_pipeline/plan_review.py`、`web/static/plan-review.js` | 方案复核。`_stage_analyze` 出稿后（续聊除外）或 `POST /api/tasks/{id}/review-plan` 触发，状态保持 `ANALYZING`。从 `plan_review.reviewers` 取与作者不同的前两家，以 `plan_review` 步骤并行只读运行，意见按 `plan-review-json` 代码块解析。有意见才由作者以 `analyze` 步骤统一查证一次。采纳和未采纳分别记为 `adopted` 和 `rejected`，重复意见以 `duplicate_of` 关联。技术缺证、缺项和失效引用记为 `unverified`。只有业务、范围或不可逆操作的明确问题记为 `ask_user`。裁决失败保留原稿并提示风险。记录里的 `plan_hash` 用于判断复核后方案是否又改过。只提示，不拦截批准 |
 | `mt_pipeline/selftest_data_prep.py` | 后台测试数据并行准备协调器（与 `IMPLEMENT` + `BUILD_TEST` 并行）：阶段 A 按定稿方案走公共测试环境正常业务流程预造单据（数据库只读、不起本地 Java 服务、业务仓只读），阶段 B 在编码后 0 AI 额度解析 `TEST_DATA_DELTA` 按需增量补造，锁死外部三方 API 显式白名单门禁，进入 `SELFTEST` 前限时汇合软降级。引擎默认跟随自测，可用 `engines.prep_test_data` 单独指定 |
 | `mt_pipeline/selftest_progress.py` | 自测检查点打卡 CLI（`init` / `set` / `show`，续测保护 `resuming` 防止 `init` 清空已通过项）与后台监控（失败/排查、超时未打卡控制群告警） |
+| `mt_pipeline/prompt_limits.py` | 提示词的长度和用量约束。方案超长时保留自测验证清单，并写明已截断和完整文件位置。`usage_hint` 把工具次数和费用上限写进每个 AI 阶段的提示词 |
+| `mt_pipeline/plan_layout.py` | 两层方案的章节要求。只用于还没有方案的新任务，后续改稿按附录标题识别并保持结构。`plan-review.js` 的 `renderPlan` 按同一标题收起附录 |
+| `mt_pipeline/print_windows.py` | print 的 `auto_local` 首测及续测从 WSL2 调用原生 PowerShell 并将预检结果写入 `evidence/mt-print-*.json`。自测引擎按用例调用 `probe / prepare / launch / stop`，从 `windows_print_template` 只复制 exe 和 JRE，配合 WSL 本轮 Maven 包、回环 FTP 与更新代理，在独立目录启动。启动前复查桌面会话、进程、9898 及共享录像目录。退出仅匹配本轮路径和会话。设备枚举不代表验收通过。mock 不执行 Windows 命令。 |
 | `mt_pipeline/stage_results.py` | 解析编码完成度，识别待核对的表结构变更，核验自测打卡和本轮交付证据 |
 | `mt_pipeline/rework.py` | 提取固定验收清单，比较多仓返工前后实际改动，决定是否复用证据和复测哪些场景 |
 | `mt_pipeline/openspec_flow.py` | OpenSpec 单仓模式。合并分析、隔离追问、保存版本，核验审批、编码基线与验收修订。 |
@@ -286,6 +297,7 @@ sequenceDiagram
 | `web/index.html`, `web/static/app.js`, `web/static/style.css` | 单页控制台前端（无构建步骤、本地 `marked` + `DOMPurify` + `mermaid.min.js`）：顶部「任务工作台 / Master 上线 / 流程图 / 定时任务 / 记忆库（按配置显隐）」页签各管各的内容（KPI 卡片、仓库池总览、任务按钮只在任务工作台），AI 套餐额度常驻标题栏下一行；11 节点点击直达视图（含 `已交付·待测 / 已提Master / 已上线` 细分状态徽章）、待确认问题逐条分流拍板、引擎/预算一体弹窗 |
 | `web/static/pick-list.js` | 审查意见和复测场景的逐条勾选清单，供审查决策区、「提意见改代码」弹窗和 MR 合并修复使用。MR 复测场景的预选规则与 `rework.suggest_retest` 一致 |
 | `web/static/workbench.js` | 前台提交通过原生模态对话框防止重复操作，响应、异常或等待超时后解锁。后台读请求与启动时的额度同步不锁屏。提供刷新按钮反馈、详情加载占位、失败重试和窄屏队列切换 |
+| `web/static/selftest-issues.js` | 按自测打卡明细分组展示失败和阻塞，点击后定位到自测进度中的检查点。保留后端判定及原有重跑入口。 |
 | `web/static/release.js` | 任务工作台「11.上线」节点面板与顶部全局「🚀 Master 上线」页签前端：单任务生产 SQL 核验与 Master MR 转正控制台（渲染 `docs/master-release.md` 报告）、通知群监听状态、任意外部禅道单号预检/提交、流水台已交付待上线候选池、历史执行台账及跨系统直达跳转。工单只显示一行状态，处理入口在 `odc.js` |
 | `web/static/cron.js` | 「⏰ 定时任务」页签前端：列表（生效在前）、diff 确认写入、日志/立即执行、每行「🤖 AI」弹框（需求 → 计划可编辑 → 执行进度轮询 → 报告/diff/回滚）；依赖 `app.js` 的 `api` / `esc` / `toast` / 弹窗工具 |
 | `web/static/memory.js` | 「🧠 记忆库」页签前端：展示 Claude / AGY / Codex 记忆开关与本地 Hook 状态徽标，并同源内嵌完整 `mem web` 看板 |

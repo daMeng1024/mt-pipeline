@@ -824,7 +824,8 @@ class ProductReplyPoller:
         inq = self.db.get_inquiry(inquiry_id)
         if not inq:
             raise ProductQAError(f"沟通单 #{inquiry_id} 不存在")
-        if inq["status"] not in ("SENT_WAITING", "REPLIED_DONE"):
+        owner = self.db.get_task(inq["task_id"])
+        if (owner or {}).get("status") == "MANUAL_TAKEOVER" or inq["status"] not in ("SENT_WAITING", "REPLIED_DONE"):
             return {"new_confirmed": 0, "new_unconfirmed": 0, "inquiry": inq}
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

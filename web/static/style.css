@@ -502,6 +502,8 @@ button.task-item {
 .st-DELIVERED-pending { background: #e0f2fe; color: #0369a1; }
 .st-DELIVERED-promoted { background: #ccfbf1; color: #0f766e; }
 .st-DELIVERED-warn { background: #fef3c7; color: #b45309; }
+.st-MANUAL_TAKEOVER { background: #ede9fe; color: #6d28d9; }
+.gate-banner.manual-takeover { background: #f5f3ff; border-color: #c4b5fd; color: #5b21b6; overflow-wrap: anywhere; }
 .st-FAILED { background: #fee2e2; color: #b91c1c; }
 .st-QUEUED, .st-CANCELLED { background: #f1f5f9; color: #475569; }
 
@@ -985,6 +987,38 @@ button.task-item {
   margin-bottom: 10px;
 }
 .gate-banner h3 { margin: 0 0 8px; font-size: 14px; color: #92400e; }
+
+.err-banner.with-selftest-issues { white-space: normal; }
+.selftest-issues { font-size: 13px; color: #334155; overflow-wrap: anywhere; }
+.selftest-issues > strong { color: #991b1b; }
+.selftest-issues summary { cursor: pointer; padding: 6px 0; }
+.selftest-issue-group { --issue-color: #b91c1c; margin-top: 6px; }
+.selftest-issue-group.blocked { --issue-color: #92400e; }
+.selftest-issue-group summary { font-weight: 600; color: var(--issue-color); }
+.selftest-issue {
+  display: grid;
+  grid-template-columns: 3.5em minmax(0, 2fr) minmax(0, 3fr) auto;
+  align-items: baseline;
+  width: 100%;
+  gap: 4px 10px;
+  padding: 7px 10px;
+  margin-bottom: 3px;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.5;
+  font-weight: 400;
+  color: #475569;
+}
+.selftest-issue:hover { border-color: var(--primary); }
+.selftest-issue code { color: var(--issue-color); font-weight: 700; }
+.selftest-issue strong { color: #1e293b; font-weight: 600; }
+.selftest-issue .issue-link { color: var(--primary); white-space: nowrap; }
+.selftest-verdict { color: #475569; font-size: 12px; }
+.selftest-progress [tabindex="-1"]:focus { background: #fef3c7; outline: 2px solid #d97706; border-radius: 4px; }
+@media (max-width: 1000px) {
+  .selftest-issue { grid-template-columns: 3em minmax(0, 1fr) auto; }
+  .selftest-issue span:not(.issue-link) { grid-area: 2 / 2 / 3 / 4; }
+}
 
 .takeover-bar {
   background: #f1f5f9;
@@ -2355,6 +2389,7 @@ th { background: #f8fafc; color: var(--muted); font-weight: 600; }
 .odc-table { min-width: 1080px; }
 .odc-ddl { margin: 4px 0; padding: 4px 8px; border-radius: 6px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 12px; }
 details.section-card > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.plan-appendix > summary { cursor: pointer; font-weight: 600; }
 .cron-badge.off { background: #e2e8f0; color: #475569; }
 .cron-warn { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; padding: 6px 10px; border-radius: 7px; font-size: 12.5px; margin-bottom: 8px; }
 .cron-error { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; padding: 6px 10px; border-radius: 7px; font-size: 12.5px; margin-bottom: 8px; }

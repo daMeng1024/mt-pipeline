@@ -99,6 +99,14 @@ function renderPlanReviewCard(t, {badge, button, open, body, summary, page = tru
     </div>`;
 }
 
+// 两层方案只展开给人拍板的正文，附录默认收起。旧方案没有附录标题，原样展示。
+function renderPlan(md) {
+  const at = String(md || '').search(/^## 附录（实现与核实细节）[ \t]*$/m);
+  if (at < 0) return renderMarkdown(md);
+  return `${renderMarkdown(md.slice(0, at))}
+    <details class="plan-appendix"><summary>附录：实现与核实细节（给编码和复核用）</summary>${renderMarkdown(md.slice(at))}</details>`;
+}
+
 // 批准按钮旁的提醒，只提示不拦截。
 function planReviewGateHint(d) {
   const art = d.artifacts || {};

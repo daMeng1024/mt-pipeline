@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mt-pipeline 研发自动化流水台</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261228-1" />
+  <link rel="stylesheet" href="/static/style.css?v=20261230-1" />
 </head>
 <body>
   <header>
@@ -91,6 +91,7 @@
         <span class="chip" data-filter="wait" onclick="setFilter('wait')">待处理</span>
         <span class="chip" data-filter="running" onclick="setFilter('running')">运行中</span>
         <span class="chip" data-filter="failed" onclick="setFilter('failed')">失败</span>
+        <span class="chip" data-filter="manual" onclick="setFilter('manual')">人工接管</span>
         <span class="chip" data-filter="delivered" onclick="setFilter('delivered')">已交付</span>
       </div>
       <div class="task-list" id="taskList" aria-busy="true">
@@ -513,9 +514,10 @@
   <script src="/static/acceptance.js?v=20261224-1"></script>
   <script src="/static/requirement-sync.js?v=20261223-1"></script>
   <script src="/static/pick-list.js?v=20261229-3"></script>
-  <script src="/static/plan-review.js?v=20261229-1"></script>
+  <script src="/static/plan-review.js?v=20261230-1"></script>
   <script src="/static/case-revision.js?v=20261229-1"></script>
-  <script src="/static/app.js?v=20261229-4"></script>
+  <script src="/static/selftest-issues.js?v=20261229-1"></script>
+  <script src="/static/app.js?v=20261230-1"></script>
   <script src="/static/release-followup.js?v=20261224-2"></script>
   <script src="/static/release.js?v=20261224-1"></script>
   <script src="/static/odc.js?v=20261224-1"></script>

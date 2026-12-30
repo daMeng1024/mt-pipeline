@@ -120,6 +120,11 @@ def test_codex_protocol_reconnect_denial_and_empty_turn():
     stream.feed('{"type":"error","message":"reconnecting"}')
     denied = stream.feed('{"type":"item.completed","item":{"id":"t","type":"mcp_tool_call","status":"denied"}}')
     assert denied["denials"]
+    refused = stream.feed(json.dumps({"type": "item.completed", "item": {
+        "id": "c", "type": "command_execution", "status": "declined",
+        "command": "curl -H 'Authorization: Bearer abc123' --cookie sid=xyz789 http://127.0.0.1:18051/order"}}))
+    shown = "".join(map(str, refused["denials"]))
+    assert "127.0.0.1:18051/order" in shown and "abc123" not in shown and "xyz789" not in shown
     stream.feed('{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"中途"}}')
     assert not stream.feed('{"type":"turn.completed"}')["final_text"]
     assert stream.failure(0)

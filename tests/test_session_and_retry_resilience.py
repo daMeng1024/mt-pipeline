@@ -632,6 +632,36 @@ def test_no_review_when_all_business_checks_skipped(rework_runner, monkeypatch):
     assert db.list_step_runs(tid)[0]["status"] == "FAILED"
 
 
+@pytest.mark.parametrize("project,engine,resume,expected", [
+    ("epean_trade_print", "codex", False, True),
+    ("epean_trade_print", "codex", True, True),
+    ("epean_trade_print", "mock", False, False),
+    ("trade_cloud", "codex", False, False),
+])
+def test_windows_preflight_only_for_real_print_selftest(rework_runner, monkeypatch, project, engine, resume, expected):
+    from mt_pipeline.selftest_progress import init_progress, set_item
+
+    db, runner, ws, tid = rework_runner
+    db.update_task(tid, project=project, selftest_mode="auto_local")
+    runner.config.engines["selftest"].engine = engine
+    if resume:
+        init_progress(ws.selftest_progress_path, [{"id": "1.1", "scenario": "打印", "title": "启动"}])
+        set_item(ws.selftest_progress_path, "1.1", "blocked", "上轮未调用 Windows")
+    calls = []
+    monkeypatch.setattr(runner_mod.print_windows, "probe", lambda template, run: calls.append(run) or {"blockers": []})
+
+    def capture(**kw):
+        assert ("print 自动自测" in kw["prompt"]) is expected
+        assert ("严禁执行 `selftest_progress.py init`" in kw["prompt"]) is resume
+        raise RuntimeError("已捕获自测提示")
+
+    monkeypatch.setattr(runner, "_execute_ai_step", capture)
+    with pytest.raises(RuntimeError, match="已捕获自测提示"):
+        runner._stage_selftest(tid, resume=resume)
+    assert len(calls) == int(expected)
+    assert len(list(ws.evidence_dir.glob("mt-print-*.json"))) == int(expected)
+
+
 def test_schema_acknowledgement_does_not_bypass_readonly_check(rework_runner, monkeypatch):
     from mt_pipeline.selftest_progress import set_item
 

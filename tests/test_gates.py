@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from mt_pipeline.config import ProjectHarnessConfig
+from mt_pipeline.config import AppConfig, ProjectHarnessConfig
 from mt_pipeline.gates import (
     _build_gate_env,
     _normalize_gradle_tokens,
@@ -14,7 +14,47 @@ from mt_pipeline.gates import (
     parse_gradle_junit_counts,
     parse_review_verdict,
     parse_surefire_counts,
+    run_build_and_test_gate,
 )
+
+
+def test_single_maven_build_uses_current_sources_and_skips_queue(tmp_path, monkeypatch):
+    """即使全局锁被占用，print 仍须执行编译或单测，不能跳过或把零用例当成成功。"""
+    cfg = AppConfig()
+    cfg.projects["epean_trade_print"] = ProjectHarnessConfig(
+        build_mode="maven_single", use_build_queue=False, build_env={"JAVA_HOME": str(tmp_path)}
+    )
+    queue = tmp_path / "queue.sh"
+    queue.write_text("exit 3\n")
+    cfg.paths.build_queue_script = str(queue)
+    (tmp_path / "pom.xml").write_text("<project/>")
+    (tmp_path / "bin").mkdir()
+    mvn = tmp_path / "bin/mvn"
+    mvn.write_text('#!/bin/sh\necho "$FAKE_MAVEN_OUTPUT"\nexit "$FAKE_MAVEN_RC"\n')
+    mvn.chmod(0o755)
+    monkeypatch.setenv("FAKE_MAVEN_RC", "0")
+    monkeypatch.setenv("FAKE_MAVEN_OUTPUT", "BUILD SUCCESS")
+
+    def run(command=""):
+        return run_build_and_test_gate(
+            cfg, task={"project": "epean_trade_print", "test_command": command},
+            repo_path=tmp_path, log_file=tmp_path / "build.log",
+        )
+
+    compiled = run()
+    assert compiled.passed and not compiled.skipped and compiled.command_display == "mvn compile"
+    test_dir = tmp_path / "src/test/java/com/epean"
+    test_dir.mkdir(parents=True)
+    (test_dir / "PrintTest.java").touch()
+    empty = run()
+    assert not empty.passed and "防假绿灯" in empty.summary
+    monkeypatch.setenv("FAKE_MAVEN_OUTPUT", "Tests run: 10, Failures: 0, Errors: 0")
+    tested = run()
+    assert tested.passed and tested.tests_run == 10
+    assert tested.command_display == "mvn test -DskipTests=false"
+    assert run("mvn package").command_display == "mvn package"
+    monkeypatch.setenv("FAKE_MAVEN_RC", "1")
+    assert not run().passed
 
 
 def test_parse_surefire_counts() -> None:
