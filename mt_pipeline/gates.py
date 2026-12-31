@@ -1531,6 +1531,13 @@ def _running_service_state_files(status: Dict[str, Any]) -> List[Path]:
     return files
 
 
+# 停止脚本按 Gateway、LMS、Logistics 顺序逐个停，三者的 TimeoutStopSec 是 45、90、90 秒，合计 225 秒。
+# 等待时间必须更长，否则 LMS 停得慢时脚本被中途杀掉，后面的服务残留并继续占用 RUN 锁。
+LOCAL_SERVICES_STOP_TIMEOUT_SEC = 240
+# CPS 单独一个服务，TimeoutStopSec 是 90 秒。
+LOCAL_CPS_STOP_TIMEOUT_SEC = 105
+
+
 def stop_task_local_services(
     config: AppConfig,
     *,
@@ -1599,7 +1606,7 @@ def stop_task_local_services(
                 ],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=LOCAL_SERVICES_STOP_TIMEOUT_SEC,
                 env={**os.environ, "TRADE_LOG_ROOT": str(root)},
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -1621,7 +1628,7 @@ def stop_task_local_services(
                 ["bash", str(cps_script), "stop", "--trade-root", target_root, "--task-id", tid],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=LOCAL_CPS_STOP_TIMEOUT_SEC,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f"{tid} CPS：{str(exc)[-200:]}")

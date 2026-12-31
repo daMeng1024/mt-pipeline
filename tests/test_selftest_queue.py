@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import mt_pipeline.gates as gates_mod
 import mt_pipeline.runner as runner_mod
 from mt_pipeline.engines import EngineResult
 from mt_pipeline.gates import foreign_queue_holder, stop_task_local_services
@@ -183,6 +184,29 @@ def test_cleanup_stops_only_this_repo_cps(tmp_path, request, works):
         assert any("cps" in s for s in stopped) and failures == []
     else:
         assert stopped == [] and "bug-1" in "".join(failures) and "bug-3" not in "".join(failures)
+
+
+def test_stop_waits_longer_than_services_need(tmp_path, request, monkeypatch):
+    """主脚本依次停三个服务，等待时间短于它们的停止时限就会中途被杀、残留后面的服务。"""
+    mine = tmp_path / "trade_cloud2"
+    _init_git_repo(mine)
+    cfg, _db, _runner, _ws, task = _make_runner_env(tmp_path, mine)
+    status = _cps_status(**{"bug-1": _cps_process(request, mine)})
+    status["reservations"] = [{"task_id": "bug-1", "workdir": str(mine), "units": ["trade-task-bug-1-lms.service"]}]
+    monkeypatch.setattr(gates_mod, "query_build_queue_status", lambda _cfg: status)
+    script = tmp_path / "trade-cloud-local.sh"
+    script.write_text("exit 0\n", encoding="utf-8")
+    cfg.paths.trade_cloud_local_script = str(script)
+    waits = {}
+
+    def fake_run(argv, **kw):
+        waits[Path(argv[1]).name] = kw["timeout"]
+        return subprocess.CompletedProcess(argv, 0, "stopped", "")
+
+    monkeypatch.setattr(gates_mod.subprocess, "run", fake_run)
+    stop_task_local_services(cfg, task=task, repo_path=mine)
+    assert waits["trade-cloud-local.sh"] > 45 + 90 + 90
+    assert waits["trade-cps-local.sh"] > 90
 
 
 # --- 个别命令被拒 ---

@@ -71,7 +71,7 @@ flowchart TB
 ## 2. 十一阶段状态机与双人工闸门
 
 自测启动 AI 前先经过 `runner._selftest_turn`。进程内名额保证同一时间只有一个任务自测，等待不设上限。随后查询协调器，被流水台以外的服务或编译占用时按 `build_lock_wait_timeout_min` 排队，超时或人工停止时不启动 AI。print 不启动 Java 服务，不排队。
-自测结束后 `gates.stop_task_local_services` 停止本仓库的受管服务。CPS 没有登记租约，按启动命令中的 war 路径确认归属后，调用 `trade-cps-local.sh stop` 停止。仍有残留时记录 `SELFTEST_SERVICES_STOP_WARN`。
+自测结束后 `gates.stop_task_local_services` 停止本仓库的受管服务。CPS 没有登记租约，按启动命令中的 war 路径确认归属后，调用 `trade-cps-local.sh stop` 停止。等待时限须长于各服务 `TimeoutStopSec` 之和，否则脚本会中途被杀。仍有残留时记录 `SELFTEST_SERVICES_STOP_WARN`。
 自测期间有命令被拒时仍按打卡判定结果，被拒命令写入结论，全部通过时降为 `warn`。其他阶段有命令被拒仍会中断。
 
 「更多 → 人工接管」调用 `POST /api/tasks/{task_id}/takeover`。仅允许空闲的排队、等待人工确认和失败任务进入终态 `MANUAL_TAKEOVER`。
